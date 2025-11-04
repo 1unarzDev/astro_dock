@@ -1,42 +1,25 @@
 {
-    "name": "ROS 2 Development Container",
-    "privileged": true,
-    "remoteUser": "${env:USER}",
-    "build": {
-        "dockerfile": "Dockerfile",
-        "args": {
-            "USERNAME": "${env:USER}"
-        }
-    },
-    "workspaceFolder": "${env:HOME}/roboboat_ws",
-    "workspaceMount": "source=${localWorkspaceFolder},target=${env:HOME}/roboboat_ws,type=bind",
-    "customizations": {
-        "vscode": {
-            "extensions":[
-                "ms-vscode.cpptools",
-                "ms-vscode.cpptools-themes",
-                "twxs.cmake",
-                "donjayamanne.python-extension-pack",
-                "eamodio.gitlens",
-                "ms-iot.vscode-ros"
-            ]
-        }
-    },
-    "containerEnv": {
-        "ROS_LOCALHOST_ONLY": "1",
-        "ROS_DOMAIN_ID": "42",
-        "ROS_WS": "${env:HOME}/roboboat_ws"
-    },
-    "runArgs": [
-        "--net=host",
-        "--pid=host",
-        "--ipc=host",
-        "-e", "DISPLAY=${env:DISPLAY}"
-    ],
-    "mounts": [
-        "source=/tmp/.X11-unix,target=/tmp/.X11-unix,type=bind,consistency=cached",
-        "source=/dev/dri,target=/dev/dri,type=bind,consistency=cached"
-    ],
-    "forwardPorts": [10000],
-    "postCreateCommand": "sudo apt update && sudo rosdep update && sudo rosdep install --from-paths src --ignore-src -y && cat .devcontainer/.bashrc >> ~/.bashrc"
+  "name": "Roboboat Development Container",
+  "dockerComposeFile": [
+    "docker-compose.yml",
+    "docker-compose.override.yml"
+  ],
+  "service": "roboboat",
+  "workspaceFolder": "/home/${env:USER}/roboboat_ws",
+  "postCreateCommand": ".devcontainer/postcreate.sh",
+  "remoteUser": "${env:USER}",
+  "overrideCommand": true,
+  "customizations": {
+    "vscode": {
+      "extensions":[
+        "ms-vscode.cpptools",
+        "ms-vscode.cpptools-themes",
+        "twxs.cmake",
+        "donjayamanne.python-extension-pack",
+        "eamodio.gitlens",
+        "Ranch-Hand-Robotics.rde-pack"
+      ]
+    }
+  },
+  "forwardPorts": [10000]
 }
