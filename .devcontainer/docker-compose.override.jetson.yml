@@ -1,12 +1,20 @@
 services:
   dev:
+    image: lunarzdev/mhseals-dev:jetson
     environment:
       DISPLAY: ""
-      NVIDIA_VISIBLE_DEVICES: ""
-      NVIDIA_DRIVER_CAPABILITIES: ""
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
     volumes: []
-    deploy: {}
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
   sitl:
+    image: lunarzdev/mhseals-dev:jetson
     environment:
       DISPLAY: ""
     volumes:
