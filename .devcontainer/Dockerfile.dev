@@ -33,10 +33,11 @@ RUN groupadd --gid $USER_GID $USERNAME \
 WORKDIR /home/${USERNAME}/roboboat_ws
 COPY requirements.txt .
 COPY apt-packages.txt .
-COPY apt-mark.txt .
+COPY package-mark.txt .
+COPY package-ignore.txt .
 
 # Install all apt packages
-RUN xargs apt-mark hold < apt-mark.txt \
+RUN xargs apt-mark hold < package-mark.txt \
     && apt-get update && apt-get upgrade -y \
     && apt-get install -y \
        python3-pip \
