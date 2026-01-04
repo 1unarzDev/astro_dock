@@ -25,7 +25,11 @@ if [[ "$ID" == "arch" || "$ID_LIKE" == *"arch"* ]]; then
     for pkg in docker.io docker-doc podman-docker containerd runc; do yay -Rns $pkg; done
 
     echo "Installing all required packages..."
-    yay -S --noconfirm docker docker-buildx xorg-xwayland visual-studio-code-bin python-hjson nvidia-container-toolkit
+    yay -S --noconfirm docker docker-buildx xorg-xwayland visual-studio-code-bin python-hjson jq
+
+    if [[ "$(uname -m)" = "aarch64" && ! -f /etc/rpi-issue ]]; then
+        yay -S --noconfirm nvidia-container-toolkit
+    fi
 elif [[ "$ID" == "ubuntu" || "$ID" == "debian" || "$ID_LIKE" == *"debian"* ]]; then
     echo "Debian-based distro installation running..."
 
@@ -59,7 +63,15 @@ elif [[ "$ID" == "ubuntu" || "$ID" == "debian" || "$ID_LIKE" == *"debian"* ]]; t
     sudo apt-get update
 
     echo "Installing all required packages..."
-    sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin xwayland software-properties-common apt-transport-https wget curl
+    sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin xwayland software-properties-common apt-transport-https wget curl jq
+
+    if [ "$(uname -m)" = "aarch64" ]; then
+        GET=https://github.com/hjson/hjson-go/releases/download/v4.5.0/hjson_v4.5.0_linux_arm64.tar.gz
+    else
+        GET=https://github.com/hjson/hjson-go/releases/download/v4.5.0/hjson_v4.5.0_linux_amd64.tar.gz
+    fi
+
+    curl -sSL $GET | sudo tar -xz -C /usr/local/bin
 
     echo "Installing VSCode..."
     wget -q https://packages.microsoft.com/keys/microsoft.asc -O- | sudo apt-key add -
@@ -67,13 +79,15 @@ elif [[ "$ID" == "ubuntu" || "$ID" == "debian" || "$ID_LIKE" == *"debian"* ]]; t
     sudo apt update
     sudo apt install code
 
-    echo "Installing NVIDIA container tools..."
-    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
-    curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
-        sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
-        sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
-    
-    sudo apt-get update && sudo apt-get install -y nvidia-container-toolkit
+    if [[ "$(uname -m)" = "aarch64" && ! -f /etc/rpi-issue ]]; then
+        echo "Installing NVIDIA container tools..."
+        curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
+        curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
+            sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+            sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+        
+        sudo apt-get update && sudo apt-get install -y nvidia-container-toolkit
+    fi
 else
     echo "Installation failed!"
     echo "Unsupported distro: $ID"
