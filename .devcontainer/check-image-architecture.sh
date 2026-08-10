@@ -4,6 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 workflow="$root/.github/workflows/images.yml"
 final_image="$root/.devcontainer/Dockerfile.jetson"
+general_image="$root/.devcontainer/Dockerfile.dev"
 
 fail() {
     echo "image architecture check: $*" >&2
@@ -37,5 +38,29 @@ grep -q 'DEPS_KEY:.*needs\.deps\.outputs\.key' "$workflow" \
 
 grep -q 'Dependency job returned an invalid content key' "$workflow" \
     || fail "the Jetson build must reject an empty dependency image before invoking Buildx"
+
+grep -q 'configure-zed-access' "$final_image" \
+    || fail "the Jetson user must receive SDK access through the shared helper"
+
+if grep -Eq '\[\[|< <\(' "$general_image"; then
+    fail "Dockerfile.dev uses /bin/sh; Bash-only logic belongs in an explicit helper"
+fi
+
+grep -q 'configure-zed-access' "$general_image" \
+    || fail "general images must use the shared optional ZED access helper"
+
+if grep -q 'grep -qw zed' "$workflow"; then
+    fail "image smoke tests must verify ZED access, not a vendor-specific group name"
+fi
+
+if grep -qE '^RUN .*astro-smoke jetson' "$final_image"; then
+    fail "Jetson hardware smoke tests must not run while assembling the portable candidate"
+fi
+
+grep -q 'Starting privileged hardware validation container' "$root/.devcontainer/boat-validate.sh" \
+    || fail "Jetson candidates must have an explicit native hardware-validation path"
+
+grep -q 'ZED_Diagnostic' "$root/.devcontainer/boat-validate.sh" \
+    || fail "native Jetson validation must check the ZED diagnostic"
 
 echo "image architecture check: pass"
