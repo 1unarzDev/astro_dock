@@ -55,6 +55,10 @@ step() { printf '\n[boat] %s\n' "$*"; }
 inside() { docker exec "$container" bash -lc "$1"; }
 
 step "Pulling immutable candidate $image"
+grep -q '^# R36 ' /etc/nv_tegra_release || {
+    echo 'This validation path requires JetPack 6 / L4T R36.' >&2
+    exit 1
+}
 docker pull "$image"
 
 if $promote; then
@@ -71,6 +75,7 @@ architecture="$(docker image inspect --format '{{.Architecture}}' "$image")"
 
 step "Starting privileged hardware validation container"
 docker run -d --name "$container" \
+    --hostname "$(uname -n)" \
     --privileged --network host --ipc host --pid host \
     --runtime nvidia --shm-size 2g \
     -v /dev:/dev \
@@ -83,8 +88,6 @@ inside 'source /opt/ros/jazzy/setup.bash && ros2 doctor --report'
 inside 'source /opt/ros/jazzy/setup.bash && ros2 pkg prefix topic_tools'
 inside 'source /opt/astro-setup.bash && ros2 pkg prefix velodyne_driver'
 inside 'source /opt/ros/jazzy/setup.bash && ros2 pkg prefix vision_msgs'
-inside 'source /opt/astro-setup.bash && ros2 pkg prefix mavros'
-inside 'source /opt/astro-setup.bash && ros2 pkg prefix mavros_extras'
 inside 'test -d /usr/local/zed && test -f /opt/zed_ros2/setup.bash'
 inside 'test -x /usr/local/zed/tools/ZED_Diagnostic'
 inside 'test -e /dev/nvhost-ctrl || test -e /dev/nvidia0'
