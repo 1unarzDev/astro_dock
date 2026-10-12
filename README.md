@@ -123,6 +123,14 @@ If your project launch already starts MAVROS, configure that instance instead. T
 
 On physical hardware, launch your project's nodes on the hosts responsible for their devices. Disable simulation time and synchronize clocks across hosts so sensor timestamps and TF agree. Device configuration and actuator control belong to the project using the workspace.
 
+The hardware package keeps normalized PWM effort separate from Nav2's SI body
+velocity. Use `ros2 run mhseals_hardware thrust_characterize --bag ...` to fit
+drift, response, stopping, and combined-axis limits into the shared hardware
+YAML, then pass its generated Nav2 profile with `navigation.launch.py
+params_file:=...`. `boat_test --velocity-control` inserts the bounded feedback
+controller between `/cmd_vel` and the effort-only PWM driver; review the
+candidate profile before arming.
+
 For a standalone camera session inside a Jetson container:
 
 ```bash
@@ -148,7 +156,7 @@ For reboot-safe operation, install the user services on the viewer host with the
 ./setup.linux.sh --components bridge
 ```
 
-This enables `astro-pointcloud-ingest.service` and `astro-pointcloud-publish.service` with `Restart=always`; they wait for the `roboboat_dev` container and reconnect if it is recreated. Edit `~/.config/astro-pointcloud-bridge.env` when a new Jazzy device uses a different container name, domain, topic, or local port. User lingering must be enabled once (`sudo loginctl enable-linger "$USER"`) so the services start at boot. On the source device, launch the lidar publisher with `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`; launch odometry and TF publishers without that variable. The relay uses subnet discovery and does not contain a device IP, so it continues to work when DHCP addresses or additional source devices change. Run `./install-mixed-pointcloud-bridge.sh --dry-run` to preview the host service installation directly.
+This enables `astro-pointcloud-ingest.service` and `astro-pointcloud-publish.service` with `Restart=always`; they wait for the `roboboat_dev` container and reconnect if it is recreated. Edit `~/.config/astro-pointcloud-bridge.env` when a new Jazzy device uses a different container name, domain, topic, or local port. User lingering must be enabled once (`sudo loginctl enable-linger "$USER"`) so the services start at boot. On the ODROID, `sensors.launch.py` scopes `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA` to the Velodyne driver and transform pair; leave the shell default unset so odometry and TF remain on normal DDS. The relay uses subnet discovery and does not contain a device IP, so it continues to work when DHCP addresses or additional source devices change. Run `./install-mixed-pointcloud-bridge.sh --dry-run` to preview the host service installation directly.
 
 #### Lidar-only RTAB-Map and Nav2 commissioning
 
