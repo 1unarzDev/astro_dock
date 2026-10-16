@@ -35,7 +35,7 @@ Images supply the platform dependencies; the mounted workspace supplies your app
 
 [`docker-compose.yml`](.devcontainer/docker-compose.yml) defines the shared services. `prebuild.sh` copies a host adapter to the ignored `docker-compose.override.yml`, which Dev Containers merges after the base file. Adapters add display sockets, devices, NVIDIA runtime settings, or immutable-host mounts as needed; The probe preserves the host hostname and maps device group IDs; Jetson detection also selects the JetPack image and DDS domain. Rerunning the probe regenerates this file, so keep persistent changes in an adapter or an additional override.
 
-Extend the environment at the layer that owns the change: add application packages under `src/`, reusable dependencies to [`apt-packages.txt`](.devcontainer/apt-packages.txt), [`requirements.txt`](.devcontainer/requirements.txt), or the Jetson package lists, and host mounts or services to a Compose override. Add another `-f` file after the base and host adapter for project-specific settings; later files override earlier values according to Compose's merge rules. For Dev Containers, include that file in `devcontainer.json`'s `dockerComposeFile` list. `ASTRO_IMAGE` selects a custom runtime image without changing the adapter.
+Extend the environment at the layer that owns the change: add application packages under `src/`, reusable dependencies to [`packages.txt`](.devcontainer/packages.txt) (ROS package names such as `nav2_bringup`, or apt package names; no distro prefix) or [`requirements.txt`](.devcontainer/requirements.txt) (pip), or Jetson-only packages to [`jetson-packages.txt`](.devcontainer/jetson-packages.txt), and host mounts or services to a Compose override. Add another `-f` file after the base and host adapter for project-specific settings; later files override earlier values according to Compose's merge rules. For Dev Containers, include that file in `devcontainer.json`'s `dockerComposeFile` list. `ASTRO_IMAGE` selects a custom runtime image without changing the adapter.
 
 ### Setup
 
@@ -154,8 +154,10 @@ VLP16 clouds (~642 KB) need a large-data DDS transport, while TF, odometry and R
 On a viewer laptop, start the relay once; Docker restarts it after reboots or container rebuilds:
 
 ```bash
-cd .devcontainer && docker compose --profile viewer up -d lidar-relay
+cd .devcontainer && docker compose --profile viewer up -d --pull always lidar-relay
 ```
+
+Rerun it to update: `--pull always` fetches the current image, while `pull_policy: missing` alone would keep whatever image the host first downloaded.
 
 To inspect full clouds from a terminal, opt that shell into the profile: `export FASTRTPS_DEFAULT_PROFILES_FILE=$ROS_WS/install/share/mhseals_nav/config/fastdds_large_data.xml`.
 
@@ -261,7 +263,7 @@ colcon test --packages-select your_package
 colcon test-result --verbose
 ```
 
-On either Jetson image, `sudo -E astro-ros-install <package>` installs a ROS package using distro packages where available and source builds otherwise. Source additions live in `/opt/astro-extra`; open a new shell afterward. To persist additions across recreation, add package names to [`jetson-jp5-packages.txt`](.devcontainer/jetson-jp5-packages.txt) or [`jetson-jp6-packages.txt`](.devcontainer/jetson-jp6-packages.txt) and rebuild the image.
+On any image, `sudo -E astro-ros-install <name>` installs a package by distro-independent name: ROS package names resolve to the image's `ros-$ROS_DISTRO-*` debs, with a source build when no deb exists, and other names install from apt. Source additions live in `/opt/astro-extra`; open a new shell afterward. To persist additions across recreation, add the names to [`packages.txt`](.devcontainer/packages.txt) or [`jetson-packages.txt`](.devcontainer/jetson-packages.txt) and rebuild the image.
 
 For a local `core` image build, add the build override from the host:
 
@@ -273,7 +275,7 @@ docker compose \
   build dev
 ```
 
-This builds `core`; Jetson images use their platform-specific Dockerfiles. Source-built Jazzy dependencies are locked in [`ros2-jazzy.lock.repos`](.devcontainer/ros2-jazzy.lock.repos). Use [`.github/scripts/lock-repos.py`](.github/scripts/lock-repos.py) to regenerate the lock and [`.github/scripts/check-containers.py`](.github/scripts/check-containers.py) to verify it, reviewing the `rcutils` compatibility pin when updating dependencies.
+This builds `core`; Jetson images use their platform-specific Dockerfiles. On JetPack 6, Jazzy is built from source at the upstream release snapshot named by `ROS2_RELEASE` in [`Dockerfile.deps`](.devcontainer/Dockerfile.deps); bump it to the next `release-jazzy-*` tag of [ros2/ros2](https://github.com/ros2/ros2/tags) to update.
 
 #### Image publishing and deployment
 
@@ -295,12 +297,12 @@ For standalone deployment on either Jetson generation, run the same Compose serv
 
 ```bash
 .devcontainer/prebuild.sh
-docker compose -p astro_dock_devcontainer -f .devcontainer/docker-compose.yml -f .devcontainer/docker-compose.override.yml up -d dev
+docker compose -p astro_dock_devcontainer -f .devcontainer/docker-compose.yml -f .devcontainer/docker-compose.override.yml up -d --pull always dev
 .devcontainer/boat-validate.sh --container roboboat_dev
 docker exec -it roboboat_dev bash
 ```
 
-For offline deployment, transfer the ARM64 image with `docker save` / `docker load`; Compose reuses the loaded image.
+Rerun the `up` command to update; `--pull always` replaces a stale local image. For offline deployment, transfer the ARM64 image with `docker save` / `docker load` and drop `--pull always`.
 
 The [retention workflow](.github/workflows/registry-retention.yml) keeps bounded candidate slots and release history. Inspect registry state without mutations using `.github/scripts/registry-retention.py --repository lunarzdev/astro audit`.
 
