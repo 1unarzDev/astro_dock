@@ -205,6 +205,9 @@ jobs:
 
   jetson-candidate:
     needs: deps
+    concurrency:
+      group: jetson-jp6-jazzy-release
+      cancel-in-progress: false
     runs-on: ${{ inputs.arm64_builder == 'self-hosted' && fromJSON('["self-hosted","linux","ARM64","arm64-builder"]') || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@v4
@@ -249,6 +252,9 @@ jobs:
           echo "$output"
           slot="$(grep '^slot=' <<<"$output" | tail -1 | cut -d= -f2-)"
           digest="$(grep '^digest=' <<<"$output" | tail -1 | cut -d= -f2-)"
+          jq -n --arg family jetson-jp6-jazzy --arg digest "$digest" \
+            --arg revision "$GITHUB_SHA" \
+            '{family: $family, digest: $digest, revision: $revision}' > candidate.json
           {
             echo "### Jetson candidate"
             echo
@@ -257,6 +263,12 @@ jobs:
             echo "Validate the immutable digest on the boat:"
             echo
             echo '```bash'
-            echo ".devcontainer/boat-validate.sh --promote ${REGISTRY_IMAGE}@${digest}"
+            echo './promote_jetson.sh jp6 user@your-jp6-host'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jetson-jp6-jazzy-candidate
+          path: candidate.json
+          overwrite: true
+          retention-days: 30

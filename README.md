@@ -284,15 +284,16 @@ This builds `core`; Jetson images use their platform-specific Dockerfiles. On Je
 
 For a persistent ARM64 build server, register a GitHub runner with `self-hosted`, `linux`, `ARM64`, and `arm64-builder` labels, then dispatch the image workflow with `arm64_builder=self-hosted`. This switches the JetPack 6 jobs; normal automatic builds use hosted runners. Publishing requires `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets, with Read, Write, and Delete access for retention. [Pull-request checks](.github/workflows/container-checks.yml) validate adapters, scripts, dependency locks, and image policy, then build `core` without publishing.
 
-Runtime tags select the current validated image, with `-prev` and `-old` retaining two rollback generations. `-next` and candidate slots are staging references. JetPack 6 candidates require hardware validation before promotion; use the immutable digest from the Actions summary on a JetPack 6 host, replacing `DIGEST` below:
+Runtime tags select the current validated image, with `-prev` and `-old` retaining two rollback generations. `-next` and candidate slots are staging references. Both Jetson families use the on-demand [promotion helper](promote_jetson.sh) from a machine with Bash, SSH, `jq`, and an authenticated GitHub CLI:
 
 ```bash
-.devcontainer/boat-validate.sh lunarzdev/astro@sha256:DIGEST
-# After reviewing validation, promote that candidate with Docker credentials:
-.devcontainer/boat-validate.sh --promote lunarzdev/astro@sha256:DIGEST
+./promote_jetson.sh jp5
+./promote_jetson.sh jp6 user@your-jp6-host
 ```
 
-Validation checks the container user, ROS, non-root CUDA, and live camera messages. Promotion repeats validation and rotates the JetPack 6 release tags only after it passes. Stop any existing camera publisher before validation.
+The helper selects the latest successful `main` build's immutable candidate, connects through `ssh tranquility` using Tranquility's keys, and checks ROS, non-root CUDA, and three live ZED frames on the Jetson. It then waits for [hosted CI](.github/workflows/promote-jetson.yml) to verify the build digest and rotate that family's tags, and pulls the release on the Jetson. It installs no services and leaves running containers unchanged. JP5 defaults to `roboboat@squirtle-jetson.local`; JP6 requires a compatible L4T R36 Jetson. Set `ASTRO_JETSON_GATEWAY` to another SSH gateway, or empty for a direct connection. An optional third argument selects a successful build run; candidate artifacts expire after 30 days, so rebuild if needed.
+
+Stop any existing camera publisher before validation. The probe uses isolated ROS domain 223 and removes its temporary container and helper. A failed check prevents promotion; repeating a promotion preserves rollback history. Docker Hub credentials stay in GitHub CI. For a manual diagnostic, run `.devcontainer/boat-validate.sh lunarzdev/astro@sha256:DIGEST` on either matching Jetson. Use the Compose command below to deploy after promotion.
 
 For standalone deployment on either Jetson generation, run the same Compose service VS Code uses from the repository root. `prebuild.sh` selects the JetPack 5 (Foxy) or 6 (Jazzy) image and domain, and the Jetson adapter restarts the container after reboots:
 

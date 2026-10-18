@@ -1,4 +1,5 @@
 name: Promote hardware-validated Jetson image
+run-name: ${{ inputs.family }} promotion ${{ inputs.digest }}
 on:
   workflow_dispatch:
     inputs:
@@ -6,16 +7,20 @@ on:
         type: choice
         required: true
         options: [jetson-jp5-foxy, jetson-jp6-jazzy]
+      run_id:
+        description: 'Successful main-branch build run'
+        required: true
       digest:
-        description: 'Hardware-validated sha256 digest (not a mutable tag)'
+        description: 'Immutable digest validated by promote_jetson.sh'
         required: true
       validation:
-        description: 'Host and successful GPU/camera validation notes'
+        description: 'Successful local CUDA and live-camera validation output'
         required: true
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: docker-hub-mutations
+  group: ${{ inputs.family }}-release
   cancel-in-progress: false
 jobs:
   promote:
@@ -27,15 +32,22 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Rotate the selected family only
+      - name: Verify build provenance and rotate the validated family
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           FAMILY: ${{ inputs.family }}
+          RUN_ID: ${{ inputs.run_id }}
           DIGEST: ${{ inputs.digest }}
           VALIDATION: ${{ inputs.validation }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 2
+          set -euo pipefail
+          candidate="$(.github/scripts/jetson-candidate.sh "$FAMILY" "$RUN_ID")"
+          test "$(jq -r .digest <<<"$candidate")" = "$DIGEST"
+          test -n "$VALIDATION"
+          revision="$(jq -r .revision <<<"$candidate")"
           case "$FAMILY" in
             jetson-jp5-foxy) expected=5 ;;
             jetson-jp6-jazzy) expected=6 ;;
@@ -43,6 +55,7 @@ jobs:
           esac
           image="lunarzdev/astro@${DIGEST}"
           labels="$(docker buildx imagetools inspect --format '{{json .Image.Config.Labels}}' "$image")"
-          jq -e --arg expected "$expected" '."org.astro.jetpack" == $expected' <<<"$labels"
+          jq -e --arg expected "$expected" --arg revision "$revision" \
+            '."org.astro.jetpack" == $expected and ."org.opencontainers.image.revision" == $revision' <<<"$labels"
           .github/scripts/registry-retention.py rotate "$FAMILY" "$image"
           printf 'Promoted %s at %s\n\n%s\n' "$FAMILY" "$DIGEST" "$VALIDATION" >> "$GITHUB_STEP_SUMMARY"
