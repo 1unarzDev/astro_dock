@@ -24,7 +24,7 @@ Usage: ./setup.linux.sh [options]
 
 Options:
   --dry-run                 Print commands without running them
-  --components LIST         clock,docker,gpu,devices,devtools,compose,gateway
+  --components LIST         clock,docker,gpu,devices,devtools,compose,gateway,transport
   --non-interactive         Disable prompts (requires --yes)
   --yes                     Approve the overall plan and every stage
   -h, --help                Show this help
@@ -320,14 +320,37 @@ stage_clock() {
 }
 
 stage_gateway() {
-    local subnet unit
-    subnet="$(. "$SCRIPT_DIR/config/boat-network.env" && echo "$BOAT_SUBNET")"
+    local subnet gateway_ip unit hook device
+    read -r subnet gateway_ip < <(. "$SCRIPT_DIR/config/boat-network.env"; printf '%s %s\n' "$BOAT_SUBNET" "$GATEWAY_IP")
     heading "Boat LAN internet gateway"
     echo "Forwards and NATs $subnet through this host's normal routing (WARP when connected),"
     echo "persisted as astro-gateway.service. Run it only on the device that serves as the boat gateway."
     [[ "$subnet" =~ ^[0-9.]+/[0-9]+$ ]] || { echo "Invalid BOAT_SUBNET in config/boat-network.env: $subnet" >&2; exit 2; }
     approve "Share this host's internet with $subnet?" || { SKIPPED+=(gateway); return; }
+    # The boat routes internet back through us; accepting its default route loops.
+    # A NetworkManager dispatcher claims the gateway address on whichever link joins the boat LAN.
+    if command -v nmcli >/dev/null 2>&1 && [[ "$(nmcli -g RUNNING general 2>/dev/null)" == running ]]; then
+        hook="$(mktemp)"
+        sed -e "s|@SUBNET@|$subnet|g" -e "s|@GATEWAY@|$gateway_ip|g" -e "s|@PREFIX@|${subnet#*/}|g" > "$hook" <<'EOF'
+#!/bin/sh
+# Claim the boat gateway address on whichever wired link joins the boat LAN.
+case "$2" in up|dhcp4-change) ;; *) exit 0 ;; esac
+ip -4 -o addr show dev "$1" to @SUBNET@ | grep -q . || exit 0
+uuid=$(nmcli -g GENERAL.CON-UUID device show "$1") && [ -n "$uuid" ] || exit 0
+nmcli -g ipv4.addresses connection show uuid "$uuid" | grep -q "@GATEWAY@/" &&
+    [ "$(nmcli -g ipv4.never-default connection show uuid "$uuid")" = yes ] && exit 0
+nmcli connection modify uuid "$uuid" +ipv4.addresses @GATEWAY@/@PREFIX@ ipv4.never-default yes ipv6.never-default yes
+nmcli device reapply "$1"
+EOF
+        run sudo install -m 0755 "$hook" /etc/NetworkManager/dispatcher.d/90-astro-gateway
+        rm -f "$hook"
+        for device in $(nmcli -g DEVICE device); do
+            run sudo /etc/NetworkManager/dispatcher.d/90-astro-gateway "$device" up
+        done
+    fi
     unit="$(mktemp)"
+    # Rules name no interfaces except docker0, which is never a target for the boat LAN.
+    # They go in DOCKER-USER when Docker owns FORWARD. Doubled dollars are systemd's escape.
     cat > "$unit" <<EOF
 [Unit]
 Description=Share this host's internet with the boat LAN ($subnet)
@@ -337,11 +360,11 @@ PartOf=docker.service iptables.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Rules name no interfaces: traffic follows the host's routing, so it uses WARP
-# when connected and the default uplink otherwise. Each rule is added once.
-ExecStart=/bin/sh -c 'iptables -C FORWARD -s $subnet -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -s $subnet -j ACCEPT'
-ExecStart=/bin/sh -c 'iptables -C FORWARD -d $subnet -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -d $subnet -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
-ExecStart=/bin/sh -c 'iptables -t nat -C POSTROUTING -s $subnet ! -d $subnet -j MASQUERADE 2>/dev/null || iptables -t nat -I POSTROUTING 1 -s $subnet ! -d $subnet -j MASQUERADE'
+# Traffic follows the host's routing, so it uses WARP when connected and the
+# default uplink otherwise. Each rule is added once.
+ExecStart=/bin/sh -c 'c=FORWARD; iptables -nL DOCKER-USER >/dev/null 2>&1 && c=DOCKER-USER; r() { t=\$\$1; k=\$\$2; shift 2; iptables -t \$\$t -C \$\$k "\$\$@" 2>/dev/null || iptables -t \$\$t -I \$\$k 1 "\$\$@"; }; r filter \$\$c -s $subnet ! -o docker0 -j ACCEPT; r filter \$\$c -d $subnet -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; r nat POSTROUTING -s $subnet ! -d $subnet ! -o docker0 -j MASQUERADE'
+# Keep the boat LAN on the main table ahead of WARP's rule at 9999.
+ExecStart=/bin/sh -c 'ip rule show priority 9000 | grep -q "to $subnet" || ip rule add priority 9000 to $subnet lookup main'
 
 [Install]
 WantedBy=multi-user.target
@@ -360,6 +383,58 @@ EOF
     COMPLETED+=(gateway)
 }
 
+stage_transport() {
+    local version=1.10.1 zip_sha=fdb64d942d4b6beccbe9b1f8a359a01a2fca95a023c27535bf97b233603fad5f
+    local host distro subnet transport_ip work config unit
+    host="$(uname -n)"
+    case "$host" in
+        blastoise*|squirtle*) host="${host%%[-.]*}" ;;
+        *) echo "No transport config for host $host; expected blastoise or squirtle." >&2; exit 2 ;;
+    esac
+    read -r subnet transport_ip < <(. "$SCRIPT_DIR/config/boat-network.env"; printf '%s %s\n' "$BOAT_SUBNET" "$BOAT_TRANSPORT_IP")
+    # Foxy only on JetPack 5; every other host runs Jazzy.
+    distro=jazzy
+    grep -qs 'R35' /etc/nv_tegra_release && distro=foxy
+    heading "ROS 2 zenoh transport bridge"
+    echo "Installs zenoh-bridge-ros2dds $version and ros-transport.service for $host (ROS $distro)."
+    echo "It cross-connects the boat and Jetson DDS domains for the listed /transport topics only."
+    [[ "$ARCH" == aarch64 ]] || { echo "The pinned bridge build is aarch64 only." >&2; exit 2; }
+    approve "Install the transport bridge?" || { SKIPPED+=(transport); return; }
+    work="$(mktemp -d)"
+    config="$work/config.json5"
+    unit="$work/ros-transport.service"
+    sed "s/@BOAT_TRANSPORT_IP@/$transport_ip/" "$SCRIPT_DIR/config/ros-transport/$host.json5" > "$config"
+    # Cyclone matches a network address with a zero host part against the interfaces,
+    # so the bridge follows the boat LAN whichever address DHCP hands out.
+    cat > "$unit" <<EOF
+[Unit]
+Description=ROS 2 zenoh transport bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roboboat
+Environment=ROS_DISTRO=$distro
+Environment='CYCLONEDDS_URI=<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="${subnet%/*}"/></Interfaces></General></Domain></CycloneDDS>'
+ExecStart=/usr/local/lib/ros-transport/zenoh-bridge-ros2dds -c /etc/ros-transport/config.json5
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    run curl -fsSL -o "$work/bridge.zip" "https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/download/$version/zenoh-plugin-ros2dds-$version-aarch64-unknown-linux-gnu-standalone.zip"
+    run_shell "echo '$zip_sha  $work/bridge.zip' | sha256sum -c -"
+    run python3 -m zipfile -e "$work/bridge.zip" "$work/bridge"
+    run sudo install -D -m 0755 "$work/bridge/zenoh-bridge-ros2dds" /usr/local/lib/ros-transport/zenoh-bridge-ros2dds
+    run sudo install -D -m 0644 "$config" /etc/ros-transport/config.json5
+    run sudo install -m 0644 "$unit" /etc/systemd/system/ros-transport.service
+    rm -rf "$work"
+    run sudo systemctl daemon-reload
+    run sudo systemctl enable ros-transport.service
+    run sudo systemctl restart ros-transport.service
+    COMPLETED+=(transport)
+}
+
 main() {
     detect_platform
     show_probe
@@ -374,6 +449,7 @@ main() {
     has_component devtools && stage_devtools
     has_component compose && stage_compose
     has_component gateway && stage_gateway
+    has_component transport && stage_transport
 
     heading "Summary"
     $DRY_RUN && printf 'Planned:   %s\n' "${COMPLETED[*]:-none}" || printf 'Completed: %s\n' "${COMPLETED[*]:-none}"
