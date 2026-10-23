@@ -189,7 +189,7 @@ Containers share the host clock. For an isolated network with a reachable NTP se
 timedatectl status
 ```
 
-Boat devices reach `time.cloudflare.com` through the gateway laptop; set `ASTRO_NTP_SERVER` only when a local time server is available. Offline hosts need an available time source or battery-backed RTC. Stop control nodes and actuators before clock steps.
+Boat devices reach `time.cloudflare.com` through the gateway laptop; set `ASTRO_NTP_SERVER` only when a local time server is available. With no internet in the field, run `ASTRO_NTP_ALLOW=192.168.0.0/24 ./setup.linux.sh --components clock` on the ODROID (chrony) to serve boat time at local stratum 10, and `ASTRO_NTP_SERVER=192.168.0.152` on squirtle to follow it. Offline hosts need an available time source or battery-backed RTC. Stop control nodes and actuators before clock steps.
 
 If a Linux host has the wrong time, the common systemd recovery path is:
 
@@ -230,7 +230,7 @@ On the gateway device (any Linux host), give its LAN interface `GATEWAY_IP` and 
 
 Keep the boat LAN and internet uplink on different subnets. With NetworkManager, the stage also installs a dispatcher that gives any link that joins the boat LAN `GATEWAY_IP` and marks its profile `never-default`, so the internet follows the uplink rather than looping through the boat router. Other network managers need the boat interface configured without a default route.
 
-On the boat and Jetson computers, `./setup.linux.sh --components transport` installs the pinned zenoh bridge (`config/ros-transport/`) as `ros-transport.service`. The Jetson connects to `BOAT_TRANSPORT_IP`, the boat's reserved address.
+On the boat and Jetson computers, `./setup.linux.sh --components transport` installs the pinned zenoh bridge (`config/ros-transport/`) as `ros-transport.service`. The Jetson connects to `BOAT_TRANSPORT_IP`, the boat's reserved address. It also raises `net.core.rmem_max` to 4 MiB (`/etc/sysctl.d/90-astro-dds.conf`) so DDS bursts fit the UDP receive buffer; `config/fastdds.xml` requests that size with `receiveBufferSize`, because Fast DDS ignores `rmem_max` alone and sizes sockets from `rmem_default`.
 
 | Transport topic | Direction |
 | --- | --- |
