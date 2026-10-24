@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import sys
-import shlex
 import shutil
 import tempfile
 import yaml
@@ -90,6 +89,15 @@ def render(defaults, selected, inherited, adapter, transport, output, platform):
     projection = yaml.safe_load(inputs['adapter.yaml'])
     if not isinstance(projection.get('services', {}).get('dev'), dict):
         raise ValueError('adapter requires dev service')
+    workspace = output.parent.parent.resolve()
+    data_host = (workspace / result['effective']['data.root'][len(WS) + 1:]).resolve()
+    if not data_host.is_relative_to(workspace):
+        raise ValueError('data path escapes workspace through symlink')
+    existing = data_host
+    while not existing.exists():
+        existing = existing.parent
+    if not existing.is_dir() or not os.access(existing, os.W_OK):
+        raise ValueError('data path needs writable workspace ancestor')
     parent = output.parent / 'run-generations'
     parent.mkdir(exist_ok=True)
     generation = Path(tempfile.mkdtemp(prefix='run-', dir=parent))
@@ -101,9 +109,12 @@ def render(defaults, selected, inherited, adapter, transport, output, platform):
                    'RMW_IMPLEMENTATION': 'rmw_fastrtps_cpp',
                    'FASTDDS_DEFAULT_PROFILES_FILE': container + '/fastdds.xml',
                    'FASTRTPS_DEFAULT_PROFILES_FILE': container + '/fastdds.xml',
-                   'ASTRO_RUN_GENERATION': container,
+                   'ASTRO_RUN_GENERATION': container, 'ASTRO_RUN_MANAGED': '1',
                    'BASH_ENV': WS + '/.devcontainer/dev.bashrc'}
     result['environment'] = environment
+    result['adapter_derivations'] = {k: projection['services']['dev'].get(k)
+                                     for k in ('hostname', 'extra_hosts', 'group_add')}
+    result['platform'] = platform
     result['inherited_adapter'] = {k: inherited[k] for k in
                                   ('ASTRO_HOSTNAME', 'DISPLAY') if k in inherited}
     dev = projection['services']['dev']
@@ -155,6 +166,15 @@ def verify(generation, inherited=None):
     return environment
 
 
+def catalog_bundle():
+    """Explicit installed DescriptorBundle provider; no discovery or mutation rights."""
+    from mhseals_config.catalog import DescriptorBundle
+    resources = Path(sys.prefix) / 'share/astro-run-config'
+    return DescriptorBundle.read_yaml((resources / 'run-catalog.yaml').read_text(),
+        {'run-defaults': (resources / 'run-defaults.yaml').read_bytes()},
+        {'astro.static-linux.compiler': compile_config}, {'astro.static-linux': '0.1.0'})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=os.environ.get('ASTRO_RUN_CONFIG'))
@@ -169,7 +189,7 @@ def main():
     try:
         if args.verify:
             environment = verify(args.verify, None if args.restore else dict(os.environ))
-            print('\n'.join('export ' + k + '=' + shlex.quote(v) for k, v in environment.items()))
+            print('\n'.join(k + '\t' + v for k, v in environment.items()))
         elif args.config and args.defaults and args.output and args.adapter and args.transport:
             print(render(args.defaults, args.config, dict(os.environ), args.adapter,
                          args.transport, args.output, args.platform))
