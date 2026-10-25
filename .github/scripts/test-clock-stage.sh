@@ -41,6 +41,21 @@ grep -Fxq 'local stratum 10' "$sources/astro.conf" || fail "local stratum missin
 grep -Fxq "confdir $sources" "$etc/chrony.conf" || fail "confdir not added"
 grep -Fxq "sourcedir $sources" "$etc/chrony.conf" || fail "sourcedir not added"
 
+# The boat server also follows the operator laptops, listed first and never preferred.
+read -r -a operators < <(. "$root/config/boat-network.env"; echo "$BOAT_OPERATOR_TIME_SERVERS")
+((${#operators[@]})) || fail "no operator time servers in boat-network.env"
+for op in "${operators[@]}"; do
+    grep -Fxq "server $op iburst" "$sources/boat.sources" || fail "operator $op not a source"
+done
+[[ "$(head -1 "$sources/boat.sources")" == "server ${operators[0]} iburst" ]] || fail "operator not listed first"
+
+# An operator laptop serves the subnet only while synchronized: no local stratum.
+out="$(ASTRO_NTP_ALLOW=operator clock)"
+grep -q "Serves time to $subnet (chrony allow) while" <<<"$out" || fail "operator serve message"
+grep -Fxq "allow $subnet" "$sources/astro.conf" || fail "operator allow missing"
+! grep -q 'local stratum' "$sources/astro.conf" || fail "operator serves at local stratum"
+! grep -q "server ${operators[0]} " "$sources/boat.sources" || fail "operator follows itself"
+
 # A boat client: prefers the boat server, polls it fast, keeps the public fallback.
 out="$(ASTRO_NTP_SERVER=boat clock)"
 grep -q "at: $server\.$" <<<"$out" || fail "boat server not resolved"
@@ -67,9 +82,65 @@ out="$(ASTRO_NTP_SERVER=10.1.2.3 clock --dry-run)"
 grep -q 'Prefers' <<<"$out" || fail "dry run polling message missing"
 [[ ! -e "$sources/boat.sources" && -e "$sources/boat-serve.conf" ]] || fail "dry run wrote files"
 
+# Serving time installs chrony when missing and disables systemd-timesyncd, once: the stub package
+# managers create chronyd and the stub systemctl keeps timesyncd's state; PATH hides a real chronyd.
+safe="$tmp/safe" state="$tmp/state" log="$tmp/calls.log"
+mkdir -p "$safe" "$state"
+for f in /usr/bin/* /bin/*; do
+    case "${f##*/}" in chronyd|sudo|systemctl|pacman|apt-get|dnf|timedatectl) ;; *) ln -sf "$f" "$safe/${f##*/}" 2>/dev/null || true ;; esac
+done
+rm -f "$stubs/chronyd"
+for pm in pacman apt-get dnf; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s"\ncase "$*" in *install*|*-S*) printf "#!/bin/sh\\nexit 0\\n" > "%s/chronyd"; chmod +x "%s/chronyd" ;; esac\n' \
+        "$pm" "$log" "$stubs" "$stubs" > "$stubs/$pm"
+done
+cat > "$stubs/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$log"
+case "\$1:\$*" in
+    list-unit-files:*) echo systemd-timesyncd.service enabled ;;
+    is-active:*|is-enabled:*) [ -e "$state/timesyncd" ] && exit 0; exit 3 ;;
+    disable:*timesyncd*) rm -f "$state/timesyncd" ;;
+esac
+exit 0
+EOF
+chmod +x "$stubs"/*
+touch "$state/timesyncd"
+operator() {
+    : > "$log"
+    PATH="$stubs:$safe" ASTRO_NTP_ALLOW=operator ASTRO_CHRONY_CONF="$etc/chrony.conf" \
+        "$root/setup.linux.sh" --non-interactive --yes --components clock 2>&1
+}
+printf 'confdir x\n' > "$etc/chrony.conf"
+operator >/dev/null || fail "operator run failed"
+grep -Eq '^(pacman .*-S .*chrony|apt-get install .*chrony|dnf .*install chrony)' "$log" || fail "chrony not installed"
+grep -Fq 'systemctl disable --now systemd-timesyncd' "$log" || fail "timesyncd not disabled"
+[[ ! -e "$state/timesyncd" ]] || fail "timesyncd still enabled"
+# The second run installs and disables nothing.
+operator >/dev/null || fail "second operator run failed"
+! grep -Eq '^(pacman|apt-get|dnf)' "$log" || fail "second run touched the package manager"
+! grep -Fq 'disable' "$log" || fail "second run disabled again"
+grep -Fq 'enable --now' "$log" || fail "chrony not enabled"
+# A boat client (the Orin) switches from timesyncd to chrony the same way; a public client does not.
+for mode in boat time.google.com; do
+    rm -f "$stubs/chronyd"; touch "$state/timesyncd"
+    : > "$log"
+    PATH="$stubs:$safe" ASTRO_NTP_SERVER=$mode ASTRO_CHRONY_CONF="$etc/chrony.conf" \
+        "$root/setup.linux.sh" --non-interactive --yes --dry-run --components clock >"$tmp/out.txt" 2>&1 || fail "$mode client run failed"
+    if [[ $mode == boat ]]; then
+        grep -Eq '^ +\$ sudo (pacman|apt-get|dnf)' "$tmp/out.txt" || fail "boat client: chrony not installed"
+        grep -Fq 'disable --now systemd-timesyncd' "$tmp/out.txt" || fail "boat client: timesyncd not disabled"
+    else
+        ! grep -Eq 'sudo (pacman|apt-get|dnf)|disable' "$tmp/out.txt" || fail "public client switched to chrony"
+    fi
+done
+rm -f "$stubs"/{pacman,apt-get,dnf}
+printf '#!/bin/sh\nexit 0\n' > "$stubs/chronyd"
+printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\nexit 0\n' > "$stubs/systemctl"
+
 # Without chrony (timesyncd active) the chrony polling message is not printed.
 printf '#!/bin/sh\n[ "$1" = list-unit-files ] && echo systemd-timesyncd.service enabled\nexit 0\n' > "$stubs/systemctl"
-out="$(ASTRO_NTP_SERVER=boat clock --dry-run)"
+out="$(ASTRO_NTP_SERVER=time.google.com clock --dry-run)"
 ! grep -q 'Prefers' <<<"$out" || fail "polling message on the timesyncd path"
 grep -q 'timesyncd.conf.d/60-astro.conf' <<<"$out" || fail "timesyncd path not taken"
 
