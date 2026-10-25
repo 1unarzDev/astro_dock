@@ -184,6 +184,54 @@ sudo reboot
 
 Everything boat-specific is here; the rest of this README is project-agnostic. The boat LAN is defined once in [`config/boat-network.env`](config/boat-network.env): subnet, router, gateway device, DHCP range, reservations and DNS.
 
+The operator laptop (tranquility) is the gateway and reaches the boat over a bridged Ubiquiti link, so every device below is on one flat layer-2 LAN, `192.168.0.0/24`:
+
+```mermaid
+flowchart LR
+  net((Internet / WARP)) --- T
+  subgraph Operator
+    T["tranquility .2<br/>gateway, enp0s20f0u1"] --- B["Bullet AC .21<br/>station"]
+  end
+  B -. "airMAX 5 GHz<br/>SSID blastoise" .- R
+  subgraph Boat
+    R["Rocket 5AC Lite .22<br/>AP"] --- D["DD-WRT router .1<br/>DHCP, Wi-Fi"]
+    D --- O["blastoise-odroid .152"]
+    D --- J["blastoise-jetson .153"]
+    D --- L["VLP16 lidar .201"]
+  end
+```
+
+| Address | Device | Source |
+| --- | --- | --- |
+| .1 | DD-WRT router: DHCP, DNS, Wi-Fi | static, `router_setup.sh` |
+| .2 | Gateway laptop | static on its LAN profile |
+| .21 / .22 | Bullet AC / Rocket 5AC Lite management | set on each radio |
+| .100–.149 | DHCP pool | router |
+| .152 / .153 | Boat computer / Jetson | DHCP reservations (`STATIC_LEASES`) |
+| .201 | VLP16 lidar (factory .1.201, re-addressed) | static on the sensor |
+
+- **Radio link.** A point-to-point airMAX AC bridge on airOS 8.7.1. Both radios run network mode `bridge` with WDS (transparent bridging) on, so boat hosts see the laptop's own MAC.
+
+  | Setting | Rocket 5AC Lite (.22) | Bullet AC `B-DB-AC` (.21) |
+  | --- | --- | --- |
+  | Role | access point (PtP) | station |
+  | SSID / security | `blastoise`, WPA2-AES | `blastoise`, WPA2-AES |
+  | Frequency / width | 5165 MHz, 40 MHz | follows the AP |
+  | Management address | static on `br0`, link-local alias on | static on `br0`, link-local alias on |
+
+  The addresses, MACs, roles and SSID are the `UBNT_*` values in `config/boat-network.env`. [`ubiquiti_setup.sh`](ubiquiti_setup.sh) uses them:
+  - `verify [--via tranquility]` is read-only. It pings the radios, router and boat computer, checks ARP against the MACs, and sends one UBNT discovery probe that prints each radio's model, firmware, SSID, mode and addresses.
+  - `snapshot bullet|rocket` saves the radio's `/tmp/system.cfg` under `~/.local/state/astro_dock/ubiquiti/` (mode 600). It is also an airOS backup you can upload in the web UI (System → Configuration Management).
+  - `apply bullet|rocket` changes only the existing keys listed in `UBNT_<RADIO>_CFG`, after a snapshot and after you type `APPLY`. It runs the change as a RAM-only trial (`rc.softrestart test`) with a timer that reboots the radio into its saved config after 300 s. Typing `KEEP` writes the trial to flash and cancels the timer, so until then a reboot or power cycle also restores the saved config.
+
+  `apply` handles one radio at a time and refuses while the other radio is unreachable or has a pending trial. It also refuses management-address keys and link-shared keys (SSID, security, WPA key, mode, WDS, frequency, width, channel shift, DFS, scan list, country), because changing them on one radio drops the link. Change those in the airOS UI, the far radio first (the Rocket AP, from tranquility) and then the near one; frequency and width are set on the AP only. Run `snapshot` and `apply` from a boat-LAN host, or set `UBNT_JUMP`.
+- **Credentials** are never in the repo. Copy [`.env.example`](.env.example) to the ignored `.env` (or symlink it to a mode-600 file elsewhere). `ubiquiti_setup.sh` reads `UBNT_*` from it and `router_setup.sh` reads `ROUTER_*` and `BOAT_WIFI_PASSWORD`; empty values fall back to prompts.
+- **Radio recovery.** If a radio is unreachable at its LAN address, connect a host to the radio's PoE LAN port and browse to the link-local address that `verify` printed (give the host a `169.254.0.0/16` address). As a last resort, hold the reset button for about 10 s to restore factory defaults (`192.168.1.20`). Then upload the latest snapshot, or set the values in the table plus the WPA key, and run `verify`.
+- **To fill** (owner):
+  - Physical placement and wiring: which end the router and each radio sit on, and what connects to the laptop's `enp0s20f0u1`.
+  - Where the team keeps the radio and router passwords and the WPA key, outside `.env`.
+  - The Rocket's own default gateway is `192.168.1.1`, which is off this subnet; set it to the router in the airOS UI if the radio needs NTP or firmware checks.
+
 - **Router.** [`router_setup.sh`](router_setup.sh) configures a DD-WRT router over SSH from those values: DHCP, DNS and WPA2 Wi-Fi, with router WAN/NAT disabled. Addresses, SSID and credentials are prompted. `--dry-run` inspects without changing anything; applying confirms, backs up NVRAM when supported, reboots and verifies. State lives in the ignored `router_setup_state/`.
 - **Reservations** sit above the DHCP pool. `./setup.linux.sh --components boat` on each boat computer drops any hand-set wired address so DHCP supplies it, the gateway and DNS, turns Wi-Fi off, and raises `net.core.rmem_max` to the 4 MiB that `config/fastdds.xml` requests.
 
