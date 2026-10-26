@@ -19,13 +19,18 @@ hw_load_env() {
 }
 
 # hw_secrets: the secrets file (ASTRO_SECRETS, default ~/.config/astro/secrets.env), refused unless
-# private (mode 600 or 400), then a legacy astro_dock/.env (ASTRO_ENV_FILE) with a warning, for one release.
+# private (mode 600 or 400) and outside every git work tree (a symlink is followed: one commit or
+# `git add -f` away from a remote), then a legacy astro_dock/.env (ASTRO_ENV_FILE) with a warning, for one release.
 hw_secrets() {
-    local legacy=${ASTRO_ENV_FILE:-$HW_ROOT/.env} mode
+    local legacy=${ASTRO_ENV_FILE:-$HW_ROOT/.env} mode real
     HW_SECRETS=${ASTRO_SECRETS:-${XDG_CONFIG_HOME:-$HOME/.config}/astro/secrets.env}
     if [[ -e $HW_SECRETS ]]; then
         mode=$(stat -L -c %a -- "$HW_SECRETS") || die "Cannot stat $HW_SECRETS"
         [[ $mode == [46]00 ]] || die "$HW_SECRETS is mode $mode; secrets must be private: chmod 600 $HW_SECRETS"
+        real=$(realpath -e -- "$HW_SECRETS") || die "Cannot resolve $HW_SECRETS"
+        if [[ $(git -C "$(dirname -- "$real")" rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
+            die "$HW_SECRETS resolves to $real, inside a git work tree; move it to ~/.config/astro/secrets.env (mode 600)"
+        fi
         hw_load_env "$HW_SECRETS"
     fi
     if [[ -f $legacy && -s $legacy ]]; then
@@ -59,7 +64,10 @@ hw_profiles_missing() {
 
 # hw_init: layers environment > secrets file > the profile chain (devices/profile.py). Every profile of
 # the root loads and is checked; resolution picks this machine's host (--host/ASTRO_HOST, else hostname or
-# a permanent MAC in a registry's STATIC_LEASES) and vessel (--vessel/ASTRO_VESSEL, else the host's).
+# a permanent MAC in a registry's STATIC_LEASES) and vessel (--vessel/ASTRO_VESSEL, else the host's). A host
+# with the operator role, an unlisted --host NAME, or an unlisted machine with an address on exactly one
+# vessel's BOAT_SUBNET is a control station (HW_SELF_MEMBER, the fleet's station member; HW_SELF_ROLES);
+# a boat computer never is.
 # ASTRO_PROFILE is the vessel's old name, for one release. ASTRO_PROFILE_DIR (a directory) is for tests.
 # Sets HW_PROFILE (the vessel's directory, else the fleet's), HW_PROFILE_CHAIN, HW_PROFILE_KINDS,
 # HW_SCOPE_ERROR (non-empty without a vessel), ASTRO_HOST, ASTRO_VESSEL, ASTRO_NETWORK_ENV and
