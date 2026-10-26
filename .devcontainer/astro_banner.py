@@ -14,12 +14,13 @@ sys.path.insert(0, str(HERE))  # python3 -I leaves the script's directory off th
 from astro_banner_stats import collect, read  # noqa: E402
 
 CONFIGS = (HERE.parent / 'config' / 'banner.yaml', Path.home() / '.config' / 'astro' / 'banner.yaml')
-# Star glyphs by brightness: near, mid and distant.
-STARS = {'✦': 'star', '⋆': 'faint', '+': 'faint', '·': 'dim', '.': 'dim'}
-# 16-colour code and soft truecolour per tone (cx: 16 ANSI colours, cyan accent).
-TONES = {'accent': (36, (125, 196, 228)), 'ok': (32, (166, 218, 149)), 'warn': (33, (238, 212, 159)),
-         'bad': (31, (237, 135, 150)), 'dim': (90, (110, 115, 141)), 'star': (37, (244, 219, 214)),
-         'faint': (37, (183, 189, 222))}
+# Star glyphs: bright ones in the star tone, the rest grey.
+STARS = {'✦': 'star', '⋆': 'dim', '+': 'dim', '·': 'dim', '.': 'dim'}
+# One small palette, as in cx: a cyan accent for labels and the title, grey for
+# separators and secondary text, and warn/bad only where something needs a look.
+# Healthy values stay in the terminal's own colour. 16-colour code, then soft truecolour.
+TONES = {'accent': (36, (125, 196, 228)), 'warn': (33, (238, 212, 159)),
+         'bad': (31, (237, 135, 150)), 'dim': (90, (110, 115, 141)), 'star': (37, (202, 211, 245))}
 # One-for-one so widths, and with them the layout, survive the ASCII fallback;
 # braille shading becomes a density ramp by its dot count.
 ASCII = str.maketrans('█▓▒░▄▀▟▙▛▜▁▔─━═│║╭╮╰╯╗╔╝╚·✦⋆…↑✓✗±▰▱',
@@ -187,6 +188,20 @@ def color_depth(setting, env):
     return 8 if '256' in env.get('TERM', '') else 4
 
 
+def wants_ascii(setting, env):
+    """ASTRO_BANNER_CHARSET=ascii|unicode wins, then config charset; auto falls back to ASCII
+    when the locale names a non-UTF-8 charset (python3 -I coerces its own stdout to UTF-8 under
+    LANG=C, so the locale is read directly) or the output encoding is not UTF-8. An unset locale
+    (a container) is trusted to the output encoding."""
+    setting = env.get('ASTRO_BANNER_CHARSET') or setting
+    if setting in ('ascii', 'unicode'):
+        return setting == 'ascii'
+    locale = env.get('LC_ALL') or env.get('LANG') or env.get('LC_CTYPE') or ''  # not LC_CTYPE first: Python sets it to C.UTF-8 under LANG=C
+    if locale and 'utf' not in locale.lower():
+        return True
+    return 'utf' not in (sys.stdout.encoding or '').lower()
+
+
 def terminal_size(env):
     try:
         size = os.get_terminal_size(sys.stdout.fileno())
@@ -215,8 +230,7 @@ def render(env, cols, rows, config=None, now=None):
             break
     else:
         return ''
-    charset = config.get('charset', 'auto')
-    ascii_only = charset == 'ascii' or (charset == 'auto' and 'utf' not in (sys.stdout.encoding or '').lower())
+    ascii_only = wants_ascii(config.get('charset', 'auto'), env)
     return to_text([[]] + lines, color_depth(config.get('color', 'auto'), env), ascii_only)
 
 
