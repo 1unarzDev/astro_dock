@@ -1,7 +1,8 @@
-"""setup.linux.sh --components repos: clone and build a host's repositories from the profile's hosts.yaml.
+"""setup.linux.sh --components repos: clone and build this computer's repositories (hosts.yaml repos.all and
+repos.ROLE of its roles, from sources) on the fixture fleet tests/data/profiles.
 
-Runs the real setup.linux.sh, hw.sh and devices/ copied into a scratch workspace with its own profile;
-git clone, colcon and docker are stand-ins that log, so nothing is fetched or built.
+Runs the real setup.linux.sh, hw.sh and devices/ copied into a scratch workspace; git clone, git submodule,
+colcon and docker are stand-ins that log, so nothing is fetched or built.
 """
 import os
 from pathlib import Path
@@ -11,18 +12,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-HOSTS = '''driver: hosts/fleet
-repos: [alpha]
-clone:
-  boat-1: [alpha, beta]
-  empty-ish: [gamma]
-sources:
-  alpha: {url: https://example.invalid/alpha.git}
-  beta: {url: https://example.invalid/beta.git, branch: ros2}
-'''
-# clone: log and create the target; everything else goes to the real git.
+FIXTURE = ROOT / 'tests/data/profiles'
+# clone: log and create the target; submodule update: log and check out the fixture; the rest is real git.
 GIT = '''#!/usr/bin/env bash
 if [ "$1" = clone ]; then echo "git $*" >> "$LOG"; mkdir -p "${@: -1}"; exit 0; fi
+if [ "$1" = -C ] && [ "$3" = submodule ]; then echo "git $*" >> "$LOG"; cp -r "$FIXTURE/." "$2/profiles/"; exit 0; fi
 exec %s "$@"
 '''
 # list prints one package per base path; build logs its directory and arguments.
@@ -30,9 +24,12 @@ COLCON = '''#!/usr/bin/env bash
 if [ "$1" = list ]; then shift 3; for p in "$@"; do echo "${p##*/}_pkg"; done; exit 0; fi
 echo "colcon $PWD $*" >> "$LOG"
 '''
+# ps prints the container id when the filters name the Compose project's dev service.
 DOCKER = '''#!/usr/bin/env bash
 echo "docker $*" >> "$LOG"
-[ "$1" = inspect ] && echo "$RUNNING"
+if [ "$1" = ps ]; then
+    case "$*" in *"label=com.docker.compose.project=$PROJECT "*"label=com.docker.compose.service=dev"*) echo "$RUNNING" ;; esac
+fi
 exit 0
 '''
 
@@ -43,13 +40,10 @@ class SetupRepos(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.ws = self.tmp / 'ws'
-        (self.ws / 'config/profiles/test').mkdir(parents=True)
+        self.ws.mkdir()
         for name in ('setup.linux.sh', 'hw.sh'):
             shutil.copy2(ROOT / name, self.ws / name)
         shutil.copytree(ROOT / 'devices', self.ws / 'devices')
-        (self.ws / 'config/net.env').write_text('ADDR=10.0.0.1\n')
-        (self.ws / 'config/profiles/test/profile.env').write_text('ASTRO_NETWORK_ENV=config/net.env\n')
-        (self.ws / 'config/profiles/test/hosts.yaml').write_text(HOSTS)
         (self.ws / 'src/beta').mkdir(parents=True)           # already checked out: kept
         subprocess.run(['git', 'init', '-q', str(self.ws)], check=True)
         self.log = self.tmp / 'log'
@@ -63,15 +57,18 @@ class SetupRepos(unittest.TestCase):
         path.write_text(text)
         path.chmod(0o755)
 
-    def setup(self, *args, colcon=True, running='false'):
+    def setup(self, *args, colcon=True, running='', profiles=FIXTURE, **extra):
         path = [str(self.bin)]
         if colcon:
             self.tool('colcon', COLCON, self.tmp / 'colcon')
             path.append(str(self.tmp / 'colcon'))
-        env = {**os.environ, 'PATH': ':'.join(path + [os.environ['PATH']]), 'LOG': str(self.log),
-               'RUNNING': running, 'ASTRO_ENV_FILE': '/dev/null'}
-        for key in ('ASTRO_PROFILE', 'ASTRO_PROFILE_DIR', 'HW_REPOS'):
-            env.pop(key, None)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('ASTRO_', 'HW_'))}
+        env.update(PATH=':'.join(path + [os.environ['PATH']]), LOG=str(self.log), RUNNING=running,
+                   PROJECT='fixture_project', FIXTURE=str(FIXTURE), ASTRO_ENV_FILE='/dev/null',
+                   ASTRO_SECRETS=str(self.tmp / 'none'), HW_HOSTNAME='innovation',
+                   HW_SYSFS_NET=str(self.tmp / 'nosys'), **extra)
+        if profiles:
+            env['ASTRO_PROFILES'] = str(profiles)
         run = subprocess.run(['bash', str(self.ws / 'setup.linux.sh'), '--components', 'repos', '--yes',
                               '--non-interactive', *args], capture_output=True, text=True, env=env, timeout=60)
         calls = self.log.read_text().splitlines() if self.log.exists() else []
@@ -81,53 +78,73 @@ class SetupRepos(unittest.TestCase):
     def excluded(self):
         return (self.ws / '.git/info/exclude').read_text().splitlines()
 
-    def test_clones_missing_repos_on_their_branch_and_builds_their_packages(self):
-        run, calls = self.setup('--host', 'boat-1')
+    def test_clones_the_hosts_missing_repos_on_their_branch_and_builds_their_packages(self):
+        run, calls = self.setup('--host', 'a-cam')                  # all + camera (vessel a replaces camera)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('alpha https://example.invalid/alpha.git main', run.stdout)
         self.assertIn('beta https://example.invalid/beta.git ros2', run.stdout)
         self.assertIn('src/beta exists; keeping it.', run.stdout)
         self.assertEqual(calls, [
             'git clone --branch main https://example.invalid/alpha.git %s/src/alpha' % self.ws,
-            'colcon %s build --symlink-install --packages-up-to alpha_pkg beta_pkg' % self.ws])
+            'git clone --branch main https://example.invalid/delta.git %s/src/delta' % self.ws,
+            'colcon %s build --symlink-install --packages-up-to alpha_pkg beta_pkg delta_pkg' % self.ws])
         self.assertTrue((self.ws / 'src/alpha').is_dir())
         self.assertEqual(self.excluded().count('/src/alpha/'), 1)
         self.assertEqual(self.excluded().count('/src/beta/'), 1)
         self.assertIn('Completed: repos', run.stdout)
-        run, calls = self.setup('--host', 'boat-1')              # rerun: nothing cloned, nothing re-excluded
+        run, calls = self.setup('--host', 'a-cam')              # rerun: nothing cloned, nothing re-excluded
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertFalse([c for c in calls if c.startswith('git clone')])
         self.assertEqual(self.excluded().count('/src/alpha/'), 1)
 
-    def test_without_colcon_it_builds_in_the_running_dev_container(self):
-        run, calls = self.setup('--host', 'boat-1', colcon=False, running='true')
+    def test_without_colcon_it_builds_in_the_compose_projects_dev_container(self):
+        run, calls = self.setup('--host', 'a-pc', colcon=False, running='c0ffee')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('docker exec roboboat_dev bash -c cd "$ROS_WS" && colcon build --symlink-install '
-                      '--packages-up-to $(colcon list --names-only --base-paths src/alpha src/beta)', calls)
-        run, calls = self.setup('--host', 'boat-1', colcon=False, running='false')
-        self.assertIn('Start the dev container (roboboat_dev), then build inside it', run.stderr)
+        self.assertIn('docker ps -q --filter label=com.docker.compose.project=fixture_project '
+                      '--filter label=com.docker.compose.service=dev', calls)
+        self.assertIn('docker exec c0ffee bash -c cd "$ROS_WS" && colcon build --symlink-install '
+                      '--packages-up-to $(colcon list --names-only --base-paths src/alpha)', calls)
+        run, calls = self.setup('--host', 'a-pc', colcon=False, running='')
+        self.assertIn('Start the dev container (the Compose dev service), then build inside it', run.stderr)
+        self.assertFalse([c for c in calls if c.startswith('docker exec')])
+        run, calls = self.setup('--host', 'a-pc', colcon=False, running='c0ffee', ASTRO_COMPOSE_PROJECT='other')
         self.assertFalse([c for c in calls if c.startswith('docker exec')])
 
     def test_dry_run_changes_nothing(self):
-        run, calls = self.setup('--host', 'boat-1', '--dry-run')
+        run, calls = self.setup('--host', 'a-pc', '--dry-run')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('git clone --branch main https://example.invalid/alpha.git', run.stdout)
         self.assertEqual(calls, [])
         self.assertFalse((self.ws / 'src/alpha').exists())
         self.assertNotIn('/src/alpha/', self.excluded())
 
-    def test_host_defaults_to_this_computer_and_an_unlisted_host_is_skipped(self):
-        run, calls = self.setup()
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('lists no repositories for %s' % os.uname().nodename, run.stderr)
+    def test_selection_host_role_and_vessel(self):
+        listed = lambda run: [l.split()[0] for l in run.stdout.splitlines() if l.startswith('  ') and not l.lstrip().startswith('$') and ' https:' in l]
+        run, _ = self.setup('--dry-run')                                    # no self, no role: all
+        self.assertEqual(listed(run), ['alpha'])
+        run, _ = self.setup('--dry-run', '--role', 'operator')
+        self.assertEqual(listed(run), ['alpha', 'gamma'])
+        run, _ = self.setup('--dry-run', '--vessel', 'b', '--role', 'camera')  # the fleet's camera list
+        self.assertEqual(listed(run), ['alpha', 'beta'])
+        run, _ = self.setup('--dry-run', '--host', 's')                     # the station: operator
+        self.assertEqual(listed(run), ['alpha', 'gamma'])
+        run, _ = self.setup('--dry-run', '--profile', 'a', '--role', 'camera')   # the old flag, one release
+        self.assertIn('--profile is now --vessel', run.stderr)
+        self.assertEqual(listed(run), ['alpha', 'beta', 'delta'])
+
+    def test_a_repo_without_a_source_is_refused_before_any_clone(self):
+        run, calls = self.setup('--host', 'a-pc', HW_REPOS_ALL='nosuch')
+        self.assertIn('sources.nosuch has no url', run.stderr)
         self.assertIn('Skipped:   repos', run.stdout)
         self.assertEqual(calls, [])
 
-    def test_a_repo_without_a_source_is_refused_before_any_clone(self):
-        run, calls = self.setup('--host', 'empty-ish')
-        self.assertIn('sources.gamma has no url', run.stderr)
-        self.assertIn('Skipped:   repos', run.stdout)
-        self.assertEqual(calls, [])
+    def test_the_profiles_submodule_is_initialised_first(self):
+        (self.ws / '.gitmodules').write_text('[submodule "profiles"]\n\tpath = profiles\n\turl = https://example.invalid/p.git\n')
+        (self.ws / 'profiles').mkdir()
+        run, calls = self.setup('--host', 'a-pc', profiles=None)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(calls[0], 'git -C %s submodule update --init profiles' % self.ws)
+        self.assertIn('alpha https://example.invalid/alpha.git main', run.stdout)
 
 
 if __name__ == '__main__':
