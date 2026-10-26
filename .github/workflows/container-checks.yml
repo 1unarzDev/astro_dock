@@ -5,14 +5,10 @@ on:
     paths:
       - ".devcontainer/**"
       - "setup.linux.sh"
-      - "promote_jetson.sh"
       - "hw.sh"
       - "devices/**"
       - "config/profiles/**"
       - "config/boat-network.env"
-      - "*_setup.sh"
-      - "boat_hosts.sh"
-      - "link_measure.sh"
       - "tests/**"
       - "fetch_bags.sh"
       - ".github/workflows/**"
@@ -28,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate shell scripts
         run: |
-          for script in setup.linux.sh hw.sh devices/*/*.sh *_setup.sh promote_jetson.sh boat_hosts.sh link_measure.sh .devcontainer/*.sh .github/scripts/*.sh; do
+          for script in setup.linux.sh hw.sh devices/*/*.sh .devcontainer/*.sh .github/scripts/*.sh tests/*.sh; do
             bash -n "$script"
           done
       - name: Prove docker stop reaches exec'd keepers
@@ -48,7 +44,7 @@ jobs:
       - name: Validate the bag fetch fallback
         run: .github/scripts/test-fetch-bags.sh
       - name: Validate the device drivers (contract, fakes only)
-        run: python3 -m unittest tests.test_hw_contract tests.test_radio tests.test_router tests.test_lidar tests.test_hosts
+        run: python3 -m unittest tests.test_hw_contract tests.test_radio tests.test_router tests.test_lidar tests.test_hosts tests.test_setup_repos
       - name: Validate the boat revert
         run: if [ -f tests/test_boat_revert.sh ]; then bash tests/test_boat_revert.sh; fi
       - name: Check dependency locks, Compose and Jetson image policy
@@ -63,7 +59,7 @@ jobs:
       - name: Reject stale ROS and Gazebo Classic references
         run: |
           ! grep -RInE 'ros-humble|/opt/ros/humble|gazebo_ros_pkgs|gazebo_ros2_control' \
-            .devcontainer .vscode generate_packages.py
+            .devcontainer .vscode
       - uses: docker/setup-buildx-action@v3
       - name: Build core without publishing
         uses: docker/build-push-action@v6
