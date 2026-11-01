@@ -155,13 +155,13 @@ The `jetson` stage sets a JetPack 6 Jetson's persistent MAXN_SUPER power mode, a
 
 ```text
 hw.sh [--vessel V] [--host H] KIND VERB [ARGS]   (KIND VERB --help for details)
-hw.sh whoami               this machine's host and vessel, and how they were found
+hw.sh whoami [--root]      this machine's host and vessel, and how found (--root: the profile root)
 hw.sh env [KEY]            the vessel's network env path, or one of its keys
 hw.sh profile show [NAME]  a merged profile (no secrets)
 hw.sh secrets check        the secrets file and the missing key names (never values)
 ```
 
-`./hw.sh --help` lists the kinds of the selected profile, `./hw.sh KIND --help` their verbs. Every driver has these:
+`./hw.sh --help` (or `help`) lists the kinds of the selected profile, `./hw.sh KIND --help` their verbs and `./hw.sh COMMAND --help` a command's usage. Every driver has these:
 
 | Verb | Does | Changes the device |
 | --- | --- | --- |
