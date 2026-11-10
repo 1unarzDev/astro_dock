@@ -80,9 +80,23 @@ class Hosts(unittest.TestCase):
         result, calls = self.run_script('apply', '--image', 'repo/img@sha256:abc', 'a-pc')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(calls.index('docker commit dev astro-rollback:'),
-                        calls.index('ASTRO_IMAGE=repo/img@sha256:abc docker compose -p fixture_project'))
+                        calls.index('ASTRO_IMAGE=repo/img@sha256:abc docker compose -p'))
         self.assertIn('.devcontainer/prebuild.sh', calls)
         self.assertIn('hosts rollback astro-rollback:', calls)
+        # Compose recreates it in its own project (its label), so its volumes stay; without one, VS Code's.
+        lines = calls.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith('project=$(docker inspect'))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'docker').write_text('#!/bin/sh\n'
+                                           'if [ "$1" = inspect ]; then [ -z "$LABEL" ] || echo "$LABEL"; else echo "docker $*"; fi\n')
+            Path(tmp, 'docker').chmod(0o755)
+            for label, project in (('kept_project', 'kept_project'), ('', Path(tmp).name + '_devcontainer')):
+                with self.subTest(label=label):
+                    up = subprocess.run(['bash', '-ec', '\n'.join(lines[start:start + 3])], cwd=tmp, text=True,
+                                        capture_output=True, env={**os.environ, 'PATH': f'{tmp}:/usr/bin:/bin',
+                                                                  'LABEL': label})
+                    self.assertEqual(up.returncode, 0, up.stderr)
+                    self.assertTrue(up.stdout.startswith(f'docker compose -p {project} -f '), up.stdout)
 
     def test_rollback_recreates_and_builds_without_fast_forward(self):
         result, calls = self.run_script('rollback', 'astro-rollback:1', 'a-pc')
@@ -296,6 +310,22 @@ class Registry(unittest.TestCase):
 
     def test_each_host_merges_defaults_and_resolves_its_address(self):
         self.assertEqual(self.hosts(), self.TABLE)
+
+    def test_leases_print_well_formed_words_with_lower_case_macs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'network.env').write_text('STATIC_LEASES="AA:01=a=10.0.1.10 bb=10.0.1.11 cc=c=10.0.1.12"\n')
+            run = subprocess.run(['python3', '-I', str(ROOT / 'devices/profile.py'), 'leases',
+                                  str(Path(tmp, 'network.env'))], capture_output=True, text=True)
+        self.assertEqual(run.stdout.splitlines(), ['aa:01 a 10.0.1.10', 'cc c 10.0.1.12'])
+
+    def test_roles_of_a_host_or_of_the_whole_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'devices.yaml').write_text('roles: {rtk_base: {}, boat: {}}\n' + self.DEVICES.split('\n', 1)[1])
+            roles = lambda *host: subprocess.run(['python3', '-I', str(ROOT / 'devices/profile.py'), 'roles',
+                                                  str(Path(tmp, 'devices.yaml')), *host],
+                                                 capture_output=True, text=True).stdout.split()
+            self.assertEqual(roles('a'), ['boat', 'time_server'])
+            self.assertEqual(roles(), ['rtk_base', 'boat', 'time_server', 'radio', 'spare'])
 
     def test_a_role_selects_its_hosts(self):
         self.assertEqual(list(self.hosts('radio')), ['c'])
