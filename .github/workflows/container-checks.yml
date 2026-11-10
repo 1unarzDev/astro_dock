@@ -1,17 +1,10 @@
 name: Validate container configuration
 
+# Every PR and every push to main (landing fast-forwards main without a PR). No paths
 on:
   pull_request:
-    paths:
-      - ".devcontainer/**"
-      - "setup.linux.sh"
-      - "hw.sh"
-      - "devices/**"
-      - ".gitmodules"
-      - "tests/**"
-      - "fetch_bags.sh"
-      - ".github/workflows/**"
-      - ".github/scripts/**"
+  push:
+    branches: [main]
 
 permissions:
   contents: read
