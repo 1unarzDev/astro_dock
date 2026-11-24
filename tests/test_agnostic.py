@@ -45,7 +45,6 @@ PENDING = {
     '.github/workflows/images.yml': (IMAGE,),
     '.gitmodules': (GITMODULES,),
     'README.md': (IMAGE, GITMODULES),
-    'conftest.py': (AGENT_TOOLS,),
     'tests/smoke.sh': (AGENT_TOOLS,),
 }
 
