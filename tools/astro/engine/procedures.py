@@ -175,7 +175,8 @@ def finish(ctx, name, test, base, outcome, state, defaults):
     if result.get('changes'):
         _, diffs = applying.changed(state, defaults, result['changes'], ctx.spec.axes)
         for key, old, new in diffs:
-            ctx.out(f'  {key}  {fmt(old)} -> {fmt(new)}')
+            if old != new:
+                ctx.out(f'  {key}  {fmt(old)} -> {fmt(new)}')
         ctx.out(f'  apply: astro apply {name}    (result {path})')
     else:
         ctx.out(f'  result {path} (nothing to apply)')
@@ -439,6 +440,7 @@ def speed(ctx, runner, test, state, defaults, room, amplitude):
     axes, target = ctx.spec.axes, test.get('apply') or {}
     j, n, axis = ctx.spec.axes.index(test['axis']), len(ctx.spec.axes), test['axis']
     levels = _levels(room, amplitude)
+    unit = 'rad/s' if axis == ctx.spec.rotational else 'm/s'
     baseline_s, coast_s = float(test.get('baseline_s', 2)), float(test.get('coast_s', 4))
     settle_s, measure_s = float(test.get('settle_s', 5)), float(test.get('measure_s', 3))
     points, rises, count = {1: [], -1: []}, [], 0
@@ -456,14 +458,20 @@ def speed(ctx, runner, test, state, defaults, room, amplitude):
             rise = fit.t95([r[0] for r in rows], [sign * r[1 + j] for r in rows], t_on, t_cut)
             if rise is not None:
                 rises.append(rise)
-            ctx.out(f'  {ctx.progress} {axis}{"+" if sign > 0 else "-"} e={level:g} v={sign * delta[j]:.3f}'
+            ctx.out(f'  {ctx.progress} {axis}{"+" if sign > 0 else "-"} e={level:g} v={sign * delta[j]:.3f}{unit}'
                     + (f' t95={rise:.2f}s' if rise is not None else ''))
     runner.hold(neutral(n), coast_s)
     prefix = target.get('key', 'characterization')
-    curves, parts = {}, []
+    curves, parts, unclean = {}, [], []
     for sign in (1, -1):
         name = f'{axis}{"+" if sign > 0 else "-"}'
-        curve = fit.speed_curve(points[sign])
+        kept, dropped = monotone(points[sign])
+        for v, level in dropped:
+            ctx.out(f'  warning: {name} e={level:g} moved {v:.3f} {unit}, slower than a lower level: left out of the fit '
+                    f'(blocked, grounded or taken over? check the bag; run it again for a clean curve)')
+        if dropped:
+            unclean.extend(f'{name}@{level:g}' for _, level in dropped)
+        curve = fit.speed_curve(kept)
         if not curve:
             raise Abort(f'{name}: no level moved the boat forward along the axis ({points[sign]})')
         curves[name] = curve
@@ -481,12 +489,26 @@ def speed(ctx, runner, test, state, defaults, room, amplitude):
         changes.append(dict(key=f'{prefix}.version', value=target['version']))
     for name, c in curves.items():
         parts.append(f'{name} d1={c["d1"]:.3g} d2={c["d2"]:.3g}')
-    summary = (' | '.join(parts) + (f' t95={rise:.2f}s' if rise else '') +
-               f' vmax={velocity:.3g} (measured at e={max(levels):g}; curve at e=1: {extrapolated:.3g})')
+    summary = (' | '.join(parts) + (f' dropped {",".join(unclean)}' if unclean else '') +
+               (f' t95={rise:.2f}s' if rise else '') +
+               f' vmax={velocity:.3g}{unit} (measured at e={max(levels):g}; curve at e=1: {extrapolated:.3g})')
     return dict(summary=summary, changes=changes, live=list(target.get('live') or []),
                 measured=dict(points={k: [list(p) for p in v] for k, v in
                                       (('+', points[1]), ('-', points[-1]))}, t95=rises,
-                              extrapolated_velocity=extrapolated))
+                              extrapolated_velocity=extrapolated, dropped=unclean))
+
+
+def monotone(points):
+    """(kept, dropped) of (speed, level) points: a level slower than a lower level's speed is dropped (the boat
+    was blocked or taken over); faster levels must not go slower."""
+    kept, dropped, fastest = [], [], -math.inf
+    for v, level in sorted(points, key=lambda p: p[1]):
+        if v < fastest:
+            dropped.append((v, level))
+        else:
+            kept.append((v, level))
+            fastest = v
+    return kept, dropped
 
 
 def steps(ctx, runner, test, state, defaults, room, amplitude):
@@ -515,8 +537,14 @@ def steps(ctx, runner, test, state, defaults, room, amplitude):
         m = fit.step_metrics(samples, sign * target_v, t_on, t_off)
         name = f'{axis}{"+" if sign > 0 else "-"}'
         metrics[name] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()}
-        parts.append(f'{name} rise={fmt(m.get("rise_time"))} over={fmt(m.get("overshoot"))} '
-                     f'settle={fmt(m.get("settling_time"))} sse={fmt(m.get("steady_state_error"))}')
+        unit = 'rad/s' if axis == ctx.spec.rotational else 'm/s'
+
+        def sec(v):
+            return 'none' if v is None else f'{v:.2f}s'
+        over, sse = m.get('overshoot'), m.get('steady_state_error')
+        parts.append(f'{name} to {target_v:.3g}{unit}: rise={sec(m.get("rise_time"))} '
+                     f'over={"none" if over is None else f"{100 * over:.0f}%"} settle={sec(m.get("settling_time"))} '
+                     f'sse={"none" if sse is None else f"{sse:.3f}{unit}"}')
     gains = test.get('gains')
     hint = f' (tune live: ros2 param set {gains})' if gains else ''
     return dict(summary=' | '.join(parts) + hint, measured=metrics)
@@ -535,8 +563,9 @@ def nav2(ctx, test, state, defaults):
     limits, why = fit.nav2_limits(values['velocity'], values['acceleration'], values['t95'], test['rules'],
                                   axes, ctx.spec.rotational)
     for k, a in enumerate(axes):
-        ctx.out(f'  {a}: velocity {limits["velocity"][k]:g} ({why[a]["velocity"]}), '
-                f'acceleration {limits["acceleration"][k]:g} ({why[a]["acceleration"]})')
+        unit = 'rad/s' if a == ctx.spec.rotational else 'm/s'
+        ctx.out(f'  {a}: velocity {limits["velocity"][k]:g} {unit} ({why[a]["velocity"]}), '
+                f'acceleration {limits["acceleration"][k]:g} {unit}/s ({why[a]["acceleration"]})')
     summary = f'velocity={fmt(limits["velocity"])} acceleration={fmt(limits["acceleration"])}'
     return dict(summary=summary, changes=[dict(key=target.get('key'), value=limits)],
                 measured=dict(why=why), live=list(target.get('live') or []))

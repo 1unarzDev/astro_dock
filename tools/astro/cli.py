@@ -18,6 +18,13 @@ from .engine import log, procedures, results
 VERBS = ('docs', 'on', 'up', 'down', 'ps', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle', 'sim',
          'check', 'issue', 'sync', 'show', 'help')
 HEADER = ('up', 'down', 'ps', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
+# Verbs that need ROS or the vessel's data dir and state: run outside ROS, they forward to the profile's
+# astro.home (a registry host or role) unless --here or ASTRO_HERE=1. Every other verb runs where it is typed.
+HOME_VERBS = ('status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle')
+MARK_TIMEOUT = remote.MARK_TIMEOUT      # seconds a forwarded mark's ssh may take in the background
+# The background half of a forwarded mark (remote.deliver_mark), run detached by this Python.
+DELIVER = ('import sys; sys.path.insert(0, sys.argv[1]); from astro import config, remote; '
+           'sys.exit(remote.deliver_mark(config.Vessel(), sys.argv[2], sys.argv[3], sys.argv[4:]))')
 HELP = config.WS / '.devcontainer' / 'astro-help.py'
 
 
@@ -44,7 +51,52 @@ def verb_help(verb):
 
 def need_ros(verb):
     if not config.have_ros():
-        raise config.Error(f'astro {verb} needs ROS: run it in the dev container (astro on HOST astro {verb} ...)')
+        raise config.Error(f'astro {verb} needs ROS: run it in the dev container (astro on HOST astro {verb} ...), '
+                           'or set astro.home in the vessel profile so astro forwards it there')
+
+
+def forwards(verb, here, ros, home):
+    """True when VERB should run on the vessel's home host instead of here."""
+    return verb in HOME_VERBS and not here and not ros and bool(home)
+
+
+def forward(vessel, home, args, tty=None):
+    """Run `astro ARGS` on HOME, then send any pending marks. A mark goes in the background with its time
+    (ssh killed after MARK_TIMEOUT s; when it fails the mark is kept pending, see remote.deliver_mark)."""
+    tty = remote._tty() if tty is None else tty
+    verb = args[0]
+    dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
+    if verb == 'mark':
+        host, _ = remote.place(vessel, home)
+        print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr)
+        at = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+        subprocess.Popen([sys.executable, '-c', DELIVER, str(config.WS / 'tools'), home, at, *args[1:]],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    host, argv, env = remote.home_words(vessel, home, args, tty)
+    print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr)
+    if verb == 'test' and args[1:2] not in (['list'], ['status']):
+        print(f'running on {host}; if the link drops the test continues \u2014 RC is the stop')
+    try:
+        code = subprocess.call(argv, env=env)
+    except KeyboardInterrupt:
+        return 130
+    if code == 0:
+        remote.replay_marks(vessel, home)
+    return code
+
+
+def field_home(vessel, here):
+    """The profile's astro.home when sync/show must read the day's data there: set, reached over ssh (not this
+    machine's own container), and not --here, ASTRO_HERE=1 or inside ROS."""
+    home = vessel.astro.get('home')
+    if here or not home or config.have_ros():
+        return None
+    try:
+        _, spec = remote.place(vessel, str(home))
+    except config.Error:
+        return None
+    return str(home) if spec['ssh'] else None
 
 
 class Session:
@@ -209,7 +261,7 @@ def cmd_apply(s, args):
             ['not live: no ROS here; applies at the next launch'] if live else []):
         print('  ' + line)
     if result.get('restart'):
-        print(f'  restart {result["restart"]} to use this')
+        print(f'  to use this, restart: {result["restart"]}')
     print(f'next: {results.next_step(s.rows())}')
     return 0
 
@@ -327,7 +379,9 @@ def parser():
     r = sub.add_parser('rec', add_help=False)
     r.add_argument('action', choices=('start', 'stop', 'ls'))
     r.add_argument('words', nargs='*')
-    sub.add_parser('mark', add_help=False).add_argument('text', nargs='+')
+    m = sub.add_parser('mark', add_help=False)
+    m.add_argument('text', nargs='+')
+    m.add_argument('--at')                       # a forwarded or pending mark's original time (ISO)
     sub.add_parser('log', add_help=False).add_argument('-n', type=int, default=0)
     t = sub.add_parser('test', add_help=False)
     t.add_argument('name')
@@ -345,7 +399,7 @@ def parser():
     i = sub.add_parser('issue', add_help=False)
     i.add_argument('text', nargs='+')
     i.add_argument('--label', dest='labels', action='append', default=[])
-    sub.add_parser('sync', add_help=False)
+    sub.add_parser('sync', add_help=False).add_argument('--pack')   # DATE: the day's tar for a remote sync
     sub.add_parser('show', add_help=False).add_argument('date', nargs='?')
     sub.add_parser('docs', add_help=False)
     return p
@@ -363,9 +417,16 @@ def main(argv=None):
     if any(a in ('-h', '--help') for a in argv[1:]) and (verb != 'on' or argv[1:2] in (['-h'], ['--help'])):
         sub = argv[1] if verb == 'rec' and argv[1] in ('start', 'stop', 'ls') else None
         return verb_help(f'rec {sub}' if sub else verb)
+    here = os.environ.get('ASTRO_HERE') == '1'
+    if verb in HOME_VERBS and '--here' in argv:
+        argv, here = [a for a in argv if a != '--here'], True
     args = parser().parse_args(argv)
     s = Session()
     try:
+        if verb in HOME_VERBS and not here and not config.have_ros():
+            home = s.vessel.astro.get('home')
+            if forwards(verb, here, False, home):
+                return forward(s.vessel, str(home), argv)
         if verb in HEADER and not (verb == 'test' and args.name == 'list'):
             print(f'astro {verb} · vessel {s.vessel.name} · state {s.vessel.state()} · data {s.root}')
         if verb == 'on':
@@ -385,14 +446,17 @@ def main(argv=None):
         if verb == 'issue':
             return field.issue(s.vessel, ' '.join(args.text), args.labels)
         if verb == 'sync':
-            return field.sync(s.vessel)
+            if args.pack:
+                return field.pack(s.vessel, args.pack, sys.stdout.buffer)
+            return field.sync(s.vessel, field_home(s.vessel, here))
         if verb == 'show':
-            return field.show(s.vessel, args.date)
+            return field.show(s.vessel, args.date, field_home(s.vessel, here))
         if verb == 'docs':
             from . import docs
             return docs.main(s.vessel)
         if verb == 'mark':
-            log.write(s.root, 'mark', ' '.join(args.text), s.events)
+            log.write(s.root, 'mark', ' '.join(args.text), s.events,
+                      when=remote.mark_time(args.at) if args.at else None)
             return 0
         if verb == 'rec':
             if args.action == 'ls':

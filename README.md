@@ -4,6 +4,9 @@ A ROS 2 Jazzy container workspace and the `astro` tool for driving robots. It is
 one team or robot (fleet, network, hosts, devices, tests) lives in a profile set and the team's own repos,
 never here.
 
+From the operator laptop's host shell (no ROS there: these run on the profile's `astro.home`, e.g. the boat
+computer, and print `(on HOST)`; `--here` runs one here):
+
 ```bash
 astro up                           # start the robot's stacks, each on its host; waits until they publish
 astro rec start lean lake          # record a bag of the "lean" preset, labelled "lake"
@@ -63,8 +66,13 @@ team's files (tests, bag presets, state file, stacks, field repo).
 | `check NAME`, `issue TEXT`, `sync`, `show [DATE]` | The field log: checklists, issues, and the day's log and results pushed to the field repo |
 | `NAME [args]` | Any package command from a `help.yaml`, e.g. `astro mix 0.5 0 0` |
 
-A **stack** runs in the background on its host. A **test** runs in your terminal: if the link drops, the
-test stops and the drive's command timeout brings neutral.
+A **stack** runs in the background on its host. A **test** runs in your terminal; forwarded from a host
+shell over ssh (`docker exec`) it keeps running if the link drops, so RC is the stop.
+
+Outside ROS (no `rclpy`: a host shell), `status`, `rec`, `mark`, `log`, `test`, `apply`, `undo` and
+`bundle` run on the profile's `astro.home` (a registry role or host) as `astro on HOME astro ARGS`, so the day
+log, bags, results and state stay there; `mark` goes in the background. `--here` (or `ASTRO_HERE=1`) runs
+one here. Every other verb runs where it is typed.
 
 ### Where things are
 
@@ -88,6 +96,7 @@ astro:
   state: ~/.config/TEAM/state.yaml  # the one file apply writes
   check: ros2 run PKG config_check  # validates the state (path appended); exit 0 = ok
   events: /events                   # every log line is also published here
+  home: ROLE|HOST                   # where the ROS-side verbs run when astro is typed outside ROS
   data: null                        # data root; else $ASTRO_DATA
   sim: null                         # the sim backend command (sim profile)
   help: [PATH]                      # more help.yaml files, each its own group
@@ -107,7 +116,9 @@ the sim profile's `ROS_DOMAIN_ID`, `ASTRO_DATA` and `ASTRO_STATE` exported. Any 
 starts a world and its ROS bridge works.
 
 **Field log.** `astro.field` names a git repo with `checklists/` and `sessions/DATE-LABEL/`. `astro sync`
-copies the day's log, results and a bag index there. astro files an `auto` issue when a test aborts with an
+copies the day's log, results and a bag index there; on the operator laptop it fetches them from
+`astro.home` first (never the bag data), and `show` reads that copy. A forwarded `mark` that cannot reach home
+is kept pending locally and sent with its original time by the next forwarded command or `sync`. astro files an `auto` issue when a test aborts with an
 error, a stack fails to come up or the check refuses an apply; a repeat adds at most one comment an hour,
 and at most 5 issues are filed a day. `auto: false` turns this off for a vessel, `ASTRO_FIELD=off` turns off
 all its network calls.
@@ -143,8 +154,8 @@ hw.sh profile show [NAME]        a merged profile (no secrets)
 hw.sh profile sync [URL [REF]]   check out your profile set at its ref (URL REF: record them first)
 hw.sh secrets check              the secrets file and the missing key names (never values)
 hw.sh hot REPO [--host NAME] [--dry-run] push src/REPO's working tree (uncommitted too) to the boat hosts running it, LAN only; branch field/DATE (--dry-run: hosts, files, build plan; sends nothing)
-hw.sh station take [--dry-run]   make this computer the operator station (boat link, gateway and time roles, keys, station file, heartbeat service)
-hw.sh station release            stop this computer's operator heartbeat service
+hw.sh station take [--dry-run]   make this computer the operator station (boat link, gateway and time roles, keys, station file, and a heartbeat service if the profile names one)
+hw.sh station release            stop this computer's operator heartbeat service, if any
 hw.sh overlay PATH [--base REF] [--all] [--dry-run] colcon-build a worktree's packages touched against REF (origin/main) as an overlay on the workspace install, in the dev container; prints the source line
 hw.sh pyenv PATH                 the PYTHONPATH that runs a worktree's pure-Python packages from source, no colcon
 hw.sh build [--ws DIR] [--container NAME] [-- ARGS] the workspace's colcon build of DIR (in NAME, default its ROS_WS), from clean when its image or colcon defaults changed
