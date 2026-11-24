@@ -10,7 +10,7 @@ from . import apply as applying
 from . import fit, log, results
 
 TYPES = ('still', 'couple', 'speed', 'steps', 'nav2')
-DEFAULT_LAYER = {'still': 'baseline', 'couple': 'decoupling', 'speed': 'speed curve',
+DEFAULT_LAYER = {'still': 'conditions', 'couple': 'decoupling', 'speed': 'speed curve',
                  'steps': 'velocity loop', 'nav2': 'nav2 limits'}
 
 
@@ -20,9 +20,9 @@ class Abort(Exception):
 
 class Spec:
     """A tests file: topics, axes, spaces, tests, groups, and optionally `defaults:` (a file whose keys
-    stand in for keys the state file does not set), `rotational:` (the rotational axis) and `gate:` (an
-    arbiter whose latched JSON state may hold the command lane: {state, held, clear}; a test refuses to
-    start while its `held` field is set and says how to clear it)."""
+    stand in for keys the state file does not set), `rotational:` (the rotational axis) and `gates:` (latched
+    JSON states that may stop the boat: [{state, held, cause, clear}], dotted paths; a test refuses to start
+    while a `held` field is set, naming its cause and how to clear it)."""
 
     def __init__(self, path, find=None):
         self.path = path
@@ -34,7 +34,9 @@ class Spec:
         self.tests = data.get('tests') or {}
         self.groups = data.get('groups') or {}
         self.defaults_path = data.get('defaults')
-        self.gate = data.get('gate') or {}
+        self.lane = data.get('lane') or {}        # {state, field, want, cause, fix}: who drives during a hold
+        self.nodes = list(data.get('nodes') or [])          # the nodes astro status names
+        self.gates = list(data.get('gates') or ([data['gate']] if data.get('gate') else []))
         self._find = find
         for name, test in self.tests.items():
             if test.get('type') not in TYPES:
@@ -133,14 +135,15 @@ def run(ctx, name, space='large', amp=None):
         batt = f' batt={runner.battery:.1f}V' if runner.battery else ''
         amp_text = f' space={space} amp={amplitude:g}' if room else ''
         ctx.log('test', f'start {name} {amp_text} state={base["state"]}{batt}')
-        gate = spec.gate
-        if gate.get('state'):
+        for gate in spec.gates:
             seen, held = runner.gate_state(gate)
             if held:
-                raise Abort(f'{gate["state"]} holds the lane ({fmt(held)}); {gate.get("clear", "clear the hold")}, '
-                            'then run again')
+                raise Abort(f'{gate.get("name", gate["state"])}: {fmt(held)} ({gate["state"]}); '
+                            f'{gate.get("clear", "clear it")}, then run again')
             if not seen:
                 ctx.out(f'  warning: no state on {gate["state"]} (is the stack up?)')
+        if spec.lane.get('state') and hasattr(runner, 'watch'):
+            runner.watch(spec.lane)
         procedure = {'still': still, 'couple': couple, 'speed': speed, 'steps': steps}[kind]
         outcome = procedure(ctx, runner, test, state, defaults, room, amplitude)
     except KeyboardInterrupt:
@@ -161,6 +164,8 @@ def run(ctx, name, space='large', amp=None):
 
 def finish(ctx, name, test, base, outcome, state, defaults):
     result = dict(base, status='done', **outcome)
+    if (test.get('apply') or {}).get('restart'):
+        result['restart'] = test['apply']['restart']
     if ctx.holds:
         result['holds'] = ctx.holds
     path = results.save(log.day_dir(ctx.data_root), result)
@@ -180,20 +185,86 @@ def neutral(n):
     return [0.0] * n
 
 
-def _hold(ctx, runner, n, command, baseline_s, settle_s, measure_s):
-    """Neutral baseline, then the command for settle + measure; (baseline rows, measure rows, all, t_on, t_cut)."""
+def _hold(ctx, runner, n, command, baseline_s, settle_s, measure_s, main=None):
+    """Neutral baseline, then the command for settle + measure; (baseline rows, measure rows, all, t_on, t_cut).
+    The neutral lasts until the boat stops coasting: its velocity no longer changes (a steady current is
+    allowed, so this works in a current where "below the noise" never comes), at most coast_max_s."""
+    start = runner.now()
     b0, b1 = runner.hold(neutral(n), baseline_s)
+    while b1 - start < COAST_MAX_S and not coasted(runner.window(b1 - 2 * COAST_WINDOW_S, b1)):
+        _, b1 = runner.hold(neutral(n), 0.5)
+    b0 = b1 - baseline_s
     t_on, _ = runner.hold(command, settle_s)
     m0, t_cut = runner.hold(command, measure_s)
-    record(ctx, command, t_on, t_cut, runner.window(b0, t_cut))
+    record(ctx, main, command, t_on, t_cut, runner.window(t_on, t_cut))
+    check_lane(ctx, runner, m0, t_cut)
     return runner.window(b0, b1), runner.window(m0, t_cut), runner.window(b0, t_cut), t_on, t_cut
 
 
-def record(ctx, command, start, end, rows):
-    """The raw samples of one hold (from its baseline), for the result file."""
-    ctx.holds.append(dict(command=[round(float(v), 4) for v in command], start=round(start, 3), end=round(end, 3),
-                          samples={name: [round(float(r[k]), 4) for r in rows]
-                                   for k, name in enumerate(('t', 'vx', 'vy', 'wz'))}))
+COAST_MAX_S, COAST_WINDOW_S, COAST_TOLERANCE = 8.0, 1.0, 0.03   # s, s, m/s (rad/s)
+
+
+def coasted(rows):
+    """True when the mean velocity of the last window differs from the one before by under the tolerance."""
+    if len(rows) < 4:
+        return True
+    middle = rows[0][0] + (rows[-1][0] - rows[0][0]) / 2
+    first, last = [r for r in rows if r[0] < middle], [r for r in rows if r[0] >= middle]
+    if not first or not last:
+        return True
+    return all(abs(sum(r[k] for r in last) / len(last) - sum(r[k] for r in first) / len(first)) < COAST_TOLERANCE
+               for k in (1, 2, 3))
+
+
+LANE_MAX_OFF_S = 0.5
+
+
+def off_lane(log, t0, t1, want):
+    """Seconds of [t0, t1] the lane log ((t, value, cause), in time order) shows a value other than
+    ``want``, and the last such (value, cause). Before the first message the value is unknown (not counted)."""
+    off, last, bad = 0.0, None, None
+    for i, (t, value, cause) in enumerate(log):
+        end = log[i + 1][0] if i + 1 < len(log) else t1
+        low, high = max(t, t0), min(end, t1)
+        if high > low and value != want:
+            off += high - low
+            bad = (value, cause)
+        last = t
+    return off, bad
+
+
+def check_lane(ctx, runner, t0, t1):
+    lane = ctx.spec.lane
+    log = getattr(runner, 'lane_log', None)
+    if not lane.get('state') or log is None:
+        return
+    off, bad = off_lane(log, t0, t1, lane.get('want', 'auto'))
+    if off > LANE_MAX_OFF_S:
+        raise Abort(f'{lane["state"]} input is {bad[0]} ({bad[1]}) for {off:.1f} s of the measure window, '
+                    f'not {lane.get("want", "auto")}: {lane.get("fix", "give the lane back")}')
+
+
+HOLD_HZ = 30.0       # result samples are decimated to about this rate
+
+
+def record(ctx, main, command, settle, end, rows):
+    """One hold for the result file: its command (axis, sign, level; the efforts sent), the settle start and
+    hold end on the node clock, and body-frame odometry from settle to end (t on that clock, t_sensor the
+    message stamps), decimated to about HOLD_HZ."""
+    kept, last = [], None
+    for r in rows:
+        if last is None or r[0] - last >= 1.0 / HOLD_HZ - 1e-6:
+            kept.append(r)
+            last = r[0]
+
+    def column(k):
+        return [None if len(r) <= k or r[k] is None else round(float(r[k]), 4) for r in kept]
+    axis, sign, level = main or (None, None, None)
+    ctx.holds.append(dict(command=dict(axis=axis, sign=sign, level=level,
+                                       efforts=[round(float(v) + 0.0, 4) for v in command]),
+                          start=round(settle, 3), end=round(end, 3), settle=round(settle, 3),
+                          samples=dict(t=column(0), vx=column(1), vy=column(2), wz=column(3), yaw=column(4),
+                                       t_sensor=[None if len(r) < 8 else round(float(r[7]), 4) for r in kept])))
 
 
 def still(ctx, runner, test, state, defaults, room, amplitude):
@@ -235,7 +306,8 @@ def couple(ctx, runner, test, state, defaults, room, amplitude):
             ctx.progress = f'hold {count}/{total}'
             command = fit.command_for(j, sign, amplitude, search.column, n)
             before, during, _, _, _ = _hold(ctx, runner, n, command, float(test.get('baseline_s', 2)),
-                                            float(test.get('settle_s', 4)), float(test.get('measure_s', 3)))
+                                            float(test.get('settle_s', 4)), float(test.get('measure_s', 3)),
+                                            (axes[j], sign, amplitude))
             delta = fit.response(before, during)
             main, ratios = fit.cross_response(delta, j, sign)
             if sign * delta[j] < min_response:
@@ -285,7 +357,8 @@ def speed(ctx, runner, test, state, defaults, room, amplitude):
             runner.hold(neutral(n), max(0.0, coast_s - baseline_s))
             command = neutral(n)
             command[j] = sign * level
-            before, during, rows, t_on, t_cut = _hold(ctx, runner, n, command, baseline_s, settle_s, measure_s)
+            before, during, rows, t_on, t_cut = _hold(ctx, runner, n, command, baseline_s, settle_s, measure_s,
+                                                      (axis, sign, level))
             delta = fit.response(before, during)
             points[sign].append((sign * delta[j], level))
             rise = fit.t95([r[0] for r in rows], [sign * r[1 + j] for r in rows], t_on, t_cut)
@@ -339,7 +412,8 @@ def steps(ctx, runner, test, state, defaults, room, amplitude):
         command[j] = sign * target_v
         t_on, t_off = runner.hold(command, step_s)
         runner.hold(neutral(n), coast_s)
-        record(ctx, command, t_on, t_off, runner.window(t_on - baseline_s, t_off))
+        record(ctx, (axis, sign, target_v), command, t_on, t_off, runner.window(t_on, t_off))
+        check_lane(ctx, runner, t_on, t_off)
         samples = [(r[0], r[1 + j]) for r in runner.window(t_on, t_off)]
         m = fit.step_metrics(samples, sign * target_v, t_on, t_off)
         name = f'{axis}{"+" if sign > 0 else "-"}'

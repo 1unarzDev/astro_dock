@@ -85,6 +85,13 @@ class Response(unittest.TestCase):
         main, cross = fit.cross_response(out, 0, 1)
         self.assertAlmostEqual(cross[0], 0.04)
 
+    def test_coasted_allows_a_steady_current(self):
+        from astro.engine.procedures import coasted
+        steady = [(i * 0.1, 0.2, -0.1, 0.0, 0.0) for i in range(20)]               # drifting, not coasting
+        slowing = [(i * 0.1, 1.0 - 0.05 * i, 0.0, 0.0, 0.0) for i in range(20)]
+        self.assertTrue(coasted(steady))
+        self.assertFalse(coasted(slowing))
+
     def test_effective_column_uses_the_signed_matrix(self):
         plus, minus = list(IDENTITY), list(IDENTITY)
         plus[3 * 1 + 2], minus[3 * 0 + 2] = 0.5, 0.3       # C[sway, yaw] and C-[surge, yaw]
@@ -123,6 +130,12 @@ class Apply(unittest.TestCase):
         with self.assertRaises(apply.Refused):
             apply.undo(self.state)
 
+    def test_unchanged_writes_nothing(self):
+        before = self.state.read_text()
+        self.assertEqual(apply.apply(self.state, [dict(key='other', value=1)], {}, self.check), (None, []))
+        self.assertEqual(self.state.read_text(), before)
+        self.assertEqual(apply.backups(self.state), [])
+
     def test_refused_check_rolls_back(self):
         before = self.state.read_text()
         with self.assertRaisesRegex(apply.Refused, 'check refused'):
@@ -153,6 +166,17 @@ class Log(unittest.TestCase):
             self.assertEqual(log.parse_line(log.read(tmp)[0])[1:], ('mark', 'x'))
 
 
+    def test_epoch_follows_the_log_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            day = datetime.date(2026, 11, 24)
+            log.day_dir(tmp, day).mkdir(parents=True)
+            (log.day_dir(tmp, day) / '.tz').write_text('+0000\n')
+            utc = datetime.datetime(2026, 11, 24, 17, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+            self.assertEqual(log.epoch(tmp, day, '17:12:00'), utc)
+            (log.day_dir(tmp, day) / '.tz').write_text('-0600\n')
+            self.assertEqual(log.epoch(tmp, day, '11:12:00'), utc)
+
+
 class Status(unittest.TestCase):
     def test_classification_and_next(self):
         defaults = {'decoupling': IDENTITY}
@@ -178,7 +202,99 @@ class Status(unittest.TestCase):
             self.assertEqual(results.next_step(rows[4:]), 'astro apply speed-sway')
 
 
+class FakeRunner:
+    """A first-order boat on a fake clock: speed = level (per axis), tau 0.5 s, odometry at 50 Hz."""
+    battery = None
+
+    def __init__(self, *args):
+        self.t, self.v, self.rows, self.command = 0.0, [0.0, 0.0, 0.0], [], [0.0, 0.0, 0.0]
+
+    def now(self):
+        return self.t
+
+    def wait_ready(self):
+        return True
+
+    def gate_state(self, gate):
+        return True, None
+
+    def hold(self, command, seconds):
+        t0 = self.t
+        while self.t - t0 < seconds:
+            self.t = round(self.t + 0.02, 6)
+            self.v = [v + (c - v) * 0.02 / 0.5 for v, c in zip(self.v, command)]
+            self.rows.append((self.t, *self.v, 0.0, 0.0, 0.0, 1000 + self.t))
+        return t0, self.t
+
+    def window(self, t0, t1):
+        return [r for r in self.rows if t0 <= r[0] <= t1]
+
+    def neutral(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class Results(unittest.TestCase):
+    def test_speed_result_has_software_and_holds(self):
+        from astro.engine import procedures
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp, 'tests.yaml')
+            tests.write_text(yaml.safe_dump({
+                'topics': {'effort': '/e', 'odom': '/o'}, 'axes': AXES,
+                'spaces': {'large': {'amp': 0.5, 'levels': [0.3, 0.6]}},
+                'tests': {'speed-surge': {'type': 'speed', 'axis': 'surge', 'baseline_s': 1, 'settle_s': 2,
+                                          'measure_s': 1, 'coast_s': 1, 'apply': {'key': 'c'}}}}))
+            ctx = procedures.Context(procedures.Spec(tests), Path(tmp, 'state.yaml'), tmp, make_runner=FakeRunner,
+                                     out=lambda *a: None)
+            ctx.software = {'repo': 'abc123', 'workspace': 'def456'}
+            data = yaml.safe_load(procedures.run(ctx, 'speed-surge').read_text())
+        self.assertEqual(data['software'], {'repo': 'abc123', 'workspace': 'def456'})
+        self.assertEqual([data[k] is not None for k in ('test', 'date', 'time')], [True] * 3)
+        self.assertEqual(list(data)[-1], 'holds')
+        self.assertEqual(len(data['holds']), 4)
+        hold = data['holds'][0]
+        self.assertEqual(hold['command'], {'axis': 'surge', 'sign': 1, 'level': 0.3, 'efforts': [0.3, 0.0, 0.0]})
+        lengths = {len(v) for v in hold['samples'].values()}
+        self.assertEqual(len(lengths), 1)
+        self.assertEqual(set(hold['samples']), {'t', 'vx', 'vy', 'wz', 'yaw', 't_sensor'})
+        self.assertAlmostEqual(len(hold['samples']['t']) / (hold['end'] - hold['settle']), 30, delta=6)
+
+
+class Lane(unittest.TestCase):
+    def test_a_hold_taken_by_another_input_aborts(self):
+        from astro.engine import procedures
+        log = [(0.0, 'idle', 'idle'), (1.0, 'auto', ''), (5.0, 'rc', 'switch MANUAL'), (5.3, 'auto', '')]
+        off, bad = procedures.off_lane(log, 2.0, 8.0, 'auto')
+        self.assertAlmostEqual(off, 0.3)
+        off, bad = procedures.off_lane(log[:3], 2.0, 8.0, 'auto')
+        self.assertAlmostEqual(off, 3.0)
+        self.assertEqual(bad, ('rc', 'switch MANUAL'))
+
+        class Taken(FakeRunner):
+            def hold(self, command, seconds):
+                out = super().hold(command, seconds)
+                if any(command):
+                    self.lane_log.append((self.t - seconds, 'rc', 'switch MANUAL'))
+                return out
+        runner = Taken()
+        runner.lane_log = []
+        ctx = type('C', (), {'spec': type('S', (), {'lane': {'state': '/m', 'want': 'auto', 'fix': 'GUIDED'}})()})()
+        runner.hold([0.3, 0, 0], 2)
+        with self.assertRaisesRegex(procedures.Abort, 'input is rc .switch MANUAL.*GUIDED'):
+            procedures.check_lane(ctx, runner, 0.0, 2.0)
+
+
 class Verbs(unittest.TestCase):
+    def test_help_on_a_dispatched_command_never_runs_it(self):
+        import contextlib, io
+        from unittest import mock
+        with mock.patch('subprocess.call') as call, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(['hot', 'REPO', '--help']), 0)
+        call.assert_not_called()
+        self.assertIn('hw.sh hot', out.getvalue())
+
     def test_every_verb_has_a_help_entry_and_every_astro_entry_is_a_verb(self):
         packages, errors = cli.help_module().discover([cli.HELP.with_name('astro-help.yaml')])
         self.assertEqual(errors, [])

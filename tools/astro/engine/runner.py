@@ -21,7 +21,7 @@ class Runner:
         self.node = rclpy.create_node('astro_test', parameter_overrides=[
             Parameter('use_sim_time', Parameter.Type.BOOL, bool(sim_time))])
         self.pub = self.node.create_publisher(Twist, command_topic, 10)
-        self.rows = []                    # (t, vx, vy, wz, yaw, x, y)
+        self.rows = []                    # (t, vx, vy, wz, yaw, x, y, header stamp)
         self.battery = None
         self.node.create_subscription(Odometry, odom_topic, self._odom, 20)
         if battery_topic:
@@ -37,8 +37,9 @@ class Runner:
         norm = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)) if norm > 0.5 else None
         t = msg.twist.twist
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         self.rows.append((self.now(), t.linear.x, t.linear.y, t.angular.z, yaw,
-                          msg.pose.pose.position.x, msg.pose.pose.position.y))
+                          msg.pose.pose.position.x, msg.pose.pose.position.y, stamp))
 
     def _battery(self, msg):
         self.battery = msg.voltage
@@ -49,7 +50,7 @@ class Runner:
         self.pub.publish(msg)
 
     def gate_state(self, gate, timeout=3.0):
-        """The arbiter's latched JSON state (gate: {state, held}): (seen, the held value or None)."""
+        """A latched JSON state (gate: {state, held, cause}; dotted paths): (seen, the cause or held value, or None)."""
         import json
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -68,9 +69,37 @@ class Runner:
                 self.rclpy.spin_once(self.node, timeout_sec=0.05)
             if not isinstance(seen.get('state'), dict):
                 return False, None
-            return True, seen['state'].get(gate.get('held', 'hold'))
+            state = seen['state']
+
+            def get(path):
+                node = state
+                for part in str(path).split('.'):
+                    node = node.get(part) if isinstance(node, dict) else None
+                return node
+            held = get(gate.get('held', 'hold'))
+            if held and gate.get('cause'):
+                held = get(gate['cause']) or held
+            return True, held
         finally:
             self.node.destroy_subscription(sub)
+
+    def watch(self, lane):
+        """Record the arbiter's latched JSON state during the run (lane: {state, field, cause}):
+        self.lane_log gets (t, field value, cause value) on each message."""
+        import json
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.lane_log = []
+
+        def state(msg):
+            try:
+                data = json.loads(msg.data)
+            except ValueError:
+                return
+            if isinstance(data, dict):
+                self.lane_log.append((self.now(), data.get(lane.get('field', 'input')), data.get(lane.get('cause', 'cause'))))
+        self.node.create_subscription(String, lane['state'], state, qos)
 
     def wait_ready(self, timeout=10.0):
         """Until the clock runs and odometry arrives; False after ``timeout`` wall seconds."""
