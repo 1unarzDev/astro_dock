@@ -11,14 +11,14 @@ import sys
 import tarfile
 import time
 
-from . import clock, config, field, rec, remote, stacks, status
+from . import clock, config, fetch, field, rec, remote, stacks, status
 from .engine import apply as applying
 from .engine import log, procedures, results
 
 VERBS = ('docs', 'on', 'up', 'down', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle', 'sim',
          'check', 'issue', 'sync', 'show', 'clock', 'help')
 HEADER = ('up', 'down', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
-# Hidden: `_choices KIND` prints a picker's choices (help.yaml choices_from); `_rsh` is rec fetch's rsync shell.
+# Hidden: `_choices KIND` prints a picker's choices (help.yaml choices_from).
 CHOICES = ('test', 'apply', 'on', 'stacks', 'options', 'check', 'bags', 'presets')
 # Verbs that need ROS or the vessel's data dir and state: run outside ROS, they forward to the profile's
 # astro.home (a registry host or role) unless --here or ASTRO_HERE=1. Every other verb runs where it is typed.
@@ -51,22 +51,21 @@ def verb_help(verb):
     return 0
 
 
-def own_entry(verb):
-    """The astro verb's help entry (astro-help.yaml), or {}."""
-    packages, _ = help_module().discover()
-    return next((c for p in packages if p['package'] == 'astro' for c in p['commands'] if c['name'] == verb), {})
-
-
 def test_needs(s, name):
-    """The stacks `astro test NAME` needs: the verb's help entry's, and any its tests name in the tests file."""
-    needs = [str(n) for n in own_entry('test').get('needs') or []]
+    """The stacks `astro test NAME` needs: each test's own `needs` in the tests file when it names them, else
+    the vessel profile's astro.test_needs (none when unset)."""
+    default = [str(n) for n in s.vessel.astro.get('test_needs') or []]
     try:
         tests = s.spec.tests
         names = s.spec.expand(name)
-    except Exception:                     # the tests file is read on astro.home; the entry's needs still hold
+    except Exception:                     # the tests file is read on astro.home; the profile's needs still hold
         names, tests = [], {}
-    for test in names:
-        needs += [str(n) for n in (tests.get(test) or {}).get('needs') or [] if str(n) not in needs]
+    needs = []
+    for test in names or [None]:
+        own = (tests.get(test) or {}).get('needs') if test else None
+        for need in (default if own is None else own):
+            if str(need) not in needs:
+                needs.append(str(need))
     return needs
 
 
@@ -216,8 +215,8 @@ def choices(s, kind):
         f = field.Field(s.vessel)
         return [(p.stem, '') for p in sorted((f.dir / 'checklists').glob('*.md'))]
     if kind == 'bags':
-        home = s.vessel.astro.get('home')
-        return [rec.choice(b) for b in rec.remote_bags(s.vessel, str(home))] if home else []
+        items = fetch.rows(fetch.search(s.vessel, config.this_host(), say=lambda line: None))
+        return list({b['id']: (b['id'], f'{b["host"]}  {fetch.size_text(b["size"])}') for b in items}.values())
     raise config.Error(f'no choices {kind!r} ({", ".join(CHOICES)})')
 
 
@@ -304,6 +303,11 @@ def cmd_test(s, args):
                       + '; '.join(f'astro apply {w}' for w in blocking)
                       + f', then run astro test {args.name} again (it resumes at {name})')
                 return 0
+        # a test with `rec: PRESET` records a bag while it runs, unless one is recording already
+        preset = spec.tests[name].get('rec')
+        recording = bool(preset) and not rec.running(s.root)
+        if recording:
+            rec.start(s.vessel, [str(preset), name])
         try:
             path = procedures.run(ctx, name, args.space, args.amp)
             done = config.load_yaml(path) or {}
@@ -316,6 +320,9 @@ def cmd_test(s, args):
         except KeyboardInterrupt:
             print(f'\n{name}: stopped, neutral sent', file=sys.stderr)
             return 130
+        finally:
+            if recording:
+                rec.stop(s.vessel)
     rows = s.rows()
     print(f'next: {results.next_step(rows)}')
     return 0
@@ -357,7 +364,7 @@ def cmd_apply(s, args):
     live = list(result.get('live') or [])
     try:
         backup, diffs = applying.apply(state_path, result['changes'], defaults, s.vessel.astro.get('check'),
-                                       spec.axes, live)
+                                       spec.axes, live, test=name, result=result['path'])
     except applying.Refused as error:
         log.write(s.root, 'apply', f'{name}  refused by the check, state unchanged', s.events)
         field.auto(s.vessel, 'apply', name, str(error))
@@ -370,7 +377,7 @@ def cmd_apply(s, args):
         return 0
     keys = '; '.join(f'{key} {procedures.fmt(old)} -> {procedures.fmt(new)}' for key, old, new in diffs)
     log.write(s.root, 'apply', f'{name}  {keys}  backup {backup.name}', s.events)
-    print(f'  {layer}: written to {state_path} (astro undo restores {backup.name})')
+    print(f'  {layer}: written to {state_path} (astro undo can reverse it)')
     results.mark_applied(result['path'], backup.name)
     for line in applying.set_live(live, state_path, defaults) if config.have_ros() else (
             ['not live: no ROS here; applies at the next launch'] if live else []):
@@ -381,20 +388,99 @@ def cmd_apply(s, args):
     return 0
 
 
+def when(entry, today=None):
+    """An apply's time: the clock time today, else the date too."""
+    day, _, clock_time = entry['time'].partition(' ')
+    return clock_time if day == f'{today or datetime.date.today():%Y-%m-%d}' else entry['time']
+
+
+def shown(value):
+    return 'unset' if value is None else procedures.fmt(value)
+
+
+def short(value, width=24):
+    text = shown(value)
+    return text if len(text) <= width else text[:width - 1] + '\u2026'
+
+
+def undo_rows(entries):
+    """[(value, about)]: one row per apply, newest first; the value its time and test (unique)."""
+    out, seen = [], set()
+    for entry in entries:
+        value = f'{when(entry)}  {entry.get("test") or "?"}'
+        while value in seen:
+            value += "'"
+        seen.add(value)
+        keys = [f'{k["label"]} {short(k["old"])} \u2192 {short(k["new"])}' for k in entry['keys']]
+        about = keys[0] + (f'  (+{len(keys) - 1} more)' if len(keys) > 1 else '')
+        out.append((value, about + (f'  [undone {when(dict(entry, time=entry["undone"]))}]'
+                                    if entry.get('undone') else '')))
+    return out
+
+
+def ask(question):
+    try:
+        return input(f'{question} [y/N] ').strip().lower() in ('y', 'yes')
+    except EOFError:
+        return False
+
+
 def cmd_undo(s, args):
     state_path = s.vessel.state()
+    entries = applying.history(state_path)
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.listing or not (args.last or tty):
+        for value, about in undo_rows(entries):
+            print(f'  {value}  {about}')
+        if not entries:
+            print(f'no applies recorded next to {state_path}')
+        return 0 if args.listing else 2
+    pending = [e for e in entries if not e.get('undone')]
+    if not pending:
+        print('nothing to undo: no apply recorded that is not undone yet (astro undo --list)')
+        return 0
+    if args.last:
+        entry = pending[0]
+    else:
+        rows = undo_rows(pending)
+        picked = choose('Pick an apply to undo (newest first):', rows)
+        entry = pending[[v for v, _ in rows].index(picked)]
+    defaults = s.spec.defaults()
+    name, at = entry.get('test') or '?', when(entry)
+    print(f'undo {name} ({at}) restores:')
+    skip = []
+    for item, now, later in applying.plan(state_path, entry, defaults):
+        print(f'  {item["label"]}: {shown(now)} \u2192 {shown(item["old"])}')
+        if now == item['new']:
+            continue
+        since = ', '.join(f'{o.get("test") or "?"} ({when(o)})' for o in later) or 'a hand edit'
+        print(f'    changed since by {since}; this apply wrote {shown(item["new"])}')
+        if args.last or not tty:
+            print('    skipped (run astro undo on a terminal to choose)')
+            skip.append(item['label'])
+        elif not ask('    restore it anyway?'):
+            print('    skipped')
+            skip.append(item['label'])
+    if not args.last and not ask(f'write these to {state_path.name}?'):
+        print('nothing changed')
+        return 1
     try:
-        name, live, problem = applying.undo(state_path, s.vessel.astro.get('check'))
+        done = applying.revert(state_path, entry, defaults, s.vessel.astro.get('check'), skip)
     except applying.Refused as error:
+        log.write(s.root, 'apply', f'undo {name} ({at})  refused by the check, state unchanged', s.events)
         raise config.Error(str(error)) from None
-    log.write(s.root, 'apply', f'undo  {state_path.name} restored from {name}', s.events)
-    results.unmark_applied(s.root, name)
-    if live and config.have_ros():
-        for line in applying.set_live(live, state_path, s.spec.defaults()):
-            print('  ' + line)
-    if problem:
-        raise config.Error(problem)
-    print(f'  restored {state_path} from {name}')
+    if not done:
+        print('  nothing to restore: the state already holds those values')
+        return 0
+    keys = '; '.join(f'{label} \u2192 {shown(value)}' for label, _, value in done)
+    log.write(s.root, 'apply', f'undo {name} ({at}): {keys}', s.events)
+    if not skip:
+        results.unmark_applied(s.root, entry['backup'])
+    print(f'  restored in {state_path}')
+    live = entry.get('live') or []
+    for line in applying.set_live(live, state_path, defaults) if config.have_ros() else (
+            ['not live: no ROS here; applies at the next launch'] if live else []):
+        print('  ' + line)
     return 0
 
 
@@ -592,7 +678,9 @@ def parser():
     t.add_argument('--space', default='large')
     t.add_argument('--amp', type=float)
     sub.add_parser('apply', add_help=False).add_argument('result', nargs='?')
-    sub.add_parser('undo', add_help=False)
+    u = sub.add_parser('undo', add_help=False)
+    u.add_argument('--last', action='store_true')
+    u.add_argument('--list', dest='listing', action='store_true')
     sub.add_parser('bundle', add_help=False).add_argument('--bags', action='store_true')
     sim = sub.add_parser('sim', add_help=False)
     sim.add_argument('action')   # passed to the backend (up, down, status, check, restart …)
@@ -610,14 +698,28 @@ def parser():
     return p
 
 
+def rec_fetch(args):
+    """`astro rec fetch ...` (fetch.main), with astro's one-line failures."""
+    try:
+        return fetch.main(config.Vessel(), args, choose)
+    except NoChoice:
+        return 2
+    except (Cancelled, fetch.Cancelled):
+        print('astro rec fetch: cancelled, nothing copied', file=sys.stderr)
+        return 1
+    except config.Error as error:
+        print(f'astro rec fetch: {error}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ('-h', '--help'):
         return help_module().main(['--list'])
     verb = argv[0]
     here = os.environ.get('ASTRO_HERE') == '1'
-    if verb == '_rsh':
-        return rec.rsh_main(config.Vessel(), argv[1:])
     if verb == '_choices':
         if '--here' in argv:
             argv, here = [a for a in argv if a != '--here'], True
@@ -633,6 +735,8 @@ def main(argv=None):
     if any(a in ('-h', '--help') for a in argv[1:]) and (verb != 'on' or argv[1:2] in (['-h'], ['--help'])):
         sub = argv[1] if verb == 'rec' and argv[1] in ('start', 'stop', 'ls', 'fetch') else None
         return verb_help(f'rec {sub}' if sub else verb)
+    if verb == 'rec' and argv[1:2] == ['fetch']:          # runs here: it searches every computer itself
+        return rec_fetch(argv[2:])
     flag_here = '--here' in argv
     if verb in HOME_VERBS and flag_here:
         argv, here = [a for a in argv if a != '--here'], True
@@ -640,8 +744,7 @@ def main(argv=None):
     s = Session()
     s.no_autostart = s.no_autostart or flag_here
     try:
-        fetching = verb == 'rec' and args.action == 'fetch'      # copies from home to here: never forwarded
-        if verb in HOME_VERBS and not fetching and not here and not config.have_ros():
+        if verb in HOME_VERBS and not here and not config.have_ros():
             home = s.vessel.astro.get('home')
             if forwards(verb, here, False, home):
                 if verb == 'status' and not args.watch:      # the stacks from here (as ssh reaches them)
@@ -656,7 +759,7 @@ def main(argv=None):
                     s.no_autostart = True     # resolved here, once: not again on home
                 return forward(s.vessel, str(home), argv,
                                env={'ASTRO_NO_AUTOSTART': '1'} if s.no_autostart else None)
-        if verb in HEADER and not (verb == 'test' and args.name == 'list') and not fetching:
+        if verb in HEADER and not (verb == 'test' and args.name == 'list'):
             print(f'astro {verb} · vessel {s.vessel.name} · state {s.vessel.state()} · data {s.root}')
         if verb == 'on':
             return remote.on(args.host or choose('Pick a host to open a shell on:', choices(s, 'on'),
@@ -691,11 +794,6 @@ def main(argv=None):
                       when=remote.mark_time(args.at) if args.at else None)
             return 0
         if verb == 'rec':
-            if fetching:
-                home = s.vessel.astro.get('home')
-                if not home:
-                    raise config.Error('rec fetch copies from the profile\'s astro.home, and it has none')
-                return rec.fetch(s.vessel, str(home), ' '.join(args.words), choose)
             if args.action == 'ls':
                 return rec.ls(s.vessel)
             need_ros('rec')
