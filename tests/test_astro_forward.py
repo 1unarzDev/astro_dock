@@ -49,7 +49,7 @@ class Decision(unittest.TestCase):
             self.assertTrue(cli.forwards(verb, False, False, 'computer'), verb)
 
     def test_local_verbs_never_forward(self):
-        for verb in ('help', 'docs', 'on', 'up', 'down', 'ps', 'logs', 'sim', 'check', 'issue', 'sync', 'show',
+        for verb in ('help', 'docs', 'on', 'up', 'down', 'clock', 'logs', 'sim', 'check', 'issue', 'sync', 'show',
                      'whoami', 'env', 'hot'):
             self.assertFalse(cli.forwards(verb, False, False, 'computer'), verb)
 
@@ -113,7 +113,7 @@ class Argv(unittest.TestCase):
         host, argv, env = remote.home_words(FakeVessel(), 'computer', ['mark', 'wind', "it's up"], False)
         self.assertEqual(host, 'boat-main')
         self.assertIsNone(env)
-        self.assertEqual(argv[:2], ['ssh', 'crew@10.0.0.2'])
+        self.assertEqual(argv[:4], ['ssh', '-o', 'ConnectTimeout=8', 'crew@10.0.0.2'])
         self.assertNotIn('-t', argv)
         inner = shlex.split(argv[-1])
         self.assertEqual(inner[:3], ['docker', 'exec', '-i'])
