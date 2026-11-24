@@ -30,6 +30,44 @@ commands:
       - astro on sim
       - astro on boat astro test list
 
+  - name: up
+    run: astro up
+    summary: Start the vessel's stacks (profile astro.stacks), each on its host in the background, and wait until their ready topics publish.
+    ros: ssh USER@HOST docker exec CONTAINER bash -c 'setsid -f ros2 launch PKG FILE.launch.py ARGS > LOG'; ros2 topic hz TOPIC
+    notes: In order, needs first; one line per stack (up with its topic rates, or FAILED with the last log lines). A stack runs in a private tmux server (tmux -L astro) when the container has tmux, else under setsid, so an ssh drop never stops it; its log is DATA/DATE/stacks/NAME.log. Waits at most 60 s per stack.
+    params:
+      - {name: names, type: list, required: false, description: 'Stacks to start (none: the default ones); their needs start first.'}
+      - {name: --with, description: 'An option a stack names under with: (e.g. controller), appended to its command.'}
+    examples:
+      - astro up
+      - astro up drive --with controller
+      - astro up nav
+
+  - name: down
+    run: astro down
+    summary: Stop stacks in reverse order (SIGINT to the process group, then SIGTERM after 20 s); no names = all.
+    ros: ssh USER@HOST docker exec CONTAINER kill -INT -- -PGID
+    params:
+      - {name: names, type: list, required: false, description: 'Stacks to stop; those that need them stop first.'}
+    examples:
+      - astro down
+      - astro down drive
+
+  - name: ps
+    run: astro ps
+    summary: Each stack - running or not, host, uptime, its ready topics' rates and its log path.
+    ros: ssh USER@HOST docker exec CONTAINER ps -o etimes= -p PID; ros2 topic hz TOPIC
+
+  - name: logs
+    run: astro logs
+    summary: The last 40 lines of a stack's log on its host; -f follows it.
+    ros: ssh USER@HOST docker exec CONTAINER tail -F DATA/DATE/stacks/NAME.log
+    params:
+      - {name: name, description: The stack.}
+      - {name: -f, type: bool, description: Follow until Ctrl-C.}
+    examples:
+      - astro logs drive -f
+
   - name: status
     run: astro status
     summary: Plain-text snapshot of the stack - nodes, the tests file's topics, recording, last log lines and the next test.
@@ -104,19 +142,61 @@ commands:
     run: astro bundle
     summary: The state file, today's results and log (and bags) in one tgz, e.g. to replay in the sim.
     ros: tar czf bundle.tgz STATE DATA/DATE
+    notes: Then prints the vessel profile's astro.bundle_next, if set, with {bundle} replaced by the file.
     params:
       - {name: --bags, type: bool, description: Include today's bags.}
 
   - name: sim
     run: astro sim
     summary: Start, stop or check the simulated world of the sim vessel profile (its astro.sim backend).
-    notes: The backend runs as `CMD up|down|status [args]` with the sim profile's environment (ROS_DOMAIN_ID, ASTRO_DATA, ASTRO_STATE); then `astro on sim` is used like a boat.
+    notes: The backend runs as `CMD up|down|status|check [args]` with the sim profile's environment (ROS_DOMAIN_ID, ASTRO_DATA, ASTRO_STATE); then `astro on sim` is used like a boat.
     params:
-      - {name: verb, choices: [up, down, status], description: What to do.}
+      - {name: verb, choices: [up, down, status, check], description: "What to do (check: the backend's readiness check)."}
       - {name: args, type: list, required: false, description: 'Passed to the backend untouched (e.g. --window, --headless).'}
     examples:
       - astro sim up
       - astro sim status
+      - astro sim check
+
+  - name: check
+    run: astro check
+    summary: Go through a field checklist (checklists/NAME.md of the field repo, astro.field) item by item; ticks save to the session's checks.yaml.
+    ros: bash -c COMMAND (each check:)
+    notes: 'An item that ends in check: `COMMAND` runs it (exit 0 = ok, its last line is shown); other items are manual, asked y/n on a terminal. Example item: "- [ ] sensors up - check: `astro ps`".'
+    params:
+      - {name: name, description: 'The checklist (e.g. lake).'}
+      - {name: --list, type: bool, description: Print the items and their last state; run nothing.}
+    examples:
+      - astro check lake --list
+      - astro check lake
+
+  - name: issue
+    run: astro issue
+    summary: File a GitHub issue on the field repo with the time, vessel, current bag and the last 10 log lines; offline it is queued for astro sync.
+    ros: gh issue create -R OWNER/REPO --title TEXT --body-file -
+    params:
+      - {name: text, description: The issue title.}
+      - {name: --label, description: A label (repeat for more).}
+    examples:
+      - astro issue "mux ignores RC after restart" --label safety
+
+  - name: sync
+    run: astro sync
+    summary: Clone or pull the field repo, copy today's log, results (without raw samples) and a bag index into the session folder, commit, push and file queued issues.
+    ros: git pull; cp DATA/DATE/log.txt SESSION/; git commit; git push; gh issue create
+    notes: Safe to repeat. Offline it prints one line and exits 0. The session folder is sessions/DATE-LABEL (an existing one, else the day's first rec start label, else session).
+    examples:
+      - astro sync
+
+  - name: show
+    run: astro show
+    summary: A session in plain text - its plan, check states, the log's counts (tests, applies, marks, bags) and the open issues.
+    ros: cat SESSION/plan.md; gh issue list
+    params:
+      - {name: date, required: false, description: 'YYYY-MM-DD (default today).'}
+    examples:
+      - astro show
+      - astro show 2026-11-24
 
   - name: astro-ros-install
     run: astro-ros-install

@@ -11,18 +11,25 @@ import sys
 import tarfile
 import time
 
-from . import config, rec, remote, status
+from . import config, field, rec, remote, stacks, status
 from .engine import apply as applying
 from .engine import log, procedures, results
 
-VERBS = ('on', 'status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle', 'sim', 'help')
+VERBS = ('on', 'up', 'down', 'ps', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle', 'sim',
+         'check', 'issue', 'sync', 'show', 'help')
 HELP = config.WS / '.devcontainer' / 'astro-help.py'
 
 
 def help_module():
+    """astro-help.py, with the vessel profile's astro.help files (~ and ${VAR:-default} expanded) as extra groups."""
+    try:
+        extra = config.Vessel().astro.get('help') or []
+    except config.Error:
+        extra = []
     spec = importlib.util.spec_from_file_location('astro_help', HELP)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.EXTRA = [remote.expand(p) for p in extra]
     return module
 
 
@@ -140,6 +147,7 @@ def cmd_test(s, args):
                 waiting.append((name, done['changes']))
         except procedures.Abort as error:
             print(f'{name}: aborted: {error}', file=sys.stderr)
+            field.auto(s.vessel, 'test', name, str(error))
             return 1
         except KeyboardInterrupt:
             print(f'\n{name}: stopped, neutral sent', file=sys.stderr)
@@ -182,6 +190,7 @@ def cmd_apply(s, args):
                                        spec.axes, live)
     except applying.Refused as error:
         log.write(s.root, 'apply', f'{name}  refused by the check, state unchanged', s.events)
+        field.auto(s.vessel, 'apply', name, str(error))
         raise config.Error(str(error)) from None
     layer = result.get('layer') or ''
     if backup is None:
@@ -205,7 +214,7 @@ def cmd_apply(s, args):
 def cmd_undo(s, args):
     state_path = s.vessel.state()
     try:
-        name, live = applying.undo(state_path, s.vessel.astro.get('check'))
+        name, live, problem = applying.undo(state_path, s.vessel.astro.get('check'))
     except applying.Refused as error:
         raise config.Error(str(error)) from None
     log.write(s.root, 'apply', f'undo  {state_path.name} restored from {name}', s.events)
@@ -213,6 +222,9 @@ def cmd_undo(s, args):
     if live and config.have_ros():
         for line in applying.set_live(live, state_path, s.spec.defaults()):
             print('  ' + line)
+    if problem:
+        raise config.Error(problem)
+    print(f'  restored {state_path} from {name}')
     return 0
 
 
@@ -234,6 +246,9 @@ def cmd_bundle(s, args):
         if args.bags and (day / 'bags').exists():
             tar.add(day / 'bags', arcname=f'{day.name}/bags')
     print(out)
+    nxt = s.vessel.astro.get('bundle_next')
+    if nxt:
+        print(str(nxt).replace('{bundle}', str(out)))
     return 0
 
 
@@ -297,6 +312,14 @@ def parser():
     on = sub.add_parser('on', add_help=False)
     on.add_argument('host')
     on.add_argument('cmd', nargs=argparse.REMAINDER)
+    u = sub.add_parser('up', add_help=False)
+    u.add_argument('names', nargs='*')
+    u.add_argument('--with', dest='options', action='append', default=[])
+    sub.add_parser('down', add_help=False).add_argument('names', nargs='*')
+    sub.add_parser('ps', add_help=False)
+    g = sub.add_parser('logs', add_help=False)
+    g.add_argument('name')
+    g.add_argument('-f', dest='follow', action='store_true')
     sub.add_parser('status', add_help=False).add_argument('--watch', action='store_true')
     r = sub.add_parser('rec', add_help=False)
     r.add_argument('action', choices=('start', 'stop', 'ls'))
@@ -311,8 +334,16 @@ def parser():
     sub.add_parser('undo', add_help=False)
     sub.add_parser('bundle', add_help=False).add_argument('--bags', action='store_true')
     sim = sub.add_parser('sim', add_help=False)
-    sim.add_argument('action', choices=('up', 'down', 'status'))
+    sim.add_argument('action', choices=('up', 'down', 'status', 'check'))
     sim.add_argument('args', nargs=argparse.REMAINDER)
+    c = sub.add_parser('check', add_help=False)
+    c.add_argument('name')
+    c.add_argument('--list', dest='listing', action='store_true')
+    i = sub.add_parser('issue', add_help=False)
+    i.add_argument('text', nargs='+')
+    i.add_argument('--label', dest='labels', action='append', default=[])
+    sub.add_parser('sync', add_help=False)
+    sub.add_parser('show', add_help=False).add_argument('date', nargs='?')
     return p
 
 
@@ -335,6 +366,22 @@ def main(argv=None):
             return remote.on(args.host, args.cmd)
         if verb == 'sim':
             return remote.sim(args.action, args.args)
+        if verb == 'up':
+            return stacks.main_up(s.vessel, s.root, args)
+        if verb == 'down':
+            return stacks.down(s.vessel, s.root, args.names)
+        if verb == 'ps':
+            return stacks.ps(s.vessel)
+        if verb == 'logs':
+            return stacks.logs(s.vessel, args.name, args.follow)
+        if verb == 'check':
+            return field.check(s.vessel, args.name, args.listing)
+        if verb == 'issue':
+            return field.issue(s.vessel, ' '.join(args.text), args.labels)
+        if verb == 'sync':
+            return field.sync(s.vessel)
+        if verb == 'show':
+            return field.show(s.vessel, args.date)
         if verb == 'mark':
             log.write(s.root, 'mark', ' '.join(args.text), s.events)
             return 0

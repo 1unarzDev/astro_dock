@@ -1,6 +1,7 @@
 """astro's engine: the pure building blocks (fit, response, apply, log, status) and its verb/help coverage."""
 import datetime
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -12,6 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+os.environ['ASTRO_FIELD'] = 'off'          # never file field issues from tests
 
 from astro import cli  # noqa: E402
 from astro.engine import apply, fit, log, results  # noqa: E402
@@ -55,12 +57,16 @@ class Fit(unittest.TestCase):
         t = numpy.arange(0, 12, 0.01)
         y = numpy.where(t < t_on, 0.0, 1.3 * (1 - numpy.exp(-(t - t_on) / tau)))
         self.assertAlmostEqual(fit.t95(t, y, t_on, 12.0), 3 * tau, delta=0.02)
+        y[(t > 2.3) & (t < 2.32)] = 1.3                       # one noisy sample over the line early on
+        self.assertAlmostEqual(fit.t95(t, y, t_on, 12.0), 3 * tau, delta=0.02)
 
     def test_nav2_caps(self):
         rules = {'delay_s': 0.15, 'stop_distance_m': 1.0, 'ramp_lags': 3.0, 'yaw_tolerance': 0.25}
         t95 = {'surge': 1.5, 'sway': 1.8, 'yaw': 0.45}
-        out = fit.nav2_limits({'surge': 9, 'sway': 0.1, 'yaw': 9}, {'surge': 9, 'sway': 9, 'yaw': 0.05},
-                              t95, rules, AXES, 'yaw')
+        out, why = fit.nav2_limits({'surge': 9, 'sway': 0.1, 'yaw': 9}, {'surge': 9, 'sway': 9, 'yaw': 0.05},
+                                   t95, rules, AXES, 'yaw')
+        self.assertEqual(why['sway']['velocity'], 'measured')
+        self.assertIn('stop_distance_m', why['surge']['velocity'])
         lag = 0.5 + 0.15
         self.assertAlmostEqual(out['velocity'][0], round(1.0 / (lag * 2.5), 4))
         self.assertEqual(out['velocity'][1], 0.1)                             # measured is lower
@@ -115,7 +121,14 @@ class Apply(unittest.TestCase):
         self.assertEqual(data['characterization']['speed_curves']['surge+'], {'d1': 0.4, 'd2': 0.2})
         self.assertEqual(data['other'], 1)
         self.assertTrue(backup.exists())
-        name, live = apply.undo(self.state, self.check)
+        now = datetime.datetime(2026, 11, 24, 13, 7, 2)            # two applies in the same instant
+        first, _ = apply.apply(self.state, [dict(key='x', value=1)], {}, None, now=now)
+        second, _ = apply.apply(self.state, [dict(key='x', value=2)], {}, None, now=now)
+        self.assertNotEqual(first, second)
+        self.assertEqual(apply.undo(self.state)[0], second.name)
+        self.assertEqual(apply.undo(self.state)[0], first.name)
+        name, live, problem = apply.undo(self.state, self.check)
+        self.assertIn('fails the check', problem)                    # {'other': 1} has no decoupling
         self.assertEqual(name, backup.name)
         self.assertEqual(live, [{'node': '/n', 'param': 'decoupling'}])
         self.assertEqual(yaml.safe_load(self.state.read_text()), {'other': 1})
@@ -250,8 +263,29 @@ class Results(unittest.TestCase):
         self.assertEqual(hold['command'], {'axis': 'surge', 'sign': 1, 'level': 0.3, 'efforts': [0.3, 0.0, 0.0]})
         lengths = {len(v) for v in hold['samples'].values()}
         self.assertEqual(len(lengths), 1)
-        self.assertEqual(set(hold['samples']), {'t', 'vx', 'vy', 'wz', 'yaw', 't_sensor'})
-        self.assertAlmostEqual(len(hold['samples']['t']) / (hold['end'] - hold['settle']), 30, delta=6)
+        self.assertNotIn('settle', hold)
+        # the samples start with the neutral baseline; the fake stamps are 1000 s off the node clock: no t_sensor
+        self.assertEqual(set(hold['samples']), {'t', 'vx', 'vy', 'wz', 'yaw'})
+        self.assertAlmostEqual(hold['samples']['t'][0], hold['baseline'][0], delta=0.05)
+        self.assertEqual((hold['baseline'][1] <= hold['start'] <= hold['measure'][0], hold['measure'][1]),
+                         (True, hold['end']))
+        self.assertAlmostEqual(len(hold['samples']['t']) / (hold['end'] - hold['baseline'][0]), 30, delta=6)
+
+    def test_t_sensor_only_on_the_node_clock(self):
+        from astro.engine import procedures
+        ctx = type('C', (), {'holds': []})()
+        rows = [(t / 30, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, t / 30 + 0.01) for t in range(30)]
+        procedures.record(ctx, None, [0.1, 0, 0], 0.0, 1.0, rows)
+        self.assertIn('t_sensor', ctx.holds[0]['samples'])
+
+    def test_still_conditions(self):
+        from astro.engine import procedures
+        calm = [(t * 0.05, 0.1, 0.0, 0.001 * (-1) ** t, 0.0) for t in range(400)]   # a steady 0.1 m/s current
+        found = procedures.conditions(calm, [0.004, 0.003, 0.001], fit.drift(calm), {}, 'abc123')
+        self.assertEqual(found, {'verdict': 'ok', 'ceiling': 'L7', 'drift_trust': True, 'state': 'abc123'})
+        gusty = [(t * 0.05, 0.05 if t < 200 else 0.25, 0.0, 0.0, 0.0) for t in range(400)]   # current picks up
+        found = procedures.conditions(gusty, [0.1, 0.01, 0.01], fit.drift(gusty), {}, 'abc123')
+        self.assertEqual((found['verdict'], found['ceiling'], found['drift_trust']), ('rough', 'L4', False))
 
 
 def mixed_wrench(command, plus, minus):
@@ -369,6 +403,71 @@ class Verbs(unittest.TestCase):
         self.assertEqual(named, set(cli.VERBS))
         rec = {run.split()[2] for run in runs if run.startswith('astro rec ')}
         self.assertEqual(rec, {'start', 'stop', 'ls'})
+
+
+class Stacks(unittest.TestCase):
+    SECTION = {'stacks': {
+        'sensors': {'host': 'computer', 'run': 'ros2 launch p s.launch.py', 'ready': ['/odom']},
+        'camera': {'host': 'camera', 'run': 'ros2 launch p c.launch.py', 'ready': ['/points']},
+        'drive': {'host': 'computer', 'run': 'ros2 launch p d.launch.py', 'needs': ['sensors'],
+                  'with': {'controller': 'controller:=true'}},
+        'nav': {'host': 'computer', 'run': None, 'needs': ['drive'], 'default': False}}}
+
+    def test_defaults_in_profile_order_and_names_pull_their_needs_first(self):
+        from astro import stacks
+        found = stacks.parse(self.SECTION)
+        self.assertEqual([s.name for s in stacks.select(found)], ['sensors', 'camera', 'drive'])
+        self.assertEqual([s.name for s in stacks.select(found, ['nav'])], ['sensors', 'drive', 'nav'])
+        self.assertEqual(found['nav'].run, '')                         # run: null = started elsewhere
+        self.assertEqual(stacks.command(found['drive'], ['controller']), 'ros2 launch p d.launch.py controller:=true')
+        with self.assertRaisesRegex(Exception, "no stack 'navv'"):
+            stacks.select(found, ['navv'])
+
+    def test_profile_errors_name_the_stack(self):
+        from astro import config, stacks
+        for bad, word in (({'a': {'run': 'x'}}, 'needs host'), ({'a': {'host': 'h', 'needs': ['b']}}, "needs 'b'"),
+                          ({'a': {'host': 'h', 'rn': 'x'}}, 'unknown rn'),
+                          ({'a': {'host': 'h', 'needs': ['b']}, 'b': {'host': 'h', 'needs': ['a']}}, 'needs itself')):
+            with self.assertRaisesRegex(config.Error, word):
+                stacks.select(stacks.parse({'stacks': bad}))
+
+    def test_a_stack_starts_detached_in_its_hosts_container_over_ssh(self):
+        import shlex
+        from astro import remote, stacks
+        vessel = type('V', (), {'name': 'boat', 'hosts_kind': {'container': {'name': 'dev'}},
+                                'hosts': lambda self: HOSTS})()
+        HOSTS = {'boat-computer': {'user': 'u', 'address': '10.0.0.5', 'ssh': True, 'container': '', 'via': '',
+                                   'workspace': '', 'roles': ['computer']}}
+        host, spec = remote.place(vessel, 'computer')                   # by role
+        script = stacks.start_script('drive', 'ros2 launch p d.launch.py', stacks.data_expr({}))
+        argv, env = remote.words(vessel, host, spec, script)
+        self.assertEqual((host, env, argv[:2]), ('boat-computer', None, ['ssh', 'u@10.0.0.5']))
+        inner = shlex.split(argv[-1].split('docker exec -i ', 1)[1])
+        self.assertEqual(inner[-4:-1], ['${c:-dev}', 'bash', '-c'])            # the whole script is one bash -c word
+        self.assertIn('tmux -L astro new-session -d -s "$n"', inner[-1])  # never the default tmux server
+        self.assertIn('setsid -f bash', inner[-1])
+        self.assertIn('${ASTRO_DATA:-', inner[-1])
+        self.assertEqual(stacks.data_expr({'data': 'bags/sim'}), '"${ROS_WS:-$PWD}"/bags/sim')
+
+    def test_start_ps_stop_round_trip_in_a_shell(self):
+        import shutil, subprocess
+        from astro import stacks
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp, 'bin')                     # the tools the scripts use, but no tmux: setsid
+            bin_dir.mkdir()
+            for tool in ('bash', 'mkdir', 'date', 'cat', 'ps', 'tr', 'setsid', 'sleep', 'tail', 'sed', 'rm', 'tee'):
+                (bin_dir / tool).symlink_to(shutil.which(tool))
+            data, env = repr(tmp), {'PATH': str(bin_dir), 'HOME': tmp}
+            def sh(script):
+                return subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True, timeout=30).stdout
+            self.assertIn('astro-stack started', sh(stacks.start_script('s', 'echo hi; sleep 30', data)))
+            self.assertIn('astro-stack running', sh(stacks.start_script('s', 'echo hi; sleep 30', data)))
+            self.assertIn('astro-ps s up', sh(stacks.ps_script(['s'], data)))
+            self.assertIn('astro-stack stopped', sh(stacks.stop_script('s', data)))  # SIGINT reaches it
+            self.assertIn('astro-ps s down', sh(stacks.ps_script(['s'], data)))
+            out = sh(stacks.start_script('bad', 'echo boom; exit 3', data))
+            self.assertIn('astro-stack exited', out)
+            self.assertIn('astro-log boom', out)
 
 
 if __name__ == '__main__':
