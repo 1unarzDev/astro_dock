@@ -308,6 +308,8 @@ def cmd_test(s, args):
         recording = bool(preset) and not rec.running(s.root)
         if recording:
             rec.start(s.vessel, [str(preset), name])
+        bag = (rec.running(s.root) or (None, None))[1]       # the bag this test lands in, started here or not
+        path = None
         try:
             path = procedures.run(ctx, name, args.space, args.amp)
             done = config.load_yaml(path) or {}
@@ -323,6 +325,12 @@ def cmd_test(s, args):
         finally:
             if recording:
                 rec.stop(s.vessel)
+            if bag and path:                  # the result's quality problems go into the bag's ISSUES.yaml
+                done = config.load_yaml(path) or {}
+                quality = done.get('quality') or {}
+                rec.note_issues(bag, f'astro test {name}', [dict(what=p['what'], fix=p['fix'])
+                                                            for p in quality.get('problems') or []],
+                                result=str(path), quality=quality.get('score'), summary=done.get('summary'))
     if waiting:                           # what this run measured comes first: apply it before anything else
         print(f'next: astro apply {waiting[-1][0]}')
         return 0
@@ -659,13 +667,40 @@ def dispatch(argv):
                 argv_, env = remote.local_words(vessel, spec['container'], line, tty)
             else:
                 argv_, env = remote.ssh_command(vessel, host, spec, [line], tty), None
-            return subprocess.call(argv_, env=env)
+            return run_logged(command['name'], argv_, env)
         except config.Error as error:
             print(f'astro {command["name"]}: {error}', file=sys.stderr)
             return 1
         except KeyboardInterrupt:
             return 130
-    return subprocess.call(['bash', '-c', line], env=dispatch_env())
+    return run_logged(command['name'], ['bash', '-c', line], dispatch_env())
+
+
+def run_logged(name, argv, env=None):
+    """Run a help.yaml command with everything it prints also kept in <data>/<date>/logs/NAME-HHMMSS.log (a
+    pty through `script`, so colours, redraws and Ctrl-C behave as before), and say where in the day's log.
+    Without `script` or a writable data dir it runs unlogged."""
+    import shutil
+    try:
+        root = Path(config.Vessel().data_root())
+    except Exception:                     # no vessel (or a stand-in without a data dir): the user's state dir
+        root = Path.home() / '.local' / 'state' / 'astro'
+    try:
+        directory = log.day_dir(root) / 'logs'
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f'{name.replace(" ", "-")}-{datetime.datetime.now():%H%M%S}.log'
+        log.write(root, 'cmd', f'{name} -> logs/{path.name}', echo=False)
+    except OSError:
+        path = None
+    try:
+        if path and shutil.which('script') and sys.stdout.isatty():
+            return subprocess.call(['script', '-qefc', shlex.join(argv), str(path)], env=env)
+        if path:                          # no terminal: tee, keeping the command's exit status
+            return subprocess.call(['bash', '-c', f'{shlex.join(argv)} 2>&1 | tee -a {shlex.quote(str(path))}; '
+                                    'exit ${PIPESTATUS[0]}'], env=env)
+        return subprocess.call(argv, env=env)
+    except KeyboardInterrupt:
+        return 130
 
 
 def parser():

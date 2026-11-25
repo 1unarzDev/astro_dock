@@ -593,6 +593,16 @@ WATCH = {'levels': 3, 'level_gap': 0.08, 'min_effort': 0.12, 'steady_tol': 0.04,
          'max_turn': 0.1, 'battery_spread': 0.5, 'rest_s': 3.0, 'rest_hold_s': 2.0, 'cross_min_s': 1.5,
          'cross_skip_s': 1.0, 'baseline_s': 1.0, 'settle_s': 2.5, 'measure_s': 1.5, 'drift_s': 10.0, 'max_s': 900.0}
 EFFORT_GAP_S = 0.5        # a pause this long in the applied command ends a run
+MOVED = 0.05              # m/s (rad/s): a hold slower than this did not move the boat (the thrusters' deadband)
+
+
+def along(r, j, sign, rotational):
+    """The speed a row shows along a commanded axis, positive with the command: the gyro rate for the rotational
+    axis; for a linear one the size of the planar velocity, which no heading error can rotate away (a compass
+    off by 140 deg in a steel pool flipped body-frame surge), so it assumes the boat moves along the command."""
+    if j == rotational:
+        return sign * r[1 + j]
+    return math.hypot(r[1], r[2])
 REST = 0.06               # m/s (rad/s): a shorter neutral is rest only when the odometry is this still
 NEUTRAL_E = 0.02          # every effort under this is neutral
 STATUS_S = 2.0
@@ -663,6 +673,7 @@ class Coverage:
         self.holds = []           # dicts: j, sign, level, t0, t1, baseline (b0, b1) or None
         self.neutral_s = 0.0
         self.calm = []            # (t0, t1) neutral windows the boat had stopped coasting in
+        self.holds_dead = []      # holds that did not move the boat (below the deadband): Next asks for more
         self.rests = []           # (t0, t1) neutral runs of at least rest_s (the boat stopped, whatever odometry says)
         self.pushes = []          # every single-axis push of at least cross_min_s (j, sign, level, t0, t1): cross terms
         self.seen = set()
@@ -707,6 +718,8 @@ class Coverage:
         if reason:
             hold['rejected'] = reason
             self.rejected.append((j, sign, level, reason))
+            if reason.startswith('no motion'):
+                self.holds_dead.append(hold)
             return hold
         self.holds.append(hold)
         return hold
@@ -721,25 +734,29 @@ class Coverage:
         rows = window(m0, hold['t1'])
         if len(rows) < 4:
             return 'no odometry'
-        main = [r[1 + j] for r in rows]
-        if max(main) - min(main) == 0:
+        if max(r[1 + j] for r in rows) - min(r[1 + j] for r in rows) == 0:
             return 'odometry frozen'
         if j != self.rotational and abs(sum(r[3] for r in rows) / len(rows)) > o['max_turn']:
             return 'turning'
+        main = [along(r, j, sign, self.rotational) for r in rows]
         if hold['baseline']:
-            before = window(*hold['baseline'])
-            base = sum(r[1 + j] for r in before) / len(before) if before else 0.0
             span = window(hold['t0'], hold['t1'])
-            found = fit.first_order([r[0] for r in span], [sign * (r[1 + j] - base) for r in span], hold['t0'])
+            found = fit.first_order([r[0] for r in span], [along(r, j, sign, self.rotational) for r in span],
+                                    hold['t0'])
             if found and found[0] > 0 and found[2] + 2 * found[1] <= hold['t1'] - hold['t0']:
+                if found[0] < MOVED:
+                    return 'no motion (below the deadband)'
                 hold['v_ss'], hold['tau'], hold['delay'] = round(found[0], 4), round(found[1], 3), found[2]
                 return None
             if hold['t1'] - hold['t0'] < o['settle_s'] + o['measure_s']:
                 return 'too short'
         half = len(main) // 2
         a, b = sum(main[:half]) / half, sum(main[half:]) / (len(main) - half)
-        if abs(b - a) > max(0.03, 0.04 * abs(b)):
+        if b < MOVED:
+            return 'no motion (below the deadband)'
+        if abs(b - a) > max(0.06, 0.1 * abs(b)):
             return 'not steady (hold longer)'
+        hold['v_mean'] = round(sum(main) / len(main), 4)
         return None
 
     def pair(self, j, sign):
@@ -806,6 +823,7 @@ def watch(ctx, runner, test, state, defaults, room, amplitude):
     (which fits what there is). Writes the speed-curve keys of each axis with enough holds."""
     o = watch_options(test)
     axes, target = ctx.spec.axes, test.get('apply') or {}
+    force = in_force(ctx, runner, test, state, defaults) if (test.get('cross') or {}).get('key') else {}
     cover = Coverage(axes, o, ctx.spec.rotational)
     show = Display(ctx, cover, axes, ctx.spec.rotational, test.get('max'), test.get('keyboard'))
     start = runner.now()
@@ -828,8 +846,7 @@ def watch(ctx, runner, test, state, defaults, room, amplitude):
                 ctx.progress = f'{100 * cover.fraction():.0f}%'
                 hold['lane'] = lane_at(runner, hold['t0'])
                 during = runner.window(hold['t1'] - o['measure_s'], hold['t1'])
-                v = sign * hold['v_ss'] if hold.get('v_ss') else \
-                    (sum(r[1 + j] for r in during) / len(during) if during else 0.0)
+                v = sign * (hold.get('v_ss') or hold.get('v_mean') or 0.0)
                 show.counted(hold, v, 'rad/s' if axes[j] == ctx.spec.rotational else 'm/s', now)
                 pair = f'{axes[j]}{"+" if sign > 0 else "-"}'
                 if cover.pair(j, sign) == int(o['levels']) and pair not in finished:
@@ -853,7 +870,18 @@ def watch(ctx, runner, test, state, defaults, room, amplitude):
     show.close(f'  watch ended ({ended}) at {100 * cover.fraction():.0f}%'
                + (': still missing ' + '; '.join(cover.missing()) if cover.fraction() < 1 else ''))
     outcome = watch_fit(ctx, runner, cover, o, target, ended)
-    cross = cross_terms(ctx, runner, cover, o, test, state, defaults)
+    try:
+        model = plant(ctx, runner, cover, o, test, outcome['measured'].get('curves') or {})
+    except Exception as error:           # a report: never lose the run's result over it
+        model = {'error': str(error)}
+    if model:
+        outcome['measured']['plant'] = model
+        for axis, m in model.items():
+            if isinstance(m, dict) and (m.get('M') or m.get('mass_per_force_rise') or m.get('mass_per_force_coast')):
+                ctx.out(f'  plant {axis}: d1={m.get("d1")} d2={m.get("d2")} M/F rise={m.get("mass_per_force_rise")} '
+                        f'coast={m.get("mass_per_force_coast")}' + (f' M={m["M"]}' if m.get('M') else '')
+                        + (f' added={m["added"]}' if m.get('added') is not None else ''))
+    cross = cross_terms(ctx, runner, cover, o, test, state, defaults, force)
     if cross:
         outcome['changes'].extend(cross['changes'])
         outcome['measured']['cross_terms'] = cross['measured']
@@ -876,6 +904,7 @@ def watch_fit(ctx, runner, cover, o, target, ended):
     reference = calm_rows or None            # baseline of a hold not started from rest: the still windows
     prefix = target.get('key', 'characterization')
     changes, parts, points, cross, skipped, rises_all = [], [], {}, {}, [], {}
+    all_curves = {}
     for j, axis in enumerate(axes):
         unit = 'rad/s' if axis == ctx.spec.rotational else 'm/s'
         curves, rises = {}, []
@@ -895,7 +924,7 @@ def watch_fit(ctx, runner, cover, o, target, ended):
                     continue
                 delta = fit.response(before, during)
                 # from rest: the fitted rise's asymptote (a short hold reads low), else the measure window's mean
-                raw.append((h['v_ss'] if h.get('v_ss') else sign * delta[j], h['level']))
+                raw.append((h['v_ss'] if h.get('v_ss') else h.get('v_mean', sign * delta[j]), h['level']))
                 cross.setdefault(axis, []).append([round(delta[k] / delta[j], 4) if abs(delta[j]) > 1e-3 else None
                                                    for k in range(n)])
                 b0 = h['baseline'][0] if h['baseline'] else h['t0']
@@ -920,6 +949,7 @@ def watch_fit(ctx, runner, cover, o, target, ended):
             curve = fit.speed_curve(kept) if len(kept) >= 2 else None
             if curve:
                 curves[name] = curve
+                all_curves[name] = dict(curve, full_effort_speed=round(fit.speed_at(curve['d1'], curve['d2'], 1.0), 3))
                 parts.append(f'{name} d1={curve["d1"]:.3g} d2={curve["d2"]:.3g}')
             else:
                 skipped.append(f'{name} ({len(kept)} level(s))')
@@ -946,7 +976,7 @@ def watch_fit(ctx, runner, cover, o, target, ended):
     summary = (' | '.join(parts) or 'no axis had two levels') + \
         (f' | not fitted: {", ".join(skipped)}' if skipped else '') + f' ({ended}, {len(cover.holds)} holds)'
     return dict(summary=summary, changes=changes, live=list(target.get('live') or []),
-                measured=dict(points=points, t95=rises_all, drift=drift, still_s=round(cover.neutral_s, 1),
+                measured=dict(points=points, curves=all_curves, t95=rises_all, drift=drift, still_s=round(cover.neutral_s, 1),
                               cross=cross_median, coverage=round(cover.fraction(), 3), ended=ended,
                               missing=cover.missing(), rejected=[[axes[j], s, lv, why] for j, s, lv, why in
                                                                   cover.rejected],
@@ -959,7 +989,7 @@ WORDS = {(0, 1): 'straight forward', (0, -1): 'straight back', (1, 1): 'straight
          (1, -1): 'straight sideways right (no turning)', (2, 1): 'spin in place left', (2, -1): 'spin in place right'}
 SHORT = {(0, 1): 'fwd', (0, -1): 'back', (1, 1): 'left', (1, -1): 'right', (2, 1): 'left', (2, -1): 'right'}
 TARGETS = ((0.15, 'small'), (0.3, 'medium'), (0.5, 'full'))
-HINT = {'too short': 'let go {rest:g} s, then hold {short:g} s; or hold {s:g} s', 'not steady (hold longer)': 'keep the stick still, hold longer',
+HINT = {'no motion (below the deadband)': 'use a higher speed', 'too short': 'let go {rest:g} s, then hold {short:g} s; or hold {s:g} s', 'not steady (hold longer)': 'keep the stick still, hold longer',
         'turning': 'keep the heading, no spin', 'odometry frozen': 'check odometry (not your driving)',
         'no odometry': 'check odometry (not your driving)'}
 BLOCK = 6
@@ -1000,15 +1030,46 @@ class Display:
     def name(self, j, sign):
         return f'{self.axes[j]} {SHORT.get((j, sign), "+" if sign > 0 else "-")}'
 
-    def level_word(self, j, level):
+    def keys(self, lane=None):
+        """True when the keyboard lane drives (lane: a hold's, else the latest seen)."""
+        return bool(self.keyboard) and (lane or self.lane) == self.keyboard.get('lane')
+
+    def scale(self, j):
+        return float((self.keyboard.get('scale') or {}).get(self.axes[j], 1.0))
+
+    def level_word(self, j, level, lane=None):
+        """How the driver sets this effort: the keyboard speed when keys drive, else the stick depth."""
+        if self.keys(lane):
+            return f'kb {5 * round(20 * level / self.scale(j)):.0f}%'
         cap = self.caps.get(self.axes[j], 0.5)
-        word = min(TARGETS, key=lambda t: abs(t[0] * cap / 0.5 - level))[1]
-        return word
+        return min(TARGETS, key=lambda t: abs(t[0] * cap / 0.5 - level))[1]
+
+    def suggest(self, j, s):
+        """The effort to ask for next on axis j, sign s: the one farthest from the levels already held there (at
+        least level_gap from each), within [min_effort, the top]; in keyboard steps when keys drive. None if the
+        range has no room left."""
+        o = self.cover.o
+        have = [h['level'] for h in self.cover.holds if h['j'] == j and h['sign'] == s]
+        dead = [h['level'] for h in self.cover.holds_dead if h['j'] == j and h['sign'] == s]
+        floor = max([o['min_effort'], *[d + 0.05 for d in dead]])
+        if self.keys():
+            top = float((self.keyboard.get('max') or {}).get(self.axes[j], 0.6))
+            grid = [round(k * 0.05 * self.scale(j), 3) for k in range(1, 21)]
+        else:
+            top = self.caps.get(self.axes[j], 0.5)
+            grid = [round(k * 0.05, 3) for k in range(1, 21)]
+        grid = [e for e in grid if floor - 1e-9 <= e <= top + 1e-9 and all(abs(e - h) >= o['level_gap'] for h in have)]
+        if not grid:
+            return None
+        if not have:                    # start in the middle of the range
+            return min(grid, key=lambda e: abs(e - (floor + top) / 2))
+        return max(grid, key=lambda e: min(abs(e - h) for h in have))
 
     def next_move(self, current_moving):
         cover, o = self.cover, self.cover.o
         need = int(o['levels'])
         pairs = [(j, s) for j in range(len(self.axes)) for s in (1, -1) if cover.pair(j, s) < need]
+        pairs = [p for p in pairs if self.suggest(*p) is not None] or pairs
         if not pairs:
             if cover.neutral_s < o['drift_s']:
                 return f'let go fully, sticks centred, {o["drift_s"] - cover.neutral_s:.0f} s more'
@@ -1016,23 +1077,17 @@ class Display:
         last = self.last
         flip = [(j, s) for j, s in pairs if last and j == last[0] and s == -last[1]]
         j, s = flip[0] if flip else min(pairs, key=lambda p: (cover.pair(*p), p[0] == (last or (None,))[0]))
-        cap = self.caps.get(self.axes[j], 0.5)
-        have = [h['level'] for h in cover.holds if h['j'] == j and h['sign'] == s]
-        options = [(round(t * cap / 0.5, 2), w) for t, w in TARGETS]
-        options = [(e, w) for e, w in options if e >= o['min_effort'] and all(abs(e - h) >= o['level_gap'] for h in have)]
-        keys = self.keyboard and self.lane == self.keyboard.get('lane')
-        if options:
-            e, word = max(options, key=lambda x: abs(x[0] - (last[2] if last else 0)))
-            if keys:
-                speed = 5 * round(20 * e / float((self.keyboard.get('scale') or {}).get(self.axes[j], 1.0)))
-                level = f'keyboard speed {speed:.0f}% (+/-)'
-            else:
-                level = f'{word} stick (~{e:g})'
-            text = f'{WORDS.get((j, s), self.name(j, s))}, {level}'
+        e = self.suggest(j, s)
+        have = sorted(h['level'] for h in cover.holds if h['j'] == j and h['sign'] == s)
+        if e is None:
+            level = 'any speed not yet held'
+        elif self.keys():
+            level = f'keyboard speed {5 * round(20 * e / self.scale(j)):.0f}% (+/-)'
         else:
-            text = f'{WORDS.get((j, s), self.name(j, s))}, a level not yet done'
-        text += f', let go {o["rest_s"]:g} s, then hold {o["rest_hold_s"]:g} s'
-        return text
+            level = f'{self.level_word(j, e)} stick (~{e:g})'
+        done = (' (done: ' + ', '.join(self.level_word(j, h) for h in have) + ')') if have else ''
+        return (f'{WORDS.get((j, s), self.name(j, s))}, {level}{done}, '
+                f'let go {o["rest_s"]:g} s, then hold {o["rest_hold_s"]:g} s')
 
     def block(self, current, from_rest, still_now, now, start):
         cover, o, ch = self.cover, self.cover.o, self.ch
@@ -1103,7 +1158,7 @@ class Display:
         j, s, ch = hold['j'], hold['sign'], self.ch
         self.last = (j, s, hold['level'])
         got = self.cover.pair(j, s)
-        text = (f'{self.paint(ch["ok"], 32)} {self.name(j, s):<11} {hold["level"]:.2f} {self.level_word(j, hold["level"]):<6} '
+        text = (f'{self.paint(ch["ok"], 32)} {self.name(j, s):<11} {hold["level"]:.2f} {self.level_word(j, hold["level"], hold.get("lane")):<7} '
                 f'{"from rest " if hold["baseline"] else ""}v {v:.2f} {unit}   {got}/{int(self.cover.o["levels"])}'
                 + (f'  ({hold["lane"]})' if hold.get('lane') else ''))
         self.emit(text)
@@ -1149,69 +1204,176 @@ def _clip(line, width):
 
 # ---- watch: cross terms from every push, and how good the run's data was --------------------------------------
 
-def cross_terms(ctx, runner, cover, o, test, state, defaults):
-    """The `cross: {key, rows, probe, tolerance, min_pushes, max_step}` entries of the matrix ``key`` (e.g. the
-    yaw row of the decoupling, read from the gyro, so good without RTK): for each other axis, the row axis's
-    response per unit of that axis's effort over every push of at least cross_min_s (after cross_skip_s). With
-    the entry in force and earlier watch runs' (entry, response) points, a secant gives the entry that zeroes
-    it; with one point the entry moves one `probe` against the response, and the next run sees the slope."""
+def in_force(ctx, runner, test, state, defaults):
+    """The matrices the boat drives with: the driver's live values of the test's apply.live parameters when it
+    answers (a `ros2 param set` since the last apply is what the data saw), else the state file's. Says so when
+    the two differ. {key: flat list or None}."""
+    cfg = test.get('cross') or {}
+    keys = [k for k in (cfg.get('key'), cfg.get('signed')) if k]
+    filed = {k: applying.current(state, defaults, k) for k in keys}
+    live = {}
+    items = [i for i in (test.get('apply') or {}).get('live') or [] if (i.get('key') or i['param']) in keys]
+    if items and hasattr(runner, 'get_params'):
+        try:
+            got = runner.get_params(items[0]['node'], [i['param'] for i in items])
+        except Exception:
+            got = {}
+        live = {(i.get('key') or i['param']): got.get(i['param']) for i in items if got.get(i['param'])}
+    out = {}
+    for k in keys:
+        value = live.get(k) if live.get(k) is not None else filed.get(k)
+        if live.get(k) is not None and filed.get(k) is not None and \
+                [round(float(v), 5) for v in live[k]] != [round(float(v), 5) for v in filed[k]]:
+            ctx.out(f'  note: the driver runs {k} {fmt([float(v) for v in live[k]])}, not the state file\'s; '
+                    f'the analysis builds on what runs')
+        out[k] = [float(v) for v in value] if value is not None else None
+    return out
+
+
+def cross_terms(ctx, runner, cover, o, test, state, defaults, force=None):
+    """The `cross: {key, signed, rows, probe, tolerance, min_pushes, max_step}` entries of the matrix ``key``
+    (e.g. the yaw row of the decoupling, from the gyro, so good without RTK), built on the matrices in force
+    (``force``, from in_force): for each other axis, the row axis's rate over every push of at least cross_min_s
+    (after cross_skip_s), per unit of effort. With the entry in force and earlier watch runs' (entry, response)
+    points a secant gives the entry that zeroes it; with one point the entry moves one `probe` against it. When
+    the signed matrix (`signed`) has its own column for an axis, each sign is fitted and written on its own.
+    Nothing is proposed when a step did not reduce the response or it does not grow with effort."""
     cfg = test.get('cross') or {}
     if not cfg.get('key'):
         return None
     axes, n = ctx.spec.axes, len(ctx.spec.axes)
-    key, probe = cfg['key'], float(cfg.get('probe', 0.004))
+    key, signed, probe = cfg['key'], cfg.get('signed'), float(cfg.get('probe', 0.004))
     tolerance, need = float(cfg.get('tolerance', 0.02)), int(cfg.get('min_pushes', 4))
     max_step = float(cfg.get('max_step', 0.05))
-    matrix = [float(v) for v in applying.current(state, defaults, key)]
+    force = force or {}
+    plus = force.get(key) or [float(v) for v in applying.current(state, defaults, key)]
+    minus = (force.get(signed) if signed else None) or plus
     history = [r for r in results.load_all(ctx.data_root)
                if r.get('type') == 'watch' and r.get('status') == 'done']
-    changes, measured, parts = [], {}, []
-    columns = {}
+    changes, measured, parts = [], {'in_force': {key: plus, **({signed: minus} if signed else {})}}, []
+    columns = {}                     # (target key, j) -> column
     for row in cfg.get('rows') or []:
         k = axes.index(row)
         for j, main in enumerate(axes):
             if j == k:
                 continue
-            values = []
-            for pj, sign, level, t0, t1 in cover.pushes:
-                if pj != j:
+            split = [minus[n * r + j] for r in range(n)] != [plus[n * r + j] for r in range(n)]
+            for want, matrix, target in (((1,), plus, key), ((-1,), minus, signed)) if split else (((1, -1), plus, key),):
+                values, rates = [], []
+                for pj, sign, level, t0, t1 in cover.pushes:
+                    if pj != j or sign not in want:
+                        continue
+                    rows = runner.window(t0 + o['cross_skip_s'], t1)
+                    if len(rows) >= 3:
+                        rate = sum(r[1 + k] for r in rows) / len(rows)
+                        values.append(rate / (sign * level))
+                        rates.append((level, rate * sign))
+                name = f'{row}<-{main}' + (('+' if want == (1,) else '-') if split else '')
+                if len(values) < need:
                     continue
-                rows = runner.window(t0 + o['cross_skip_s'], t1)
-                if len(rows) >= 3:
-                    values.append(sum(r[1 + k] for r in rows) / len(rows) / (sign * level))
-            name = f'{row}<-{main}'
-            if len(values) < need:
-                continue
-            mean = sum(values) / len(values)
-            se = statistics.pstdev(values) / math.sqrt(len(values)) if len(values) > 1 else abs(mean)
-            c0 = matrix[n * k + j]
-            entry = dict(entry=round(c0, 5), response=round(mean, 4), se=round(se, 4), pushes=len(values))
-            measured[name] = entry
-            if abs(mean) <= max(3 * se, tolerance):
-                parts.append(f'{name} {mean:+.3f}/effort: within tolerance')
-                continue
-            points = [((h.get('measured') or {}).get('cross_terms') or {}).get(name) for h in history]
-            points = [(p['entry'], p['response']) for p in points if p and 'entry' in p] + [(c0, mean)]
-            entries = sorted({round(c, 5) for c, _ in points})
-            how = 'probe'
-            c1 = c0 - math.copysign(probe, mean)
-            if len(entries) >= 2:
-                xs = [c for c, _ in points]
-                ys = [r for _, r in points]
-                xm, ym = sum(xs) / len(xs), sum(ys) / len(ys)
-                sxx = sum((x - xm) ** 2 for x in xs)
-                slope = sum((x - xm) * (y - ym) for x, y in zip(xs, ys)) / sxx if sxx else 0.0
-                if slope > 0:            # more entry, more response on that row: the root is ahead
-                    c1 = xm - ym / slope
-                    how = f'secant over {len(points)} runs'
-            c1 = max(c0 - max_step, min(c0 + max_step, c1))
-            entry.update(next=round(c1, 5), how=how)
-            column = columns.setdefault(j, [matrix[n * r + j] for r in range(n)])
-            column[k] = round(c1, 5)
-            parts.append(f'{name} {mean:+.3f}/effort (n={len(values)}): entry {c0:g} -> {c1:.4f} ({how})')
-    for j, column in columns.items():
-        changes.append(dict(key=key, column=j, value=column))
+                c0 = matrix[n * k + j]
+                # a decoupling entry adds a cross effort in proportion to the main one: it can cancel a cross
+                # response that grows with effort, not one that stays put (a thruster late or weaker than its pair)
+                groups = clusters([lv for lv, _ in rates], o['level_gap'])
+                if len(groups) >= 2 and groups[-1][0] - groups[0][0] >= 0.15:
+                    low = [r for lv, r in rates if lv in groups[0]]
+                    high = [r for lv, r in rates if lv in groups[-1]]
+                    lo, hi = sum(low) / len(low), sum(high) / len(high)
+                    if abs(hi) <= abs(lo) * 1.2:
+                        measured[name] = dict(entry=round(c0, 5), how='does not grow with effort',
+                                              rates={f'{groups[0][0]:g}': round(lo, 3), f'{groups[-1][0]:g}': round(hi, 3)})
+                        parts.append(f'{name}: {lo:+.2f} {row} rate at e={groups[0][0]:g}, {hi:+.2f} at '
+                                     f'e={groups[-1][0]:g}: it does not grow with effort, so no decoupling entry '
+                                     f'cancels it (likely a thruster starting later or weaker than its pair: check '
+                                     f'them one at a time); nothing proposed')
+                        continue
+                mean = sum(values) / len(values)
+                se = statistics.pstdev(values) / math.sqrt(len(values)) if len(values) > 1 else abs(mean)
+                entry = dict(entry=round(c0, 5), response=round(mean, 4), se=round(se, 4), pushes=len(values))
+                measured[name] = entry
+                if abs(mean) <= max(3 * se, tolerance):
+                    parts.append(f'{name} {mean:+.3f}/effort: within tolerance')
+                    continue
+                points = [((h.get('measured') or {}).get('cross_terms') or {}).get(name) for h in history]
+                points = [(p['entry'], p['response']) for p in points if p and 'response' in p] + [(c0, mean)]
+                how = 'probe'
+                c1 = c0 - math.copysign(probe, mean)
+                if len({round(c, 5) for c, _ in points}) >= 2:
+                    xs, ys = [c for c, _ in points], [r for _, r in points]
+                    xm, ym = sum(xs) / len(xs), sum(ys) / len(ys)
+                    sxx = sum((x - xm) ** 2 for x in xs)
+                    slope = sum((x - xm) * (y - ym) for x, y in zip(xs, ys)) / sxx if sxx else 0.0
+                    if slope <= 0:       # the steps so far did not reduce it: stop and say so
+                        entry.update(how='steps did not reduce it')
+                        parts.append(f'{name} {mean:+.3f}/effort at entry {c0:g}: changing the entry did not reduce '
+                                     f'it (points {", ".join(f"{c:g}:{r:+.2f}" for c, r in points)}); nothing proposed')
+                        continue
+                    c1, how = xm - ym / slope, f'secant over {len(points)} runs'
+                c1 = max(c0 - max_step, min(c0 + max_step, c1))
+                entry.update(next=round(c1, 5), how=how)
+                column = columns.setdefault((target, j), [matrix[n * r + j] for r in range(n)])
+                column[k] = round(c1, 5)
+                parts.append(f'{name} {mean:+.3f}/effort (n={len(values)}): entry {c0:g} -> {c1:.4f} ({how})')
+    for (target, j), column in columns.items():
+        changes.append(dict(key=target, column=j, value=column) if target == key else
+                       dict(key=target, column=j, value=column, fallback=key))
     return dict(changes=changes, measured=measured, summary='; '.join(parts))
+
+
+def plant(ctx, runner, cover, o, test, curves):
+    """The marine plant per axis, M v' = F e|e| - D1 v - D2 v|v| (the thrust law e|e|), from the same driving:
+    the speed curve gives D/F (d1, d2); each rise from rest gives M/F = tau (d1 + 2 d2 v); each coast after a
+    push (thrust off, still moving) gives D/M, so M/F a second way. With `plant: {mass_kg, full_force: {axis:
+    N or N m}}` in the test it is in SI: D1, D2, M, and the added mass M - mass (inertia for the rotational
+    axis, whose added part needs the hull's own inertia: `inertia_kgm2`). Report only."""
+    from . import fit
+    cfg = test.get('plant') or {}
+    out = {}
+    for j, axis in enumerate(cover.axes):
+        both = [curves.get(f'{axis}+'), curves.get(f'{axis}-')]
+        both = [c for c in both if c]
+        if not both:
+            continue
+        d1 = sum(c['d1'] for c in both) / len(both)
+        d2 = sum(c['d2'] for c in both) / len(both)
+        rises = [h['tau'] * (d1 + 2 * d2 * h['v_ss']) for h in cover.holds
+                 if h['j'] == j and h.get('tau') and h.get('v_ss')]
+        coasts = []
+        for h in cover.holds:
+            if h['j'] != j:
+                continue
+            # from the push's end until the next command (or 8 s), while still moving
+            nxt = min([p[3] for p in cover.pushes if p[3] > h['t1']] + [h['t1'] + 8.0])
+            rows = runner.window(h['t1'] + 0.2, nxt)
+            speeds = [(r[0], along(r, j, h['sign'], cover.rotational)) for r in rows]
+            speeds = [(t, v) for t, v in speeds if v > MOVED]
+            if len(speeds) < 8:
+                continue
+            found = fit.coast([t for t, _ in speeds], [v for _, v in speeds])
+            if found:
+                coasts.append(found)
+        entry = dict(d1=round(d1, 5), d2=round(d2, 5), rises=len(rises), coasts=len(coasts))
+        if rises:
+            entry['mass_per_force_rise'] = round(statistics.median(rises), 4)
+        if coasts:
+            a = statistics.median(c[0] for c in coasts)
+            b = statistics.median(c[1] for c in coasts)
+            entry.update(coast_a=round(a, 4), coast_b=round(b, 4))
+            per = [x for x in ((d1 / a) if a > 1e-3 and d1 > 1e-4 else None,
+                               (d2 / b) if b > 1e-3 and d2 > 1e-4 else None) if x]
+            if per:
+                entry['mass_per_force_coast'] = round(statistics.median(per), 4)
+        force = (cfg.get('full_force') or {}).get(axis)
+        best = entry.get('mass_per_force_rise') or entry.get('mass_per_force_coast')
+        if force:
+            entry.update(D1=round(d1 * force, 3), D2=round(d2 * force, 3))
+            if best:
+                entry['M'] = round(best * force, 3)
+                own = cfg.get('inertia_kgm2') if j == cover.rotational else cfg.get('mass_kg')
+                if own:
+                    entry['added'] = round(best * force - float(own), 3)
+        out[axis] = entry
+    return out
 
 
 GPS_FIX = {0: 'no GPS', 1: 'no fix', 2: '2D', 3: '3D', 4: 'DGPS', 5: 'RTK float', 6: 'RTK fixed'}
@@ -1222,20 +1384,23 @@ def quality(ctx, runner, cover, o):
     problems, score = [], 100
     need = int(o['levels'])
     # odometry while the boat sat still (neutral for rest_s): GPS-derived velocity wanders without RTK
-    speeds = [math.hypot(r[1], r[2]) for t0, t1 in cover.rests for r in runner.window(t0 + o['rest_s'] / 2, t1)]
+    speeds = [math.hypot(r[1], r[2]) for t0, t1 in cover.rests for r in runner.window(t0 + o['rest_s'], t1)]
     p90 = sorted(speeds)[int(0.9 * (len(speeds) - 1))] if speeds else None
+    gps = getattr(runner, 'gps', None) or []
+    rtk = sum(1 for _, fix in gps if fix >= 5) / len(gps) if gps else None
     if p90 is not None and p90 > 0.05:
         cost = 15 if p90 <= 0.15 else 35
         score -= cost
-        problems.append(dict(cost=cost, what=f'odometry moves {p90:.2f} m/s (p90) while the boat sits still',
-                             fix='get RTK (astro rtk base on the laptop, wait for float) before driving'))
-    gps = getattr(runner, 'gps', None) or []
+        problems.append(dict(cost=cost, what=f'odometry moves {p90:.2f} m/s (p90) after {o["rest_s"]:g} s let go',
+                             fix='get RTK (astro rtk base on the laptop, wait for float) before driving'
+                             if not rtk or rtk < 0.5 else
+                             'RTK was on: the boat may still glide or bob (let go longer), or the odometry velocity '
+                             'does not use the RTK fix (check /odom/mavros)'))
     shares = {}
     if gps:
         for _, fix in gps:
             shares[GPS_FIX.get(fix, str(fix))] = shares.get(GPS_FIX.get(fix, str(fix)), 0) + 1
         shares = {k: round(v / len(gps), 3) for k, v in shares.items()}
-        rtk = sum(1 for _, fix in gps if fix >= 5) / len(gps)
         if rtk < 0.5:
             score -= 20
             problems.append(dict(cost=20, what=f'no RTK for {100 * (1 - rtk):.0f}% of the run (mostly {max(shares, key=shares.get)})',
@@ -1262,10 +1427,32 @@ def quality(ctx, runner, cover, o):
         score -= 5
         problems.append(dict(cost=5, what='no hold started from rest (no rise time)',
                              fix=f'let go {o["rest_s"]:g} s before a push'))
+    # heading: the direction the boat moved (odometry position) against where the heading says it points
+    offs = []
+    for h in cover.holds:
+        if h['j'] == cover.rotational or h['j'] > 1:
+            continue
+        rows = runner.window(h['t1'] - o['measure_s'], h['t1'])
+        if len(rows) < 5 or any(len(r) < 7 or r[4] is None for r in rows):
+            continue
+        dx, dy = rows[-1][5] - rows[0][5], rows[-1][6] - rows[0][6]
+        if math.hypot(dx, dy) < 0.3:
+            continue
+        expect = (0.0 if h['sign'] > 0 else math.pi) + (math.pi / 2 if h['j'] == 1 else 0.0)
+        heading = rows[len(rows) // 2][4]
+        offs.append(abs(math.degrees(math.remainder(math.atan2(dy, dx) - heading - expect, 2 * math.pi))))
+    heading_off = sorted(offs)[len(offs) // 2] if offs else None
+    if heading_off is not None and heading_off > 30:
+        score -= 20
+        problems.append(dict(cost=20, what=f'the heading points {heading_off:.0f} deg (median) away from where the boat '
+                                           f'moves on straight pushes (compass)',
+                             fix='calibrate the compass away from steel and check the heading source (EK3_SRC1_YAW); '
+                                 'speeds are read heading-free, sway and cross terms from odometry are not trusted'))
     volts = [h['battery'] for h in cover.holds if h.get('battery')]
     if volts and max(volts) - min(volts) > o['battery_spread']:
         score -= 5
         problems.append(dict(cost=5, what=f'battery sagged {max(volts):.1f} -> {min(volts):.1f} V',
                              fix='mix levels instead of sweeping, or charge between runs'))
     return dict(score=max(0, score), problems=problems, odom_still_p90=None if p90 is None else round(p90, 3),
+                heading_off_deg=None if heading_off is None else round(heading_off, 1),
                 gps=shares, holds=dict(counted=len(cover.holds), refused=reasons))
