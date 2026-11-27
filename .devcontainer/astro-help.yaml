@@ -34,8 +34,9 @@ commands:
     details: >-
       The container is this checkout's dev service (ASTRO_CONTAINER, .devcontainer/.env, else the one Compose
       labels as this checkout's). A running one opens as it is and a stopped one is started as it is (docker
-      start); neither is rebuilt or recreated. Only with none at all is one created: prebuild.sh first without
-      .devcontainer/docker-compose.override.yml, then devcontainer up, else docker compose up -d --no-recreate dev.
+      start); neither is rebuilt or recreated. Only with none at all is one created: prebuild.sh first (the
+      vessel's ROS domain, names and config dir from the profile), then devcontainer up, else docker compose up
+      -d --no-recreate dev.
       The shell gets the vessel profile's environment, as astro on does.
     examples:
       - astro start
@@ -65,8 +66,8 @@ commands:
       publish without astro's own process (started by hand) is used, not started twice; before starting
       a part astro removes the host's Fast DDS shared-memory files no live process holds.
     params:
-      - {name: names, type: list, required: false, choices_from: 'astro _choices stacks', description: 'Only these parts of the software, e.g. drive nav; leave empty for the usual set. Parts they rely on start too.'}
-      - {name: --with, choices_from: 'astro _choices options', description: 'An optional extra for a part you start, e.g. controller to also start the speed controller with drive.'}
+      - {name: names, type: list, required: false, choices_from: 'astro _choices stacks', list: true, description: 'Only these parts of the software, e.g. drive nav; leave empty for the usual set. Parts they rely on start too.'}
+      - {name: --with, choices_from: 'astro _choices options', list: true, description: 'An optional extra for a part you start, e.g. controller to also start the speed controller with drive.'}
       - {name: --force, type: bool, description: 'Start a part even when it already runs outside astro (its ready topics publish), which makes a second copy.'}
     examples:
       - astro up
