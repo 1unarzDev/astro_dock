@@ -82,7 +82,12 @@ class Map(dict):
     sections = {}
 
 
-class Loader(yaml.SafeLoader):
+# libyaml's parser where PyYAML has it: the same documents, several times faster (a loaded robot computer
+# took seconds per astro command in the pure-Python one).
+SAFE = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+
+
+class Loader(SAFE):
     def map(self, node):
         lines = {}
         for key, _ in node.value:
@@ -102,7 +107,7 @@ Loader.add_constructor('tag:yaml.org,2002:map', Loader.map)
 
 def load(path):
     text = path.read_text()
-    for event in yaml.parse(text):
+    for event in yaml.parse(text, Loader=SAFE):
         if isinstance(event, yaml.AliasEvent) or getattr(event, 'anchor', None):
             raise Error(f'{path}:{event.start_mark.line + 1}: anchors and aliases are not allowed')
     loader = Loader(text)

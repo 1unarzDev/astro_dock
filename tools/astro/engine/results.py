@@ -16,6 +16,8 @@ import yaml
 
 from .apply import current
 
+SAFE = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)   # libyaml: results carry raw samples, seconds in pure Python
+
 
 def state_hash(path):
     path = Path(path)
@@ -45,7 +47,7 @@ def load_all(data_root):
     for path in sorted(Path(data_root).glob('*/results/*.yaml'),
                        key=lambda p: (p.parent.parent.name, p.stat().st_mtime, p.name)):
         try:
-            data = yaml.safe_load(path.read_text())
+            data = yaml.load(path.read_text(), Loader=SAFE)
         except (OSError, yaml.YAMLError):
             continue
         if isinstance(data, dict) and data.get('test'):

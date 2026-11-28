@@ -1,6 +1,7 @@
 """astro: the one high-level tool. Every verb only composes plain ROS 2 (see `astro help`); robot facts come
 from the vessel profile's astro: section (config.py) and the files it names."""
 import argparse
+import concurrent.futures
 import datetime
 import importlib.util
 import os
@@ -98,9 +99,19 @@ def choose(title, options, current=None):
     return value
 
 
-def forward(vessel, home, args, tty=None, env=None):
+def forward(vessel, home, args, tty=None, env=None, capture=False):
     """Run `astro ARGS` on HOME, then send any pending marks. A mark goes in the background with its time
-    (ssh killed after MARK_TIMEOUT s; when it fails the mark is kept pending, see remote.deliver_mark)."""
+    (ssh killed after MARK_TIMEOUT s; when it fails the mark is kept pending, see remote.deliver_mark).
+    CAPTURE: (exit code, its output, the host), with nothing printed (no terminal: a page to print later)."""
+    if capture:
+        host, argv, env = remote.home_words(vessel, home, args, False, env)
+        try:
+            done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        except KeyboardInterrupt:
+            return 130, '', host
+        if done.returncode == 0:
+            remote.replay_marks(vessel, home)
+        return done.returncode, done.stdout, host
     tty = remote._tty() if tty is None else tty
     verb = args[0]
     sys.stdout.flush()                    # what this side printed (the stacks) comes first in a pipe too
@@ -235,9 +246,14 @@ def print_choices(s, kind, here):
     return 0
 
 
+def stacks_shown(s):
+    """True when astro status shows a stacks table (the vessel has stacks, the caller did not show them)."""
+    return os.environ.get('ASTRO_NO_STACKS') != '1' and bool(s.vessel.astro.get('stacks'))
+
+
 def stack_lines(s):
     """The stacks table for astro status ([] without stacks, or when the caller already showed them)."""
-    if os.environ.get('ASTRO_NO_STACKS') == '1' or not s.vessel.astro.get('stacks'):
+    if not stacks_shown(s):
         return []
     try:
         return stacks.table(stacks.rows(s.vessel))
@@ -843,11 +859,17 @@ def main(argv=None):
         if verb in HOME_VERBS and not here and not config.have_ros():
             home = s.vessel.astro.get('home')
             if forwards(verb, here, False, home):
-                if verb == 'status' and not args.watch:      # the stacks from here (as ssh reaches them)
-                    shown = stack_lines(s)
-                    if shown:
-                        print('\n'.join(status.stacks_block(shown)))
-                    return forward(s.vessel, str(home), argv, env={'ASTRO_NO_STACKS': '1'} if shown else None)
+                if verb == 'status' and not args.watch and stacks_shown(s):
+                    # the stacks from here (as ssh reaches them), measured while home makes the rest of the page
+                    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                        shown = pool.submit(stack_lines, s)
+                        code, page, host = forward(s.vessel, str(home), argv, env={'ASTRO_NO_STACKS': '1'},
+                                                   capture=True)
+                        print('\n'.join(status.stacks_block(shown.result())), flush=True)
+                    dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
+                    print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr, flush=True)
+                    sys.stdout.write(page)
+                    return code
                 if verb == 'test' and args.name not in (None, 'list', 'status') and not s.no_autostart:
                     code = stacks.ensure(s.vessel, s.root, f'test {args.name}', test_needs(s, args.name))
                     if code:

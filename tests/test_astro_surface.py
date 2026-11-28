@@ -159,11 +159,12 @@ class StatusHasTheStacks(unittest.TestCase):
         with mock.patch.object(config, 'have_ros', return_value=False), \
                 mock.patch.object(cli.Session, 'vessel', new=vessel), \
                 mock.patch.object(stacks, 'rows', return_value=[('drive', 'up', 'boat-main', '', '', '')]), \
-                mock.patch.object(cli, 'forward', return_value=0) as fwd, \
-                contextlib.redirect_stdout(io.StringIO()) as out:
+                mock.patch.object(cli, 'forward', return_value=(0, 'vessel boat\n', 'boat-main')) as fwd, \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(['status']), 0)
         self.assertTrue(out.getvalue().startswith('stacks drive'))
-        self.assertEqual(fwd.call_args[1]['env'], {'ASTRO_NO_STACKS': '1'})
+        self.assertTrue(out.getvalue().endswith('vessel boat\n'))       # home's page after, asked at the same time
+        self.assertEqual(fwd.call_args[1], {'env': {'ASTRO_NO_STACKS': '1'}, 'capture': True})
 
 
 def bag_tree(root):
