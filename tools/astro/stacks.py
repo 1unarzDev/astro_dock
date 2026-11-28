@@ -235,15 +235,18 @@ exec tail -n 40 {"-F " if follow else ""}"$l"
 
 # ---- verbs --------------------------------------------------------------------------------------------
 
-def run_on(vessel, stack, script, stdin=None, tag='astro-', quiet=False):
+def run_on(vessel, stack, script, stdin=None, tag='astro-', quiet=False, light=False):
     """(returncode, stdout lines) of SCRIPT on the stack's host: right here when this is a dev container on
     that host (or a container without docker), else ssh + docker exec. Its stderr is shown only when no line
-    carries TAG (the host was not reached, or the script broke), unless QUIET."""
+    carries TAG (the host was not reached, or the script broke), unless QUIET. LIGHT: a script that needs no
+    ROS (pid files, signals, logs) skips the container's shell setup (remote.ssh_command)."""
     host, spec = remote.place(vessel, stack.host)
     if remote.in_container() and (remote.is_here(host, spec) or not spec['ssh'] and not shutil.which('docker')):
         argv, env = ['bash', '-c', script], dict(os.environ, **remote.local_env(vessel, True))
+        if light:
+            env.pop('BASH_ENV', None)
     else:
-        argv, env = remote.words(vessel, host, spec, script)
+        argv, env = remote.words(vessel, host, spec, script, light=light)
     try:
         done = subprocess.run(argv, env=env, input=stdin or '', capture_output=True, text=True)
     except OSError as error:              # no ssh or docker here
@@ -377,7 +380,8 @@ def up(vessel, root, names, options, force=False):
             ok = not rates.get('_dead') and all(rates.get(t) for t in stack.ready)
             if not ok and stack.run:
                 _, lines = run_on(vessel, stack, prelude(vessel_data(vessel))
-                                  + f'alive {shlex.quote(stack.name)}; [ -n "$l" ] && tail -n 5 "$l" | sed "s/^/astro-log /"')
+                                  + f'alive {shlex.quote(stack.name)}; [ -n "$l" ] && tail -n 5 "$l" | sed "s/^/astro-log /"',
+                                  light=True)
                 tail = tagged(lines, 'astro-log')
         text = rate_text(rates)
         if ok:
@@ -427,7 +431,7 @@ def down(vessel, root, names):
         chosen = [s for s in stacks.values() if s in chosen]
     for stack in reversed(chosen):
         host = host_of(vessel, stack)
-        _, lines = run_on(vessel, stack, stop_script(stack.name, vessel_data(vessel)))
+        _, lines = run_on(vessel, stack, stop_script(stack.name, vessel_data(vessel)), light=True)
         how = (tagged(lines, 'astro-stack') or ['unreachable'])[-1].split()[0]
         print(f'{stack.name}  {how}  {host}')
         if how != 'down':
@@ -521,7 +525,7 @@ def logs(vessel, name, follow):
         raise config.Error(f'no stack {name!r} (stacks: {", ".join(stacks)})')
     stack = stacks[name]
     host, spec = remote.place(vessel, stack.host)
-    argv, env = remote.words(vessel, host, spec, logs_script(name, vessel_data(vessel), follow))
+    argv, env = remote.words(vessel, host, spec, logs_script(name, vessel_data(vessel), follow), light=True)
     try:
         return subprocess.call(argv, env=env)
     except KeyboardInterrupt:
@@ -586,7 +590,7 @@ def states_of(vessel, stacks, options):
                 if o in stack.options:
                     body += (f'grep -qF -- {shlex.quote(stack.options[o])} "$s/"{n}.sh 2>/dev/null '
                              f'&& echo "astro-opt {stack.name} {o}"\n')
-        return run_on(vessel, group[0], prelude(data) + body, quiet=True)[1]
+        return run_on(vessel, group[0], prelude(data) + body, quiet=True, light=True)[1]
     for group, lines in zip(groups.values(), fan_out(ask, groups.values())):
         if not tagged(lines, 'astro-ps'):     # not reached: neither started nor stopped
             print(f'{host_of(vessel, group[0])} not reached: skipping {", ".join(s.name for s in group)}')
