@@ -98,6 +98,7 @@ class Context:
         self.progress = 'start'
         self.software = {}            # repo -> commit, recorded in each result
         self.holds = []               # raw samples of each hold, recorded in each result
+        self.before_start = None      # called once the node is ready, before the test starts (astro test: rec)
 
     def state(self):
         data = applying.yaml.safe_load(open(self.state_path)) if self.state_path.exists() else {}
@@ -135,6 +136,8 @@ def run(ctx, name, space='large', amp=None):
         if not command_topic or not topics.get('odom'):
             raise Abort(f'{spec.path}: topics needs {"velocity" if kind == "steps" else "effort"} and odom')
     runner = ctx.make_runner(command_topic, topics['odom'], topics.get('battery'), ctx.sim_time)
+    if spec.gates and hasattr(runner, 'follow_gates'):
+        runner.follow_gates(spec.gates)     # the gates' discovery runs while the test gets ready
     if kind == 'watch':
         runner.listen(listen)
         if topics.get('gps_status') and hasattr(runner, 'listen_gps'):
@@ -144,11 +147,17 @@ def run(ctx, name, space='large', amp=None):
     try:
         if not runner.wait_ready():
             raise Abort(f'no odometry on {topics["odom"]} (or no /clock with sim time)')
+        if getattr(ctx, 'before_start', None):  # e.g. the bag's recorder subscribed, so the start line is in it
+            try:
+                ctx.before_start()
+            except Exception as error:
+                raise Abort(str(error)) from None
         batt = f' batt={runner.battery:.1f}V' if runner.battery else ''
         amp_text = f' space={space} amp={amplitude:g}' if room else ''
         ctx.log('test', f'start {name} {amp_text} state={base["state"]}{batt}')
-        for gate in spec.gates:
-            seen, held = runner.gate_state(gate)
+        states = (runner.gate_states(spec.gates) if hasattr(runner, 'gate_states')     # all at once
+                  else [runner.gate_state(gate) for gate in spec.gates])
+        for gate, (seen, held) in zip(spec.gates, states):
             if held:
                 raise Abort(f'{gate.get("name", gate["state"])}: {fmt(held)} ({gate["state"]}); '
                             f'{gate.get("clear", "clear it")}, then run again')
@@ -568,6 +577,47 @@ def steps(ctx, runner, test, state, defaults, room, amplitude):
     return dict(summary=' | '.join(parts) + hint, measured=metrics)
 
 
+def step_slopes(ctx, tests, axes):
+    """axis -> (slope, amplitude): the 10-90 % slope of the largest steps any done run of its step test
+    (``tests``: axis -> test name) recorded, the slower sign; axes without one are left out (the open-loop
+    acceleration then rules)."""
+    from . import fit
+    out = {}
+    for axis in axes:
+        best = None
+        for result in results.load_all(ctx.data_root):
+            if result.get('test') != tests.get(axis) or result.get('status') != 'done':
+                continue
+            steps = [m for m in (result.get('measured') or {}).values() if isinstance(m, dict)]
+            slopes = [fit.step_slope(m) for m in steps]
+            if not steps or None in slopes:
+                continue
+            size = max(abs(float(m['target'])) for m in steps)
+            if best is None or size >= best[0]:
+                best = (size, min(slopes))
+        if best:
+            out[axis] = (best[1], best[0])
+    return out
+
+
+def step_holds(ctx, tests, axes):
+    """axis -> (held, rise): the largest step (|target|) a done run of its step test (``tests``: axis -> test
+    name) held settled in every sign, and that run's slower 10-90 % rise; axes without one are left out (the
+    lag caps with the open-loop t95 then rule)."""
+    out = {}
+    for axis in axes:
+        for result in results.load_all(ctx.data_root):
+            if result.get('test') != tests.get(axis) or result.get('status') != 'done':
+                continue
+            steps = [m for m in (result.get('measured') or {}).values() if isinstance(m, dict)]
+            if steps and all(m.get('verdict') == 'SETTLED' and m.get('target') and m.get('rise_time')
+                             for m in steps):
+                held = min(abs(float(m['target'])) for m in steps)
+                if held >= out.get(axis, (0.0, 0.0))[0]:
+                    out[axis] = (held, max(float(m['rise_time']) for m in steps))
+    return out
+
+
 def nav2(ctx, test, state, defaults):
     from . import fit
     axes, source, target = ctx.spec.axes, test.get('from') or {}, test.get('apply') or {}
@@ -578,8 +628,12 @@ def nav2(ctx, test, state, defaults):
         missing = [a for a in axes if not isinstance(values[part], dict) or values[part].get(a) is None]
         if missing:
             raise Abort(f'no {key}.{"/".join(missing)} in the state: run and apply the speed tests first')
+    decel_key = source.get('deceleration')
+    deceleration = applying.get(state, decel_key) if decel_key else None
     limits, why = fit.nav2_limits(values['velocity'], values['acceleration'], values['t95'], test['rules'],
-                                  axes, ctx.spec.rotational)
+                                  axes, ctx.spec.rotational, deceleration if isinstance(deceleration, dict) else None,
+                                  step_slopes(ctx, source.get('steps') or {}, axes),
+                                  step_holds(ctx, source.get('steps') or {}, axes))
     for k, a in enumerate(axes):
         unit = 'rad/s' if a == ctx.spec.rotational else 'm/s'
         ctx.out(f'  {a}: velocity {limits["velocity"][k]:g} {unit} ({why[a]["velocity"]}), '

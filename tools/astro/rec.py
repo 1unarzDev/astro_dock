@@ -33,7 +33,10 @@ def running(root):
     return (int(pid), directory.strip()) if log.pid_alive(pid) else None
 
 
-def start(vessel, words):
+def start(vessel, words, wait=True):
+    """Record a bag. WAIT: return once the recorder runs and has subscribed (its start line is in the bag).
+    Otherwise return at once a function that waits for that (and raises config.Error when the recorder
+    exited), for a caller with other work meanwhile (astro test: its node and gates)."""
     root = vessel.data_root()
     if running(root):
         raise config.Error(f'already recording {running(root)[1]} (astro rec stop)')
@@ -61,14 +64,27 @@ def start(vessel, words):
     with open(bags / f'{name}.log', 'w') as output:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                    start_new_session=True)
-    time.sleep(1.0)
-    if process.poll() is not None:
-        raise config.Error(f'ros2 bag record exited: see {bags / (name + ".log")}')
     pid_file(root).write_text(f'{process.pid} {out}')
-    # The name was fixed before the recorder started (-o), so the line names the bag; it waits until the
-    # recorder has subscribed, so the line is in the bag too.
-    log.write(root, 'rec', f'start {out.relative_to(log.day_dir(root))} ({preset})', vessel.astro.get('events'),
-              wait=True)
+    # The name was fixed before the recorder started (-o), so the line names the bag; its publisher waits
+    # until the recorder has subscribed, so the line is in the bag too.
+    line = log.write(root, 'rec', f'start {out.relative_to(log.day_dir(root))} ({preset})',
+                     vessel.astro.get('events'), echo=False, publisher=True)
+
+    def ready():
+        if line[1]:
+            line[1].wait()            # the recorder subscribed (or 8 s passed)
+        else:                         # no events topic: a second to see it does not exit at once
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if process.poll() is not None:
+            pid_file(root).unlink(missing_ok=True)
+            raise config.Error(f'ros2 bag record exited: see {bags / (name + ".log")}')
+        print(line[0], flush=True)
+    if not wait:
+        return ready
+    ready()
     return 0
 
 

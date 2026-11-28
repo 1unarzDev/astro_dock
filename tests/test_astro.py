@@ -85,6 +85,46 @@ class Fit(unittest.TestCase):
         self.assertAlmostEqual(out['acceleration'][0], round(1.0 / (lag * 2.5) / (3 * lag), 4))
         self.assertEqual(out['acceleration'][2], 0.05)
 
+    def test_nav2_acceleration_is_a_margin_of_what_the_boat_does(self):
+        # A boat's measured limits (11-28): the lag rule gave ax 0.068, az 0.05, ~10x under what it does.
+        rules = {'delay_s': 0.15, 'stop_distance_m': 1.0, 'ramp_lags': 3.0, 'yaw_tolerance': 0.25,
+                 'accel_margin': 0.5}
+        velocity = {'surge': 0.8587, 'sway': 0.46, 'yaw': 1.2638}
+        acceleration = {'surge': 0.6881, 'sway': 0.6667, 'yaw': 1.6549}
+        t95 = {'surge': 3.744, 'sway': 2.07, 'yaw': 2.291}
+        steps = {'yaw+': dict(target=0.632, rise_time=0.19), 'yaw-': dict(target=-0.632, rise_time=0.15)}
+        slope = min(fit.step_slope(m) for m in steps.values())
+        self.assertAlmostEqual(slope, 0.8 * 0.632 / 0.19)
+        out, why = fit.nav2_limits(velocity, acceleration, t95, rules, AXES, 'yaw',
+                                   slopes={'yaw': (slope, 0.632)})
+        self.assertAlmostEqual(out['acceleration'][0], 0.344, places=3)     # no steps: open-loop acceleration
+        self.assertAlmostEqual(out['acceleration'][2], 0.8275)     # steps faster: bounded by it
+        self.assertIn('accel_margin 0.5 x acceleration', why['yaw']['acceleration'])
+        out, why = fit.nav2_limits(velocity, acceleration, t95, rules, AXES, 'yaw', {'surge': 0.3},
+                                   {'surge': (0.4, 0.3)})
+        self.assertAlmostEqual(out['acceleration'][0], 0.15)                # the deceleration bounds it
+        out, why = fit.nav2_limits(velocity, acceleration, t95, rules, AXES, 'yaw', None, {'surge': (0.2, 0.3)})
+        self.assertAlmostEqual(out['acceleration'][0], 0.1)                 # a slower step slope rules
+        self.assertIn('step slope at 0.3', why['surge']['acceleration'])
+        self.assertEqual(out['velocity'], fit.nav2_limits(velocity, acceleration, t95,
+                         dict(rules, accel_margin=None), AXES, 'yaw')[0]['velocity'])  # velocity unchanged
+
+    def test_nav2_velocity_is_a_margin_of_the_held_step_within_the_closed_loop_lag(self):
+        # The same boat: the yaw-tolerance rule on the open-loop t95 gave wz 0.1368; steps-yaw held 0.632.
+        rules = {'delay_s': 0.15, 'stop_distance_m': 1.0, 'ramp_lags': 3.0, 'yaw_tolerance': 0.25,
+                 'velocity_margin': 0.5}
+        velocity = {'surge': 0.8587, 'sway': 0.46, 'yaw': 1.2638}
+        acceleration = {'surge': 0.6881, 'sway': 0.6667, 'yaw': 1.6549}
+        t95 = {'surge': 3.744, 'sway': 2.07, 'yaw': 2.291}
+        out, why = fit.nav2_limits(velocity, acceleration, t95, rules, AXES, 'yaw', holds={'yaw': (0.632, 0.19)})
+        self.assertEqual(out['velocity'][2], 0.316)
+        self.assertIn('velocity_margin 0.5 x held 0.632', why['yaw']['velocity'])
+        self.assertEqual(out['velocity'][:2], [0.2861, 0.46])               # no steps: the lag caps as before
+        out, why = fit.nav2_limits(velocity, acceleration, t95, rules, AXES, 'yaw', holds={'yaw': (0.632, 1.5)})
+        lag = 1.5 / math.log(9) + 0.15                                      # a slow loop: yaw tolerance rules
+        self.assertAlmostEqual(out['velocity'][2], round(0.25 / (2 * lag), 4))
+        self.assertIn('closed-loop lag', why['yaw']['velocity'])
+
 
 class Response(unittest.TestCase):
     def test_drift_removed_at_each_heading(self):
@@ -916,6 +956,97 @@ class Stacks(unittest.TestCase):
         run_on.assert_not_called()
         self.assertTrue(clock.guard(mock.Mock(astro={'clock': {'max_offset': 0}}), ['x']))   # 0: no check
 
+    def test_a_tests_recorder_starts_while_its_node_comes_up(self):
+        import contextlib
+        import io
+        import time
+        from unittest import mock
+        from astro import config, rec
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp, 'bin')
+            bin_dir.mkdir()
+            ros2 = bin_dir / 'ros2'              # bag record runs until stopped (or exits: FAKE_DIE); topic pub
+            ros2.write_text('#!/bin/sh\ncase "$1 $2" in "bag record") [ -n "$FAKE_DIE" ] && exit 1; exec sleep 30;; '
+                            '*) sleep 0.5;; esac\n')      # waits for the recorder to subscribe
+            ros2.chmod(0o755)
+            Path(tmp, 'bags.yaml').write_text('lean: [/odom]\n')
+            vessel = mock.Mock(astro={'events': '/events'})
+            vessel.data_root.return_value = Path(tmp, 'data')
+            vessel.path.return_value = Path(tmp, 'bags.yaml')
+            for die in ('1', ''):          # a recorder that exits, then one that runs
+                env = {'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'FAKE_DIE': die}
+                with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as out:
+                    begin = time.monotonic()
+                    ready = rec.start(vessel, ['lean', 'still'], wait=False)
+                    returned = time.monotonic() - begin
+                    if die:
+                        with self.assertRaisesRegex(config.Error, 'ros2 bag record exited'):
+                            ready()
+                        self.assertIsNone(rec.running(vessel.data_root()))
+                        continue
+                    self.assertEqual(out.getvalue(), '')     # the start line once it is in the bag
+                    ready()
+                    waited = time.monotonic() - begin
+                    self.assertIn('rec     start', out.getvalue())
+                    pid, _ = rec.running(vessel.data_root())
+                    os.killpg(pid, 15)
+                self.assertLess(returned, 0.3)               # no fixed second: the node comes up meanwhile
+                self.assertGreaterEqual(waited, 0.5)         # the test waits for the recorder's subscription
+
+    def test_a_latched_gate_is_read_even_when_its_publisher_is_found_late(self):
+        import json
+        import time
+        import types
+        from unittest import mock
+        from astro.engine import runner as runner_module
+        estop = {'state': '/pwm/status', 'held': 'estop.latched', 'cause': 'estop.cause'}
+        mux = {'state': '/mux/state', 'held': 'hold'}
+        found_at = {'/pwm/status': 0.4, '/mux/state': 0.0}     # discovery: the e-stop node after the timeout
+        latched = {'/pwm/status': {'estop': {'latched': True, 'cause': 'button'}}, '/mux/state': {'hold': None}}
+        subs, qos_seen = {}, []
+
+        class Node:
+            def create_subscription(self, kind, topic, callback, qos):
+                qos_seen.append(qos)
+                subs[topic] = callback
+                return topic
+
+            def destroy_subscription(self, sub):
+                pass
+
+            def get_publishers_info_by_topic(self, topic):
+                return ['pub'] if topic in found_at and time.monotonic() - begin >= found_at[topic] else []
+
+        delivered = set()
+
+        def spin_once(node, timeout_sec):
+            time.sleep(0.01)
+            for topic, callback in subs.items():     # a latched state arrives once its publisher is matched
+                if topic not in delivered and node.get_publishers_info_by_topic(topic):
+                    delivered.add(topic)
+                    callback(types.SimpleNamespace(data=json.dumps(latched[topic])))
+        qos = mock.MagicMock()
+        fakes = {'rclpy.qos': qos, 'std_msgs': mock.MagicMock(), 'std_msgs.msg': mock.MagicMock()}
+        with mock.patch.dict(sys.modules, fakes), mock.patch.object(runner_module, 'DISCOVER_S', 0.8):
+            for gone in (False, True):
+                if gone:
+                    found_at.pop('/pwm/status')                     # its node is not running at all
+                run = runner_module.Runner.__new__(runner_module.Runner)
+                run.node, run.rclpy = Node(), types.SimpleNamespace(spin_once=spin_once)
+                subs.clear()
+                delivered.clear()
+                begin = run.began = time.monotonic()
+                states = run.gate_states([estop, mux], timeout=0.2)
+                took = time.monotonic() - begin
+                if not gone:
+                    self.assertEqual(states, [(True, 'button'), (True, None)])   # the latch holds the test
+                    self.assertLess(took, 0.7)                     # as soon as it came, not discovery's limit
+                else:
+                    self.assertEqual(states, [(False, None), (True, None)])
+                    self.assertTrue(0.8 <= took < 1.2)             # waited for discovery, then gave up
+        qos.QoSProfile.assert_called_with(depth=1, reliability=qos.ReliabilityPolicy.RELIABLE,
+                                          durability=qos.DurabilityPolicy.TRANSIENT_LOCAL)   # matches a latch
+
     def test_stale_fast_dds_files_go_and_held_ones_stay(self):
         import subprocess
         import time
@@ -961,6 +1092,9 @@ class Stacks(unittest.TestCase):
         self.assertIn('tmux -L astro new-session -d -s "$n"', inner[-1])  # never the default tmux server
         self.assertIn('setsid -f bash', inner[-1])
         self.assertIn('${ASTRO_DATA:-', inner[-1])
+        self.assertNotIn('BASH_ENV', argv[-1])                  # a stack's start gets the container's ROS setup
+        light, _ = remote.words(vessel, host, spec, stacks.ps_script(['drive'], 'D'), light=True)
+        self.assertIn('docker exec -i -e TZ="$(tail -n1 /etc/localtime 2>/dev/null)" -e BASH_ENV= ', light[-1])
         self.assertEqual(stacks.data_expr({'data': 'bags/sim'}), '"${ROS_WS:-$PWD}"/bags/sim')
 
     def test_start_ps_stop_round_trip_in_a_shell(self):

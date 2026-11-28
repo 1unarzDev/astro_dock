@@ -44,9 +44,9 @@ def publish(topic, line):
                             start_new_session=True)
 
 
-def write(root, kind, message, topic=None, echo=True, wait=False, when=None):
+def write(root, kind, message, topic=None, echo=True, wait=False, when=None, publisher=False):
     """Append one line to today's log (when: a local datetime, to that day's), publish it (wait: until it
-    went out), and print it."""
+    went out), and print it. PUBLISHER: (the line, the publishing process or None)."""
     line = format_line(kind, message, when)
     directory = day_dir(root, when.date() if when else None)
     directory.mkdir(parents=True, exist_ok=True)
@@ -59,7 +59,7 @@ def write(root, kind, message, topic=None, echo=True, wait=False, when=None):
         process.wait()
     if echo:
         print(line, flush=True)
-    return line
+    return (line, process) if publisher else line
 
 
 def read(root, day=None):

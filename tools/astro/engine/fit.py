@@ -297,22 +297,66 @@ def rule_limits(rules, tau, rotational):
     return velocity, {axis: velocity[axis] / (k * lag[axis]) for axis in lag}
 
 
-def nav2_limits(velocity, acceleration, t95s, rules, axes, rotational):
+def step_slope(metrics):
+    """The 10-90 % slope (unit/s) of one step's metrics (step_metrics: target, rise_time), or None."""
+    rise, target = metrics.get('rise_time'), metrics.get('target')
+    if not rise or not target:
+        return None
+    return (RISE_HIGH - RISE_LOW) * abs(float(target)) / float(rise)
+
+
+def nav2_limits(velocity, acceleration, t95s, rules, axes, rotational, deceleration=None, slopes=None,
+                holds=None):
     """{velocity: [..], acceleration: [..]} in axis order: what the boat showed, capped by its lag, and
     ``why``: per axis, which rule set each limit (measured, or the stop-distance / yaw-tolerance /
-    ramp cap with its lag)."""
+    ramp cap with its lag).
+
+    With ``rules.accel_margin`` the acceleration is that fraction of what the boat showed: the smallest of the
+    closed-loop step slope (``slopes``: axis -> (10-90 % slope of its largest steps, the slower sign; their
+    amplitude)), the
+    open-loop acceleration and, when measured, the deceleration (Nav2 takes one value for both). Without it,
+    the ramp cap v / (ramp_lags lag) still bounds the acceleration.
+
+    With ``rules.velocity_margin`` and a held rate (``holds``: axis -> the largest step a closed-loop run held
+    settled, both signs, and its slower 10-90 % rise) the velocity is that fraction of it, within the open-loop
+    velocity and the lag caps (stop distance, yaw tolerance) with the closed-loop lag of that step; an axis
+    without one keeps the lag caps with the open-loop t95."""
     tau = {axis: float(t95s[axis]) / 3.0 for axis in axes}
     cap_v, cap_a = rule_limits(rules, tau, rotational)
     lag = {axis: tau[axis] + float(rules['delay_s']) for axis in axes}
-    why = {}
+    margin, v_margin = rules.get('accel_margin'), rules.get('velocity_margin')
+    why, accel, speed = {}, {}, {}
     for a in axes:
         rule = (f'yaw_tolerance {float(rules["yaw_tolerance"]):g} / (2 lag)' if a == rotational else
                 f'stop_distance_m {float(rules["stop_distance_m"]):g} / (lag (ramp_lags/2 + 1))')
-        v = ('measured' if float(velocity[a]) <= cap_v[a] else f'{rule}, lag {lag[a]:.2f}s')
-        acc = ('measured' if float(acceleration[a]) <= cap_a[a] else f'v / (ramp_lags lag), lag {lag[a]:.2f}s')
+        if v_margin is not None and (holds or {}).get(a):
+            held, rise = (float(x) for x in holds[a])
+            closed = rise / math.log(9.0) + float(rules['delay_s'])   # first order: 10-90 % rise = tau ln 9
+            shown = {f'velocity_margin {float(v_margin):g} x held {held:.3g}': float(v_margin) * held,
+                     'measured': float(velocity[a]),
+                     f'{rule}, closed-loop lag {closed:.2f}s': rule_limits(rules, {a: closed - float(rules['delay_s'])},
+                                                                         rotational)[0][a]}
+            v = min(shown, key=shown.get)
+            speed[a] = shown[v]
+        else:
+            speed[a] = min(float(velocity[a]), cap_v[a])
+            v = ('measured' if float(velocity[a]) <= cap_v[a] else f'{rule}, lag {lag[a]:.2f}s')
+        if margin is not None:
+            shown = {'acceleration': float(acceleration[a])}
+            if (slopes or {}).get(a):
+                slope, size = slopes[a]
+                shown[f'step slope at {float(size):.3g}'] = float(slope)
+            if (deceleration or {}).get(a):
+                shown['deceleration'] = float(deceleration[a])
+            source = min(shown, key=shown.get)
+            accel[a] = float(margin) * shown[source]
+            acc = f'accel_margin {float(margin):g} x {source} {shown[source]:.3g}'
+        else:
+            accel[a] = min(float(acceleration[a]), cap_a[a])
+            acc = ('measured' if float(acceleration[a]) <= cap_a[a] else f'v / (ramp_lags lag), lag {lag[a]:.2f}s')
         why[a] = dict(velocity=v, acceleration=acc)
-    return dict(velocity=[round(min(float(velocity[a]), cap_v[a]), 4) for a in axes],
-                acceleration=[round(min(float(acceleration[a]), cap_a[a]), 4) for a in axes]), why
+    return dict(velocity=[round(speed[a], 4) for a in axes],
+                acceleration=[round(accel[a], 4) for a in axes]), why
 
 
 # ---- coast-downs: drag over mass -----------------------------------------------------------------

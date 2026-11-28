@@ -323,8 +323,8 @@ def cmd_test(s, args):
         # a test with `rec: PRESET` records a bag while it runs, unless one is recording already
         preset = spec.tests[name].get('rec')
         recording = bool(preset) and not rec.running(s.root)
-        if recording:
-            rec.start(s.vessel, [str(preset), name])
+        # the recorder starts while the test's node comes up; the test starts once it records
+        ctx.before_start = rec.start(s.vessel, [str(preset), name], wait=False) if recording else None
         bag = (rec.running(s.root) or (None, None))[1]       # the bag this test lands in, started here or not
         path = None
         try:

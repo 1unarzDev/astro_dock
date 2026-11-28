@@ -4,7 +4,10 @@ publishes zeros several times before it lets go."""
 import math
 import time
 
+from ..probe import DISCOVER_S      # discovery's time, as the stack probes allow it
+
 RATE_HZ = 20.0
+GATE_S = 3.0           # a gate's latched state, once its publisher is known, comes within this
 STALE_S = 0.5          # a hold stops when the newest odometry is older than this
 
 
@@ -19,6 +22,7 @@ class Runner:
         # Python's own SIGINT handler stays: Ctrl-C raises KeyboardInterrupt with the context still up,
         # so neutral can still be published.
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        self.began = time.monotonic()
         self.node = rclpy.create_node('astro_test', parameter_overrides=[
             Parameter('use_sim_time', Parameter.Type.BOOL, bool(sim_time))])
         # no command topic: passive (`watch`), nothing is ever published
@@ -54,39 +58,66 @@ class Runner:
         msg.linear.x, msg.linear.y, msg.angular.z = (float(v) for v in command)
         self.pub.publish(msg)
 
-    def gate_state(self, gate, timeout=3.0):
+    def gate_state(self, gate, timeout=GATE_S):
         """A latched JSON state (gate: {state, held, cause}; dotted paths): (seen, the cause or held value, or None)."""
+        return self.gate_states([gate], timeout)[0]
+
+    def follow_gates(self, gates):
+        """Subscribe to the gates' latched states now (as the latching publisher has them: reliable, transient
+        local), so their discovery runs while the test gets ready; gate_states reads them."""
         import json
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        seen = {}
+        self.gate_seen = getattr(self, 'gate_seen', {})
+        self.gate_subs = getattr(self, 'gate_subs', {})
 
-        def state(msg):
+        def state(topic, msg):
             try:
-                seen['state'] = json.loads(msg.data)
+                self.gate_seen[topic] = json.loads(msg.data)
             except ValueError:
                 pass
-        sub = self.node.create_subscription(String, gate['state'], state, qos)
-        try:
-            end = time.monotonic() + timeout
-            while 'state' not in seen and time.monotonic() < end:
-                self.rclpy.spin_once(self.node, timeout_sec=0.05)
-            if not isinstance(seen.get('state'), dict):
-                return False, None
-            state = seen['state']
+        for topic in dict.fromkeys(g['state'] for g in gates):
+            if topic not in self.gate_subs:
+                self.gate_subs[topic] = (time.monotonic(), self.node.create_subscription(
+                    String, topic, lambda m, t=topic: state(t, m), qos))
 
-            def get(path):
-                node = state
+    def gate_states(self, gates, timeout=GATE_S):
+        """gate_state of each of GATES, all read at once. A gate's state counts as missing only after TIMEOUT s
+        from its subscription and, while no publisher of it is discovered yet, DISCOVER_S from the node's
+        start (discovery alone can take seconds; the latched state comes as soon as the publisher is found)."""
+        self.follow_gates(gates)
+        topics = list(dict.fromkeys(g['state'] for g in gates))
+
+        def waiting(topic, now):
+            if topic in self.gate_seen:
+                return False
+            since = self.gate_subs[topic][0]
+            if now < since + timeout:
+                return True
+            return not self.node.get_publishers_info_by_topic(topic) and now < self.began + DISCOVER_S
+        while any(waiting(t, time.monotonic()) for t in topics):
+            self.rclpy.spin_once(self.node, timeout_sec=0.05)
+        end = time.monotonic() + 1.0          # a publisher just found: its latched state is on its way
+        while any(t not in self.gate_seen and self.node.get_publishers_info_by_topic(t) for t in topics) \
+                and time.monotonic() < end:
+            self.rclpy.spin_once(self.node, timeout_sec=0.05)
+        out = []
+        for gate in gates:
+            found = self.gate_seen.get(gate['state'])
+            if not isinstance(found, dict):
+                out.append((False, None))
+                continue
+
+            def get(path, node=found):
                 for part in str(path).split('.'):
                     node = node.get(part) if isinstance(node, dict) else None
                 return node
             held = get(gate.get('held', 'hold'))
             if held and gate.get('cause'):
                 held = get(gate['cause']) or held
-            return True, held
-        finally:
-            self.node.destroy_subscription(sub)
+            out.append((True, held))
+        return out
 
     def watch(self, lane):
         """Record the arbiter's latched JSON state during the run (lane: {state, field, cause}):
