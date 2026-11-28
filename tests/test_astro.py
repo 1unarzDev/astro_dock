@@ -747,24 +747,174 @@ class Stacks(unittest.TestCase):
         out = io.StringIO()                                 # astro up refuses it unless --force
         with mock.patch.object(stacks, 'outside', return_value=('external', hand, [])), \
                 mock.patch.object(stacks, 'run_on') as run_on, mock.patch.object(stacks, 'host_of', return_value='h'), \
+                mock.patch.object(stacks.clock, 'guard', return_value=True), \
                 mock.patch.object(stacks.log, 'write'), contextlib.redirect_stdout(out):
             self.assertEqual(stacks.up(vessel, '/d', ['sensors'], []), 0)
         self.assertEqual(out.getvalue(), 'sensors already running (started outside astro); using it\n')
         run_on.assert_not_called()
 
-    def test_status_shows_external_and_duplicate_publishers(self):
+    def test_status_asks_each_host_once_all_hosts_at_once(self):
+        import threading
+        import time
         from unittest import mock
         from astro import stacks
-        vessel = mock.Mock(astro={'stacks': {'loc': self.SECTION['stacks']['sensors']}})
-        two = {'/odom': 211.0, '_dead': False, '_pubs': {'/odom': ['/ekf_local', '/ekf_local']}}
-        with mock.patch.object(stacks, 'host_of', return_value='h'), \
-                mock.patch.object(stacks, 'outside', return_value=('external', {}, ['loc', 'down', '-', '-', '-'])), \
-                mock.patch.object(stacks, 'probe', return_value=two):
-            found = stacks.rows(vessel)
-        self.assertEqual(found[0][1], 'up (external)')
-        lines = stacks.table(found)
+        section = {'stacks': dict(self.SECTION['stacks'], loc={'host': 'computer', 'run': None, 'ready': ['/odom']},
+                                  lidar={'host': 'lidar', 'run': 'x', 'ready': ['/scan']})}
+        vessel = mock.Mock(astro=section)
+        answers = {   # per host: what its one survey call prints
+            'computer': 'astro-reached\nastro-ps sensors down - - -\nastro-ps drive up 41 1000 /d/drive.log\n'
+                        'astro-rates {"/odom": 211.0, "_dead": false, "_pubs": {"/odom": ["/ekf_local", "/ekf_local"]}}',
+            'camera': 'astro-reached\nastro-ps camera down - - /d/camera.log\n'
+                      'astro-rates {"/points": 0.0, "_dead": false, "_pubs": {"/points": []}}',
+            'lidar': ''}                                               # not reached
+        calls, inside = [], []
+
+        def run_on(v, stack, script, stdin=None, **kw):
+            calls.append(stack.host)
+            inside.append(threading.active_count())
+            time.sleep(0.2)                                            # each host's call waits on the network
+            return 0, answers[stack.host].splitlines()
+        with mock.patch.object(stacks, 'host_of', side_effect=lambda v, st: st.host), \
+                mock.patch.object(stacks, 'run_on', side_effect=run_on), \
+                mock.patch.object(stacks.time, 'time', return_value=1000 + 3725):
+            begin = time.monotonic()
+            found = {r[0]: r for r in stacks.rows(vessel)}
+            took = time.monotonic() - begin
+            script = stacks.survey_script(stacks.by_host(vessel, stacks.parse(section).values())['computer'], 'D', 3, 2)
+        self.assertEqual(sorted(calls), ['camera', 'computer', 'lidar'])  # one call per host, not per stack
+        self.assertLess(took, 0.5)                                     # together, not one after the other
+        self.assertEqual({n: r[1] for n, r in found.items()},
+                         {'sensors': 'up (external)', 'camera': 'down', 'drive': 'up', 'nav': 'up*', 'loc': 'up*',
+                          'lidar': 'unreachable'})
+        self.assertEqual(found['drive'][3], '1:02:05')
+        self.assertEqual(found['camera'][4:6], ('', '/d/camera.log'))  # down: no rates, its last log
+        lines = stacks.table(list(found.values()))
         self.assertIn('/odom 211Hz (2 pubs)', lines[0])
-        self.assertEqual(lines[1], 'DUPLICATE: /odom has 2 publishers (ekf_local x2)')
+        self.assertIn('DUPLICATE: /odom has 2 publishers (ekf_local x2)', lines)
+        self.assertEqual(script.count('python3 - '), 1)               # one probe for all the host's topics
+        self.assertIn('python3 - 3 2 0 5 /odom ||', script)
+
+    def test_a_probe_returns_once_every_topics_answer_is_known(self):
+        import time
+        import types
+        from unittest import mock
+        from astro import probe
+        published = {'/fast': ['/a'], '/quiet': ['/b']}               # /gone: nobody publishes it
+        subs = {}
+
+        class Node:
+            def get_topic_names_and_types(self):
+                return [(t, ['std_msgs/msg/String']) for t in published]
+
+            def get_publishers_info_by_topic(self, topic):
+                return [mock.Mock(node_namespace='/', node_name=n[1:]) for n in published.get(topic, [])]
+
+            def create_subscription(self, kind, topic, callback, qos):
+                subs[topic] = callback
+
+            def destroy_node(self):
+                pass
+
+        def spin_once(node, timeout_sec):
+            time.sleep(0.01)
+            if '/fast' in subs:
+                subs['/fast'](None)                                   # about 100 Hz; /quiet never sends
+        rclpy = types.SimpleNamespace(init=lambda **kw: None, create_node=lambda name: Node(), spin_once=spin_once,
+                                      try_shutdown=lambda: None)
+        fakes = {'rclpy': rclpy, 'rclpy.qos': mock.MagicMock(), 'rclpy.signals': mock.MagicMock(),
+                 'rosidl_runtime_py': mock.MagicMock(), 'rosidl_runtime_py.utilities': mock.MagicMock()}
+        with mock.patch.dict(sys.modules, fakes):
+            begin = time.monotonic()
+            out = probe.rates(['/fast', '/gone'], timeout=0.2, window=0.3, absent=0.4)
+            fast = time.monotonic() - begin
+            subs.clear()
+            begin = time.monotonic()
+            silent = probe.rates(['/quiet'], timeout=0.5, window=5, absent=3)
+            idle = time.monotonic() - begin
+        self.assertTrue(0.4 <= fast < 1.0)             # /gone, no publisher: discovery's 0.4 s, not the timeout's
+        self.assertGreater(out['/fast'], 20)
+        self.assertEqual((out['/gone'], out['_pubs']['/gone']), (0.0, []))
+        self.assertLess(idle, 1.0)                     # a silent publisher: the timeout, and no window
+        self.assertEqual((silent['/quiet'], silent['_pubs']['/quiet']), (0.0, ['/b']))
+
+    def test_up_starts_stacks_whose_needs_are_up_together_and_a_failed_need_stops_the_rest(self):
+        import contextlib
+        import io
+        import threading
+        import time
+        from unittest import mock
+        from astro import stacks
+        vessel = mock.Mock(astro=self.SECTION)
+        began, lock = {}, threading.Lock()
+
+        def start(v, stack, script, *a, **kw):
+            with lock:
+                began[stack.name] = time.monotonic()
+            time.sleep(0.2)
+            return 0, ['astro-stack exited - - l' if 'sensors' in script and fail else 'astro-stack started 1 2 l']
+        for fail in (False, True):
+            began.clear()
+            out = io.StringIO()
+            with mock.patch.object(stacks, 'outside', return_value=('down', {}, [])), \
+                    mock.patch.object(stacks, 'run_on', side_effect=start), \
+                    mock.patch.object(stacks, 'probe', side_effect=lambda v, st, t: {r: 30.0 for r in st.ready}), \
+                    mock.patch.object(stacks, 'host_of', side_effect=lambda v, st: st.host), \
+                    mock.patch.object(stacks.log, 'write'), mock.patch.object(stacks.fieldlog, 'auto'), \
+                    mock.patch.object(stacks.clock, 'guard', return_value=True), contextlib.redirect_stdout(out):
+                code = stacks.up(vessel, '/d', [], [])
+            lines = out.getvalue().splitlines()
+            if not fail:
+                self.assertEqual(code, 0)
+                self.assertLess(abs(began['camera'] - began['sensors']), 0.1)     # no needs between them
+                self.assertGreaterEqual(began['drive'] - began['sensors'], 0.2)   # drive needs sensors up
+                self.assertEqual(sorted(l.split()[0] for l in lines), ['camera', 'drive', 'sensors'])
+            else:
+                self.assertEqual(code, 1)
+                self.assertNotIn('drive', began)
+                self.assertIn('stopping here: drive need sensors (astro logs sensors)', lines)
+                self.assertIn('camera   up      camera  /points 30Hz', lines)    # the other host's stack still came up
+
+    def test_up_refuses_hosts_whose_clock_is_off_from_the_home_host(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from astro import clock, stacks
+        hosts = {h: {'ssh': True, 'address': f'10.0.0.{i}', 'roles': [r], 'user': '', 'via': '', 'container': ''}
+                 for i, (h, r) in enumerate((('main', 'computer'), ('cam', 'camera')))}
+        vessel = mock.Mock(astro=dict(self.SECTION, home='computer'))
+        vessel.hosts.return_value = hosts
+        synced = ['astro-chrony', 'astro-src ^,*,10.0.0.1,2,6,377']
+
+        def answer(at, sources=synced, sudo=True):
+            return clock.parse([f'astro-clock {1000 + at}'] + sources + (['astro-sudo'] if sudo else []),
+                               {0: 1000})
+        cases = {   # name: (the hosts' answers, up's exit code, lines)
+            'in range': ({'main': answer(0.3), 'cam': answer(0.9), '': answer(0)}, 0, []),
+            'too far': ({'main': answer(0), 'cam': answer(-29967723, sudo=False), '': answer(0)}, 1,
+                        ['clock: cam is -346 d 20 h from main (more than 1 s); fix: on cam (no passwordless sudo), '
+                         'as its owner: sudo chronyc makestep, or setup.linux.sh --components clock',
+                         'not starting: stacks on hosts whose clocks differ stamp their data wrongly (astro clock shows all)']),
+            'home off from here': ({'main': answer(-29967723), 'cam': answer(-29967723), '': answer(0)}, 1,
+                                   ['clock: main is -346 d 20 h from this machine (more than 1 s); fix: astro clock --fix',
+                                    'not starting: stacks on hosts whose clocks differ stamp their data wrongly (astro clock shows all)']),
+            'no source': ({'main': answer(0, ['astro-chrony', 'astro-src ^,?,10.0.0.9,0,6,0']),
+                           'cam': answer(0, ['astro-timesyncd unsynced']), '': answer(0, [])}, 0,
+                          ['clock warning: main follows no time source (NOT synced: 10.0.0.9 unreachable)',
+                           'clock warning: cam follows no time source (timesyncd NOT synced)']),
+            'unreachable': ({'main': answer(0), 'cam': clock.parse([], {}), '': answer(0)}, 0,
+                            ['clock check: cam not reached']),
+        }
+        for name, (found, code, lines) in cases.items():
+            out = io.StringIO()
+            with mock.patch.object(clock, 'ask', side_effect=AssertionError('no ssh in tests')), \
+                    contextlib.redirect_stdout(out):
+                ok = clock.guard(vessel, ['main', 'cam'], measure_one=lambda h: found[h])
+            self.assertEqual((ok, out.getvalue().splitlines()), (code == 0, lines), name)
+        with mock.patch.object(clock, 'guard', return_value=False), mock.patch.object(stacks, 'run_on') as run_on, \
+                mock.patch.object(stacks, 'host_of', side_effect=lambda v, st: st.host):
+            self.assertEqual(stacks.up(vessel, '/d', [], []), 1)         # refused: nothing started
+        run_on.assert_not_called()
+        self.assertTrue(clock.guard(mock.Mock(astro={'clock': {'max_offset': 0}}), ['x']))   # 0: no check
 
     def test_stale_fast_dds_files_go_and_held_ones_stay(self):
         import subprocess
@@ -797,8 +947,15 @@ class Stacks(unittest.TestCase):
                                    'workspace': '', 'roles': ['computer']}}
         host, spec = remote.place(vessel, 'computer')                   # by role
         script = stacks.start_script('drive', 'ros2 launch p d.launch.py', stacks.data_expr({}))
-        argv, env = remote.words(vessel, host, spec, script)
-        self.assertEqual((host, env, argv[:4]), ('boat-computer', None, ['ssh', '-o', 'ConnectTimeout=8', 'u@10.0.0.5']))
+        with tempfile.TemporaryDirectory() as run, unittest.mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': run}):
+            argv, env = remote.words(vessel, host, spec, script)
+            self.assertEqual(oct(os.stat(Path(run, 'astro-ssh')).st_mode & 0o777), '0o700')
+            with unittest.mock.patch.dict(os.environ, {'ASTRO_SSH_MUX': '0'}):
+                self.assertEqual(remote.mux_options(), [])
+        self.assertEqual((host, env, argv[:3], argv[-2]), ('boat-computer', None, ['ssh', '-o', 'ConnectTimeout=8'],
+                                                           'u@10.0.0.5'))
+        self.assertIn('ControlMaster=auto', argv)              # one shared connection per host, reused
+        self.assertIn(f'ControlPath={run}/astro-ssh/%C', argv)
         inner = shlex.split(argv[-1].split('docker exec -i ', 1)[1])
         self.assertEqual(inner[-4:-1], ['${c:-dev}', 'bash', '-c'])            # the whole script is one bash -c word
         self.assertIn('tmux -L astro new-session -d -s "$n"', inner[-1])  # never the default tmux server

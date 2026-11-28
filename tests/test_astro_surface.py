@@ -86,10 +86,10 @@ class HostForwarding(unittest.TestCase):
             self.assertEqual(cli.dispatch(['thrusters', 'free', '--check']), 0)
         argv = call.call_args[0][0]
         if argv[:2] == ['bash', '-c']:            # kept in a log through tee: the forwarded command is inside
-            self.assertIn('ssh -o ConnectTimeout=8 crew@10.0.0.2', argv[2])
+            self.assertRegex(argv[2], r'ssh -o ConnectTimeout=8 .*crew@10\.0\.0\.2 ')
             self.assertIn('ros2 run hw free --check', argv[2])
         else:
-            self.assertEqual(argv[:4], ['ssh', '-o', 'ConnectTimeout=8', 'crew@10.0.0.2'])
+            self.assertEqual((argv[:3], argv[-2]), (['ssh', '-o', 'ConnectTimeout=8'], 'crew@10.0.0.2'))
             self.assertIn("ros2 run hw free --check", argv[-1])
         self.assertIn('(on boat-main)', err.getvalue())
 

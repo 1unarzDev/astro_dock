@@ -1,10 +1,11 @@
 """`astro status [--watch]`: one plain-text page - the stacks (host, up/down, uptime, ready rates, log), the ROS nodes, the last message on each topic of the tests
 file, the recording, the last log lines and the next test."""
+import concurrent.futures
 import json
 import math
 import time
 
-from . import config, rec
+from . import config, probe, rec
 from .engine import log
 
 
@@ -37,8 +38,10 @@ def summarize(msg):
     return text[:110]
 
 
-def sample(topics, seconds=2.0):
-    """{topic: summary} of the last message on each topic within ``seconds``, plus the node list."""
+def sample(topics):
+    """(nodes, {topic: summary}): the last message on each topic, '(idle ...)' for one subscribed but silent
+    for probe.IDLE_S, '(not published)' for one nobody publishes after probe.DISCOVER_S; done once every topic
+    is one of those, at most probe.SAMPLE_S."""
     import rclpy
     from rclpy.signals import SignalHandlerOptions
     from rosidl_runtime_py.utilities import get_message
@@ -49,21 +52,29 @@ def sample(topics, seconds=2.0):
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         # Best effort and volatile match every publisher (reliable or not, latched or not).
         qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE)
-        subscribed, begin = set(), time.monotonic()
-        while time.monotonic() - begin < 6.0:        # discovery and messages: until each topic has spoken, at most 6 s
+        subscribed, begin = {}, time.monotonic()
+
+        def known(topic, now):
+            if topic in seen:
+                return True
+            if topic in subscribed:
+                return now - subscribed[topic] >= probe.IDLE_S
+            return now - begin >= probe.DISCOVER_S
+        while time.monotonic() - begin < probe.SAMPLE_S:
             types = dict(node.get_topic_names_and_types())
             for topic in topics:
                 if topic in types and topic not in subscribed:
-                    subscribed.add(topic)
+                    subscribed[topic] = time.monotonic()
                     node.create_subscription(get_message(types[topic][0]), topic,
                                              lambda m, t=topic: seen.__setitem__(t, summarize(m)), qos)
             rclpy.spin_once(node, timeout_sec=0.1)
-            if all(t in seen for t in topics) or (time.monotonic() - begin > seconds
-                                                  and all(t in seen for t in subscribed)):
+            now = time.monotonic()
+            if all(known(t, now) for t in topics):
                 break
         nodes = sorted(f'{ns.rstrip("/")}/{name}' for name, ns in node.get_node_names_and_namespaces()
                        if name != 'astro_status')
-        return nodes, {t: seen.get(t, '(no message)' if t in subscribed else '(not published)') for t in topics}
+        idle = f'(idle: no message in {probe.IDLE_S:g} s)'
+        return nodes, {t: seen.get(t, idle if t in subscribed else '(not published)') for t in topics}
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
@@ -75,12 +86,18 @@ def stacks_block(lines):
 
 
 def page(vessel, spec, rows_next, lines=6, stack_lines=()):
+    """The page; STACK_LINES (lines, or a function giving them) is measured while the topics are sampled."""
     inst = f'  instance {vessel.instance}' if getattr(vessel, 'is_sim', False) else ''
     out = [f'vessel {vessel.name}{inst}  data {vessel.data_root()}  {time.strftime("%H:%M:%S")}']
-    out += stacks_block(list(stack_lines))
-    if config.have_ros() and spec:
-        topics = [t for t in dict.fromkeys(spec.topics.values()) if isinstance(t, str)]
-        nodes, seen = sample(topics)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        stacks = pool.submit(stack_lines) if callable(stack_lines) else None
+        live = []
+        if config.have_ros() and spec:
+            topics = [t for t in dict.fromkeys(spec.topics.values()) if isinstance(t, str)]
+            live = sample(topics)
+        out += stacks_block(list(stacks.result() if stacks else stack_lines))
+    if live:
+        nodes, seen = live
         wanted = list(spec.nodes)
         shown = [f'{n} {"up" if n in nodes else "DOWN"}' for n in wanted]
         others = len([n for n in nodes if n not in wanted and not n.split('/')[-1].startswith('_')])

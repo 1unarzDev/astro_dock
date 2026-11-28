@@ -16,9 +16,15 @@ from . import config, remote
 
 FIX_S = 0.5            # a robot host further off than this is set by --fix
 OK_S = 0.2             # within this a host counts as in step (the measurement's own error)
+MAX_S = 1.0            # astro up refuses a stack host further than this from the home host (astro.clock.max_offset)
+# date and chronyc only; a timesyncd host is read from the file timesyncd keeps while synchronized (never
+# timedatectl's timesync query: D-Bus starts timesyncd for it, which stops chronyd).
 ASK = ('echo "astro-clock $(date +%s.%N)"; '
        'if command -v chronyc >/dev/null 2>&1; then echo astro-chrony; '
-       'chronyc -n -c sources 2>/dev/null | sed "s/^/astro-src /"; fi')
+       'chronyc -n -c sources 2>/dev/null | sed "s/^/astro-src /"; fi; '
+       'if [ -e /run/systemd/timesync/synchronized ]; then echo "astro-timesyncd synced"; '
+       'elif [ -d /run/systemd/timesync ]; then echo "astro-timesyncd unsynced"; fi')
+GUARD = ASK + '; sudo -n true 2>/dev/null && echo astro-sudo'
 # Waits for this machine's epoch on stdin, so the time sent is taken when the host is ready for it.
 SET = ('echo astro-ready; read -r e; '
        'if sudo -n date -u -s "@$e" >/dev/null 2>&1; then r=set; else r=no-sudo; fi; '
@@ -46,8 +52,20 @@ def parse_sources(lines):
     return out
 
 
-def source_text(sources, chrony=True):
+def synced(found):
+    """True when the host follows a source now (chrony's selected one, else timesyncd's), False when it
+    positively follows none, None when it cannot tell (no chronyc, no timesyncd state)."""
+    if found['chrony'] and found['sources']:
+        return any(s['state'] == '*' for s in found['sources'])
+    if found.get('timesyncd'):
+        return found['timesyncd'] == 'synced'
+    return False if found['chrony'] else None
+
+
+def source_text(sources, chrony=True, timesyncd=None):
     """One phrase: which source the host follows, or why it follows none."""
+    if timesyncd and not (chrony and sources):
+        return 'timesyncd synced' if timesyncd == 'synced' else 'timesyncd NOT synced'
     if not chrony:
         return 'no chronyc'
     if not sources:
@@ -75,7 +93,7 @@ def offset_text(seconds):
 def parse(lines, received):
     """{offset, sources, chrony, fixed} from a host's tagged lines; RECEIVED maps a line index to this
     machine's time when that line arrived."""
-    out = {'offset': None, 'sources': [], 'chrony': False, 'fixed': None}
+    out = {'offset': None, 'sources': [], 'chrony': False, 'fixed': None, 'timesyncd': None, 'sudo': False}
     raw = []
     for i, line in enumerate(lines):
         if line.startswith('astro-clock '):
@@ -89,6 +107,10 @@ def parse(lines, received):
             raw.append(line[len('astro-src '):])
         elif line.startswith('astro-fixed '):
             out['fixed'] = line.split()[1]
+        elif line.startswith('astro-timesyncd '):
+            out['timesyncd'] = line.split()[1]
+        elif line == 'astro-sudo':
+            out['sudo'] = True
     out['sources'] = parse_sources(raw)
     return out
 
@@ -140,7 +162,7 @@ def row(name, spec, found):
     if found['offset'] is None:
         return f'{name:<20} {spec["address"]:<15} unreachable ({found["error"] or "no answer"})'
     return (f'{name:<20} {spec["address"]:<15} {offset_text(found["offset"]):>12}  '
-            f'{source_text(found["sources"], found["chrony"])}')
+            f'{source_text(found["sources"], found["chrony"], found["timesyncd"])}')
 
 
 def local_sync():
@@ -150,6 +172,57 @@ def local_sync():
     except (OSError, subprocess.TimeoutExpired):
         return 'no chronyc here'
     return source_text(parse_sources(done.stdout.splitlines()))
+
+
+def guard(vessel, hosts, measure_one=None):
+    """Before astro up starts stacks on HOSTS (registry names): True when each is within the vessel's
+    astro.clock.max_offset (default MAX_S; 0 = no check) of the home host (astro.home, else this machine), and
+    the home host within it of this machine when this machine follows a source. Otherwise one line per host
+    (its offset and the fix) and False. A host that follows no source is a warning; one not reached is
+    skipped (starting there says so). All hosts asked at once, each in its own shell."""
+    limit = (vessel.astro.get('clock') or {}).get('max_offset', MAX_S)
+    if not limit:
+        return True
+    home = vessel.astro.get('home')
+    ref = remote.place(vessel, home)[0] if home else ''
+    specs = vessel.hosts()
+    names = list(dict.fromkeys([ref, *hosts] if ref else hosts))
+
+    def ask_one(name):
+        if not name or remote.is_here(name, specs[name]):
+            return parse(*ask(['bash', '-c', GUARD])[:2])
+        return parse(*ask(remote.host_shell(vessel, name, specs[name], GUARD))[:2])
+    measure_one = measure_one or ask_one
+    with concurrent.futures.ThreadPoolExecutor(len(names) + 1) as pool:
+        found = dict(zip(names + [''], pool.map(measure_one, names + [''])))
+    here, base = found[''], found.get(ref) if ref else found['']
+    if base is None or base['offset'] is None:
+        print(f'clock check: {ref} not reached; clocks not compared')
+        return True
+    ok = True
+
+    def fix(name):
+        return ('astro clock --fix' if found[name]['sudo'] else
+                f'on {name} (no passwordless sudo), as its owner: sudo chronyc makestep, or setup.linux.sh --components clock')
+    if ref and synced(here) and abs(base['offset']) > limit:
+        print(f'clock: {ref} is {offset_text(base["offset"])} from this machine (more than {limit:g} s); '
+              f'fix: {fix(ref)}')
+        ok = False
+    for name in names:
+        one = found[name]
+        if one['offset'] is None:
+            print(f'clock check: {name or "this machine"} not reached')
+            continue
+        if name != ref and abs(one['offset'] - base['offset']) > limit:
+            print(f'clock: {name} is {offset_text(one["offset"] - base["offset"])} from {ref or "this machine"} '
+                  f'(more than {limit:g} s); fix: {fix(name)}')
+            ok = False
+        elif synced(one) is False:
+            print(f'clock warning: {name} follows no time source '
+                  f'({source_text(one["sources"], one["chrony"], one["timesyncd"])})')
+    if not ok:
+        print('not starting: stacks on hosts whose clocks differ stamp their data wrongly (astro clock shows all)')
+    return ok
 
 
 def main(vessel, me, fix=False):
@@ -190,7 +263,7 @@ def main(vessel, me, fix=False):
             continue
         now = offset_text(after['offset']) if after['offset'] is not None else '?'
         print(f'  {name}: set from this machine (was {offset_text(before)}, now {now}); chrony makestep; '
-              f'{source_text(after["sources"], after["chrony"])}')
+              f'{source_text(after["sources"], after["chrony"], after["timesyncd"])}')
     return 1 if failed else 0
 
 

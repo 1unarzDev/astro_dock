@@ -540,7 +540,7 @@ def cmd_status(s, args):
             nxt = results.next_step(s.rows())
         except config.Error as error:
             spec, nxt = None, str(error)
-        text = status.page(s.vessel, spec, nxt, stack_lines=stack_lines(s))
+        text = status.page(s.vessel, spec, nxt, stack_lines=lambda: stack_lines(s))
         if not args.watch:
             print(text)
             return 0

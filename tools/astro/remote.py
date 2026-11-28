@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -68,12 +69,41 @@ def local_vessels():
     return out
 
 
+MUX_PERSIST_S = 60     # an idle shared ssh connection stays open this long after its last call
+
+
+def mux_dir():
+    """The private directory (0700, ours) for shared ssh connection sockets: $XDG_RUNTIME_DIR/astro-ssh, else
+    /tmp/astro-ssh-UID; None when neither is safe, or ASTRO_SSH_MUX=0 (no sharing)."""
+    if os.environ.get('ASTRO_SSH_MUX') == '0':
+        return None
+    run = os.environ.get('XDG_RUNTIME_DIR')
+    path = Path(run, 'astro-ssh') if run and os.access(run, os.W_OK) else Path(f'/tmp/astro-ssh-{os.getuid()}')
+    try:
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = path.lstat()
+    except OSError:
+        return None
+    ok = stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    return path if ok else None
+
+
+def mux_options():
+    """ssh -o words sharing one connection per destination (ControlMaster=auto): the first call opens it,
+    the next ones within MUX_PERSIST_S s reuse it (no new handshake, no new jump)."""
+    path = mux_dir()
+    if path is None:
+        return []
+    return ['-o', 'ControlMaster=auto', '-o', f'ControlPersist={MUX_PERSIST_S}', '-o', f'ControlPath={path}/%C']
+
+
 def ssh_base(vessel, host, spec):
-    """(ssh words, target) reaching HOST's own shell: the operator key and the via jump host when set."""
+    """(ssh words, target) reaching HOST's own shell: the operator key and the via jump host when set, over
+    a shared connection (mux_options)."""
     if not spec['address']:
         raise config.Error(f'{host} has no address in {vessel.registry}')
     target = f'{spec["user"]}@{spec["address"]}' if spec['user'] else spec['address']
-    words = ['ssh', '-o', 'ConnectTimeout=8']   # an unreachable host fails in seconds, never hangs
+    words = ['ssh', '-o', 'ConnectTimeout=8'] + mux_options()   # an unreachable host fails in seconds, never hangs
     key_dir = vessel.hosts_kind.get('operator_key')
     if key_dir:
         base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / str(key_dir)

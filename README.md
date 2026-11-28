@@ -62,8 +62,8 @@ team's files (tests, bag presets, state file, stacks, field repo).
 
 | Commands | What they do |
 | --- | --- |
-| `up [NAMES] [--with OPT]`, `down [NAMES]`, `logs [NAME] [-f]` | Start, stop and tail the vessel's stacks. Each runs on its host in the dev container (private `tmux -L astro`, else `setsid`), so an ssh drop never stops it |
-| `status [--watch]` | Each stack (host, up/down, uptime, ready rates, log), then nodes, the latest message on each test topic, recording, last log lines, next test |
+| `up [NAMES] [--with OPT]`, `down [NAMES]`, `logs [NAME] [-f]` | Start, stop and tail the vessel's stacks. Each runs on its host in the dev container (private `tmux -L astro`, else `setsid`), so an ssh drop never stops it; stacks start together once their `needs` are up |
+| `status [--watch]` | Each stack (host, up/down, uptime, ready rates, log; one call per host, the hosts at once, while the topics are sampled), then nodes, the latest message on each test topic (or idle, or not published), recording, last log lines, next test |
 | `start` | A shell in this computer's dev container, started first when it is down |
 | `on [HOST] [cmd]` | A shell or one command in a host's dev container (ssh + `docker exec`) |
 | `rec start [PRESET] [LABEL]`, `rec stop`, `rec ls`, `rec fetch [BAG...] [--from H] [--to H] [--new\|--date D] [--list [--json]]` | Record a bag (mcap, 300 s splits); list today's bags with the log lines inside each; find the bags on this machine and every registry host and copy the picked ones (resumable rsync, never a bag still recording) to this machine or another host |
@@ -73,7 +73,7 @@ team's files (tests, bag presets, state file, stacks, field repo).
 | `bundle [--bags]` | The state file, today's results and log (and bags) in one tgz, for the sim |
 | `sim up\|down\|status\|check` | The sim vessel's world; then `astro on sim` works like a boat |
 | `check [NAME]`, `issue TEXT`, `sync`, `show [DATE]` | The field log: checklists, issues, and the day's log and results pushed to the field repo |
-| `clock [--fix]` | Each registry host's clock offset from this machine, its chrony source and whether it reaches it; `--fix` sets each robot host (no operator role) more than 0.5 s off from this machine (`sudo -n date`, `chronyc makestep`) |
+| `clock [--fix]` | Each registry host's clock offset from this machine, its chrony source and whether it reaches it; `--fix` sets each robot host (no operator role) more than 0.5 s off from this machine (`sudo -n date`, `chronyc makestep`). `up` checks the same first: it starts nothing while a stack's host is more than `astro.clock.max_offset` (default 1 s; 0: no check) from `astro.home`, or `astro.home` from this machine, and names the fix |
 | `profile [show\|sync\|env KEY\|secrets]` | This machine's host and vessel; the merged profile; the profile set's ref; a network env value; missing secrets |
 | `NAME [args]` | Any package command from a `help.yaml`, e.g. `astro mix 0.5 0 0`; an entry with `host:` runs on that host, forwarded like the verbs above |
 
@@ -83,7 +83,9 @@ shell over ssh (`docker exec`) it keeps running if the link drops, so RC is the 
 Outside ROS (no `rclpy`: a host shell), `status`, `rec`, `mark`, `log`, `test`, `apply`, `undo` and
 `bundle` run on the profile's `astro.home` (a registry role or host) as `astro on HOME astro ARGS`, so the day
 log, bags, results and state stay there; `mark` goes in the background. `--here` (or `ASTRO_HERE=1`) runs
-one here. Every other verb runs where it is typed.
+one here. Every other verb runs where it is typed. astro's ssh calls (and `hw.sh hot`'s) share one connection
+per host (`ControlMaster=auto`, kept 60 s idle, sockets in `$XDG_RUNTIME_DIR/astro-ssh`), so only the first
+pays the handshake and the jump; `ASTRO_SSH_MUX=0` turns that off.
 
 A `help.yaml` entry may say `level: setup` (shown only with `astro help --all`), `host: ROLE|HOST` (run
 there: from anywhere else, or from that host outside its container, astro forwards it as `astro on`, printing
@@ -197,7 +199,7 @@ Images come from [`lunarzdev/astro`](https://hub.docker.com/r/lunarzdev/astro), 
 `colcon build` (symlink install); `astro-ros-install NAME` adds a ROS, apt or `pip:` package to the running
 container, and [`packages.txt`](.devcontainer/packages.txt) or
 [`requirements.txt`](.devcontainer/requirements.txt) keeps it. `config/run.yaml` sets the ROS domain,
-discovery range, data root and DDS transport. `./setup.linux.sh --components clock` sets up chrony.
+discovery range, data root and DDS transport. `./setup.linux.sh --components clock` sets up chrony. On a robot host, `ASTRO_NTP_SERVER=lan` follows the registry's `time_server` host with chrony (it replaces systemd-timesyncd); the time server itself takes `ASTRO_NTP_ALLOW=lan`. A host without a working battery clock boots behind, and chrony steps it at its first sync; until then `astro up` refuses it.
 
 A host without the Dev Container CLI (a Jetson, for example) starts the container directly:
 

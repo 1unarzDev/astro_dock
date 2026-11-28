@@ -49,16 +49,31 @@ field_hosts() {
     done < <(key_hosts)
 }
 
+# field_mux: ssh -o words sharing one connection per destination for 60 s (as astro's ssh calls), its
+# sockets in a private 0700 directory ($XDG_RUNTIME_DIR/astro-ssh, else /tmp/astro-ssh-UID); none when
+# neither is safe or ASTRO_SSH_MUX=0.
+field_mux() {
+    local dir
+    [[ ${ASTRO_SSH_MUX:-} != 0 ]] || return 0
+    if [[ -n ${XDG_RUNTIME_DIR:-} && -w ${XDG_RUNTIME_DIR:-} ]]; then dir=$XDG_RUNTIME_DIR/astro-ssh
+    else dir=/tmp/astro-ssh-$(id -u); fi
+    mkdir -m 700 "$dir" 2>/dev/null
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a "$dir" 2>/dev/null) == 700 ]] || return 0
+    printf '%s\n' -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$dir/%C"
+}
+
 # field_ssh TARGET JUMP COMMAND...: no prompts, 5 s to connect, through JUMP (an ssh destination; - for
-# none); as the TUI does (operator key, its known_hosts) once the key exists, else with the user's ssh.
+# none), over a shared connection (field_mux); as the TUI does (operator key, its known_hosts) once the
+# key exists, else with the user's ssh.
 field_ssh() {
-    local target=$1 jump=$2 opts=(-o ConnectTimeout=5 -o BatchMode=yes)
+    local target=$1 jump=$2 opts=(-o ConnectTimeout=5 -o BatchMode=yes) mux
     shift 2
+    mapfile -t mux < <(field_mux)
     [[ ! -f $KEY ]] || opts+=(-i "$KEY" -o IdentitiesOnly=yes -o "UserKnownHostsFile=$KEYDIR/known_hosts"
                               -o StrictHostKeyChecking=yes)
     # A ProxyCommand rather than -J: the jump gets the same timeout, key and known_hosts.
     [[ $jump == - ]] || opts+=(-o "ProxyCommand=$SSH ${opts[*]} -W %h:%p $jump")
-    $SSH "${opts[@]}" "$target" "$@"
+    $SSH "${opts[@]}" "${mux[@]}" "$target" "$@"
 }
 
 hot_usage() { command_usage hot | sed '1s/^      /Usage:/'; exit "${1:-0}"; }
