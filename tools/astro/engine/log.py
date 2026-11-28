@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import time
 
+from .. import durable
+
 KINDS = ('mark', 'rec', 'test', 'apply', 'stack', 'rtk', 'trial', 'note')
 WIDTH = 7                      # the kind column: 'HH:MM:SS  apply   ...'
 LINE = re.compile(r'^(\d\d:\d\d:\d\d)  (\S+) +(.*)$')
@@ -51,9 +53,8 @@ def write(root, kind, message, topic=None, echo=True, wait=False, when=None, pub
     directory = day_dir(root, when.date() if when else None)
     directory.mkdir(parents=True, exist_ok=True)
     if not (directory / '.tz').exists():          # the clock of the HH:MM:SS lines (see epoch)
-        (directory / '.tz').write_text(time.strftime('%z') + '\n')
-    with open(directory / 'log.txt', 'a') as out:
-        out.write(line + '\n')
+        durable.write_text(directory / '.tz', time.strftime('%z') + '\n')
+    durable.append(directory / 'log.txt', line + '\n')
     process = publish(topic, line)
     if wait and process:
         process.wait()

@@ -159,6 +159,42 @@ class Apply(unittest.TestCase):
         self.check = f'{sys.executable} -c "import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); ' \
                      f'sys.exit(abs(d[\'decoupling\'][3]) > 1)"'
 
+    def test_a_power_cut_leaves_the_old_state_or_the_new_and_an_empty_one_is_refused(self):
+        from unittest import mock
+        from astro import durable
+        synced, replaced = [], []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd):
+            synced.append(os.path.realpath(f'/proc/self/fd/{fd}'))
+            real_fsync(fd)
+        with mock.patch.object(durable.os, 'fsync', side_effect=fsync), \
+                mock.patch.object(durable.os, 'replace', side_effect=lambda a, b: (replaced.append(b), real_replace(a, b))):
+            backup, _ = apply.apply(self.state, [dict(key='gain', value=2.0)], self.defaults, test='t')
+        state, history = str(self.state.resolve()), str(apply.history_path(self.state).resolve())
+        tmp = [p for p in synced if '.state.yaml.' in p]
+        self.assertEqual(replaced, [self.state])                  # renamed over, never written in place
+        self.assertTrue(tmp and str(backup.resolve()) in synced and history in synced)   # each on disk first
+        self.assertIn(str(self.dir.resolve()), synced)            # and the renames and new files too
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name.startswith('.')), [])
+        with mock.patch.object(durable.os, 'replace', side_effect=OSError('power cut')):
+            with self.assertRaises(OSError):                      # cut before the rename: the old state stays
+                apply.write_state(self.state, {'gain': 3.0})
+        self.assertEqual(yaml.safe_load(self.state.read_text())['gain'], 2.0)
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith('.tmp')], [])
+        self.state.write_text('')                                 # what the boat found after the cut
+        empty = self.state.with_name(self.state.name + '.bak-20990101-000000-000000')
+        empty.write_text('')                                      # the newest backup cut too: skipped
+        for read in (lambda: apply.load_state(self.state),
+                     lambda: apply.apply(self.state, [dict(key='gain', value=4.0)], self.defaults)):
+            with self.assertRaisesRegex(apply.Broken, rf'state.yaml is empty .*not read as an empty state; '
+                                                      rf'newest good backup {backup.name}: cp -p {backup} {self.state}'):
+                read()
+        self.assertEqual(self.state.read_text(), '')              # refused: nothing written over it
+        self.state.write_text('gain: [1, 2\n')
+        with self.assertRaisesRegex(apply.Broken, 'is unreadable'):
+            apply.load_state(self.state)
+
     def test_column_and_key_write_backup_check_undo(self):
         changes = [dict(key='decoupling', column=0, value=[1.0, 0.04, -0.07]),
                    dict(key='decoupling_negative', column=0, value=[1.0, 0.1, 0.0], fallback='decoupling'),

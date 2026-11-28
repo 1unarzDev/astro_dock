@@ -41,6 +41,8 @@ import subprocess
 
 import yaml
 
+from . import durable
+
 WS = Path(__file__).resolve().parents[2]          # tools/astro/config.py -> the workspace root
 
 
@@ -175,7 +177,7 @@ class Vessel:
             if base.is_file():
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(base, path)
+                    durable.write_text(path, base.read_text())
                 except OSError:
                     pass
         return path

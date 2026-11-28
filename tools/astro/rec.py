@@ -9,7 +9,7 @@ import subprocess
 import time
 
 
-from . import config
+from . import config, durable
 from .engine import log
 
 
@@ -64,7 +64,7 @@ def start(vessel, words, wait=True):
     with open(bags / f'{name}.log', 'w') as output:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                    start_new_session=True)
-    pid_file(root).write_text(f'{process.pid} {out}')
+    durable.write_text(pid_file(root), f'{process.pid} {out}')
     # The name was fixed before the recorder started (-o), so the line names the bag; its publisher waits
     # until the recorder has subscribed, so the line is in the bag too.
     line = log.write(root, 'rec', f'start {out.relative_to(log.day_dir(root))} ({preset})',
@@ -127,7 +127,7 @@ def note_issues(directory, source, problems, **facts):
         data.setdefault('issues', []).extend(dict(p, source=source, at=at) for p in problems)
         data.update({k: v for k, v in facts.items() if v is not None})
         import yaml
-        path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        durable.write_text(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
     except (OSError, ValueError):
         pass
 

@@ -101,8 +101,7 @@ class Context:
         self.before_start = None      # called once the node is ready, before the test starts (astro test: rec)
 
     def state(self):
-        data = applying.yaml.safe_load(open(self.state_path)) if self.state_path.exists() else {}
-        return data or {}
+        return applying.load_state(self.state_path)     # Broken when empty or cut off: never run on it
 
     def log(self, kind, message, echo=True):
         return log.write(self.data_root, kind, message, self.events, echo=echo)

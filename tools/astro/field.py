@@ -38,7 +38,7 @@ import time
 
 import yaml
 
-from . import config, rec, remote
+from . import config, durable, rec, remote
 from .engine import log
 
 ITEM = re.compile(r'^(?:\d+[.)]|[-*])\s+(?:\[[ xX]\]\s+)?(.+)$')
@@ -122,8 +122,7 @@ def load(path):
 
 
 def dump(path, data):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+    durable.write_text(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
 
 
 class Field:
@@ -288,7 +287,7 @@ class Field:
         fetched = source / 'bags.txt'
         rows = fetched.read_text().splitlines() if fetched.exists() else bag_rows(source)
         if rows:
-            (session / 'bags.txt').write_text('\n'.join(rows) + '\n')
+            durable.write_text(session / 'bags.txt', '\n'.join(rows) + '\n')
             written.append('bags.txt')
         return written
 

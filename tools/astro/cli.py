@@ -177,8 +177,10 @@ class Session:
         return self.vessel.astro.get('events')
 
     def state(self):
-        path = self.vessel.state()
-        return (config.load_yaml(path) or {}) if path.exists() else {}
+        try:
+            return applying.load_state(self.vessel.state())
+        except applying.Broken as error:      # never measured or applied against as if it were empty
+            raise config.Error(str(error)) from None
 
     def rows(self):
         return results.statuses(self.spec.order(), self.root, self.state(), self.spec.defaults())
@@ -393,6 +395,8 @@ def cmd_apply(s, args):
     try:
         backup, diffs = applying.apply(state_path, result['changes'], defaults, s.vessel.astro.get('check'),
                                        spec.axes, live, test=name, result=result['path'])
+    except applying.Broken as error:
+        raise config.Error(str(error)) from None
     except applying.Refused as error:
         log.write(s.root, 'apply', f'{name}  refused by the check, state unchanged', s.events)
         field.auto(s.vessel, 'apply', name, str(error))
@@ -506,6 +510,8 @@ def cmd_undo(s, args):
         return 1
     try:
         done = applying.revert(state_path, entry, defaults, s.vessel.astro.get('check'), skip)
+    except applying.Broken as error:
+        raise config.Error(str(error)) from None
     except applying.Refused as error:
         log.write(s.root, 'apply', f'not undone: {name} (applied {at})  refused by the check, state unchanged',
                   s.events)
@@ -931,7 +937,7 @@ def main(argv=None):
     except Cancelled:
         print(f'astro {verb}: cancelled, nothing run', file=sys.stderr)
         return 1
-    except config.Error as error:
+    except (config.Error, applying.Broken) as error:
         print(f'astro {verb}: {error}', file=sys.stderr)
         return 1
     except KeyboardInterrupt:

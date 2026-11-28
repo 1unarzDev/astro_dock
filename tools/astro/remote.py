@@ -255,6 +255,8 @@ def queue_mark(vessel, at, text):
     path = pending_path(vessel)
     with _locked(path) as handle:
         handle.write(f'{at}\t{" ".join(str(text).split())}\n')
+        handle.flush()
+        os.fsync(handle.fileno())     # a queued mark survives a power cut
     return path
 
 
@@ -284,6 +286,8 @@ def replay_marks(vessel, home):
         handle.seek(0)
         handle.truncate()
         handle.writelines(f'{at}\t{text}\n' for at, text in rows[sent:])
+        handle.flush()
+        os.fsync(handle.fileno())
     if not rows[sent:]:
         path.unlink(missing_ok=True)
     if sent:

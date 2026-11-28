@@ -14,6 +14,8 @@ import subprocess
 
 import yaml
 
+from .. import durable
+
 ABSENT = '# astro: the state file did not exist before this apply\n'
 
 
@@ -125,9 +127,7 @@ def new_backup(path, text, now=None):
     for n in range(100):
         backup = base if n == 0 else base.with_name(f'{base.name}.{n:02d}')
         try:
-            with open(backup, 'x') as handle:
-                handle.write(text)
-            return backup
+            return durable.create(backup, text)
         except FileExistsError:
             continue
     raise Refused(f'no free backup name next to {path}')
@@ -139,12 +139,47 @@ def backups(path):
 
 
 def write_text(path, text):
-    """Atomic: a sibling temp file renamed over ``path``."""
+    """Atomic and durable (durable.write_text): after a power cut the old content or the new, never empty."""
+    durable.write_text(path, text)
+
+
+class Broken(Refused):
+    """The state file is empty or unreadable (e.g. cut off by a power loss): never read as empty state."""
+
+
+def good_backups(path):
+    """PATH's backups that hold a state (not empty, a mapping), newest first."""
+    out = []
+    for backup in reversed(backups(path)):
+        try:
+            text = backup.read_text()
+            data = yaml.safe_load(text) if text != ABSENT else None
+        except (OSError, yaml.YAMLError):
+            continue
+        if isinstance(data, dict):
+            out.append(backup)
+    return out
+
+
+def load_state(path):
+    """The state file's mapping ({} when it does not exist). Raises Broken, naming the newest good backup and
+    the command that puts it back, when the file is empty, does not parse or is not a mapping."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text)
-    tmp.replace(path)
+    if not path.exists():
+        return {}
+    try:
+        text = path.read_text()
+        data = yaml.safe_load(text)
+        why = '' if isinstance(data, dict) else ('empty' if not text.strip() else 'not a mapping')
+    except (OSError, yaml.YAMLError, UnicodeDecodeError) as error:
+        data, why = None, f'unreadable ({str(error).splitlines()[0]})'
+    if not why:
+        return data
+    good = good_backups(path)
+    fix = (f'newest good backup {good[0].name}: cp -p {good[0]} {path}' if good
+           else 'no good backup next to it: restore it from the profile repo or a bundle')
+    raise Broken(f'{path} is {why} (cut off by a power loss?); not read as an empty state; {fix}, then astro undo '
+                 'lists the applies to redo')
 
 
 def write_state(path, data):
@@ -168,8 +203,8 @@ def apply(path, changes, defaults=None, check=None, axes=None, live=(), now=None
     """Back up, write, check (rolled back on refusal), then record it in the history. Returns (backup path,
     changed diffs); (None, []) when nothing would change (no write, no backup)."""
     path = Path(path)
-    state = yaml.safe_load(path.read_text()) if path.exists() else {}
-    new, items = laid(state or {}, defaults, changes, axes)
+    state = load_state(path)
+    new, items = laid(state, defaults, changes, axes)
     items = [i for i in items if i['old'] != i['new']]
     if not items:
         return None, []
@@ -206,8 +241,7 @@ def history_path(path):
 
 
 def record(path, entry):
-    with open(history_path(path), 'a') as handle:
-        handle.write(json.dumps(entry, default=str) + '\n')
+    durable.append(history_path(path), json.dumps(entry, default=str) + '\n')
 
 
 def history(path):
@@ -234,7 +268,7 @@ def plan(path, entry, defaults=None):
     """[(item, value now, later applies that changed it since)] for each key of ENTRY. A key is in conflict
     when its value now is not the one ENTRY wrote."""
     path = Path(path)
-    state = (yaml.safe_load(path.read_text()) if path.exists() else {}) or {}
+    state = load_state(path)
     newer = []
     for other in history(path):
         if other['id'] == entry['id']:
@@ -254,7 +288,7 @@ def revert(path, entry, defaults=None, check=None, skip=(), now=None):
     did not hold before the apply is removed again when that gives the same value. Returns [(label, value
     now, restored value)] of the keys that changed."""
     path = Path(path)
-    state = (yaml.safe_load(path.read_text()) if path.exists() else {}) or {}
+    state = load_state(path)
     items = [i for i in entry['keys'] if i['label'] not in skip]
     new = copy.deepcopy(state)
     for item in items:
@@ -291,7 +325,7 @@ def param_value(value):
 
 def set_live(live, state_path, defaults=None, timeout=10):
     """`ros2 param set NODE PARAM VALUE` for each {node, param, key}; messages, never raises."""
-    state = yaml.safe_load(Path(state_path).read_text()) if Path(state_path).exists() else {}
+    state = load_state(state_path)
     out = []
     for item in live:
         value = current(state or {}, defaults, item.get('key') or item['param'], item.get('fallback'))

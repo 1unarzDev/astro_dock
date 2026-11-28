@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from .. import durable
 from .apply import current
 
 SAFE = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)   # libyaml: results carry raw samples, seconds in pure Python
@@ -36,7 +37,7 @@ def save(day_dir, result, now=None):
     result = dict(result, date=result.get('date') or now.date().isoformat(), time=result.get('time') or f'{now:%H:%M:%S}')
     if 'holds' in result:                 # raw samples last, so the file reads top-down
         result['holds'] = result.pop('holds')
-    path.write_text(yaml.safe_dump(json.loads(json.dumps(result)), sort_keys=False, width=110))
+    durable.write_text(path, yaml.safe_dump(json.loads(json.dumps(result)), sort_keys=False, width=110))
     return path
 
 
@@ -71,7 +72,7 @@ def mark_applied(path, backup, when=None):
 def _rewrite(path, data):
     """Rewrite a result keeping its mtime (the order load_all reads results in)."""
     stat = path.stat()
-    path.write_text(yaml.safe_dump(data, sort_keys=False, width=110))
+    durable.write_text(path, yaml.safe_dump(data, sort_keys=False, width=110))
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 

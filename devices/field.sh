@@ -539,7 +539,7 @@ station_take() {
     station_write_local "$file" "$body" || rc=1
     while read -r name container workspace target jump _; do
         [[ -n $name ]] || continue
-        if field_ssh "$target" "$jump" "d=\${XDG_CONFIG_HOME:-\$HOME/.config}/$(dirname -- "$file") && mkdir -p \"\$d\" && cat > \"\$d/.station.tmp\" && mv \"\$d/.station.tmp\" \"\$d/$(basename -- "$file")\"" \
+        if field_ssh "$target" "$jump" "d=\${XDG_CONFIG_HOME:-\$HOME/.config}/$(dirname -- "$file") && mkdir -p \"\$d\" && cat > \"\$d/.station.tmp\" && sync -- \"\$d/.station.tmp\" && mv \"\$d/.station.tmp\" \"\$d/$(basename -- "$file")\" && sync -- \"\$d\"" \
             <<<"$body" 2>>"$LOG"; then log "OK $name: station file"
         else log "FAIL $name: station file (unreachable?)"; rc=1; fi
     done <<<"$boat"
