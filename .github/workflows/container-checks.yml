@@ -1,6 +1,7 @@
 name: Validate container configuration
 
 # Every PR and every push to main (landing fast-forwards main without a PR). No paths
+# filter: smoke reads files anywhere in the tree (README, config, net).
 on:
   pull_request:
   push:
