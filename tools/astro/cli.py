@@ -646,7 +646,7 @@ def crane_missing(word):
     return f'astro: crane is not installed here (no {home}/help.yaml); install it: {CRANE_INSTALL}'
 
 
-CRANE_INSTALL = ('git clone https://github.com/1unarzDev/crane_ml.git ~/crane_ml && ~/crane_ml/install.sh '
+CRANE_INSTALL = ('git clone https://github.com/1unarzDev/crane_sim.git ~/crane_ml && ~/crane_ml/install.sh '
                  '(or set CRANE_DIR to your checkout)')
 
 
