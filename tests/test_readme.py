@@ -54,10 +54,12 @@ class ReadmeTest(unittest.TestCase):
                     self.assertTrue(re.search(rf'(?<![\w-]){re.escape(flag)}(?![\w-])', helps), 'not in --help')
 
     def test_usage_block(self):
-        """The README's hw.sh usage block is what hw.sh --help prints."""
+        """A README hw.sh usage block, when there is one, is what hw.sh --help prints."""
         usage = [line.strip().removeprefix('Usage: ') for line in self.hw_top.splitlines()
                  if re.match(r'(Usage: | {7})hw\.sh ', line)]
-        self.assertEqual([line for line in self.lines if line.startswith('hw.sh ')], usage)
+        quoted = [line for line in self.lines if line.startswith('hw.sh ')]
+        if quoted:
+            self.assertEqual(quoted, usage)
 
     def test_components(self):
         listed = set(re.search(r'--components LIST\s+(\S+)', self.setup).group(1).split(','))

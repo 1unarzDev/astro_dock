@@ -3,8 +3,7 @@
 ### Overview
 
 A ROS 2 Jazzy container workspace and the `astro` tool for running robots in the field. It holds no team or robot
-facts: the fleet, network, hosts and tests live in a profile set (ours is
-[mhseals_profile](https://github.com/MHSeals/mhseals_profile)) and the team's own repos.
+facts: the fleet, network, hosts and tests live in a profile set and the team's own repos.
 
 ### Setup
 
@@ -16,8 +15,8 @@ astro profile sync URL REF          # point this machine at your profile set
 astro profile                       # which host and vessel this is
 ```
 
-On Windows or macOS use `setup.windows.bat` or `./setup.mac.sh` with Docker Desktop running. The container runs as
-`roboboat` with this repository as its workspace, and `~/.config` is mounted so state survives a rebuild.
+On Windows or macOS use `setup.windows.bat` or `./setup.mac.sh` with Docker Desktop running. This repository is the
+container's workspace, and `~/.config` is mounted so state survives a rebuild.
 
 ### Usage
 

@@ -43,7 +43,6 @@ PENDING = {
     '.devcontainer/image-user.sh': (IMAGE,),
     '.github/workflows/images.yml': (IMAGE,),
     '.gitmodules': (GITMODULES,),
-    'README.md': (IMAGE, GITMODULES),
 }
 
 
