@@ -13,6 +13,7 @@ help.yaml schema (unknown keys are ignored):
 
     package: NAME               # the group shown; the first file found per package wins
     summary: one line
+    place: host                 # optional: every command's place unless it names its own (below)
     commands:
       - name: boat_trial check  # display name
         run: ros2 run pkg boat_trial check   # command prefix (default: name)
@@ -20,6 +21,13 @@ help.yaml schema (unknown keys are ignored):
         level: core             # core (default) | setup: setup commands show only with --all
         host: ROLE|HOST         # optional: where it runs; `astro NAME` from elsewhere forwards it there
                                 # (astro on HOST RUN ..., printing "(on HOST)"); --here runs it here
+        place: host|home        # optional: where `astro NAME` runs on a computer without ROS. Unset: in
+                                # this computer's dev container (astro re-runs itself there, starting a
+                                # stopped one): for what needs ROS or the built workspace; host: right on
+                                # this computer (it needs no ROS: it ssh's with this computer's ssh setup,
+                                # or manages the computer or its containers); home: on the profile's astro.home
+                                # when it names one, else in the dev container. A command with host: is
+                                # forwarded there from anywhere. Inside a container or with ROS, all run here.
         ros: optional; the plain ROS 2 an astro verb composes (shown beside it)
         needs: [nav, drive+controller]   # optional: stacks (profile astro.stacks) astro starts first when
                                 # down, their needs too; NAME+OPTION starts it with that `with` option
@@ -83,10 +91,14 @@ HERE = Path(__file__).resolve().parent                  # tools/astro
 OWN = HERE.parents[1] / '.devcontainer' / 'astro-help.yaml'  # astro_dock's own entries, read first
 FORMS = ('positional', 'option', 'switch', 'launch')
 LEVELS = ('core', 'setup')
+PLACES = ('', 'host', 'home')
 TRUE = ('true', 'on', 'yes', '1')
 EXTRA = []                 # more help.yaml paths, set by the caller (astro: the profile's astro.help)
-CHOICES_ENV = None         # callable(command) -> the env its choices_from runs with, set by the caller
-                           # (astro: the env the command itself runs with); None: this process's
+PLACED = {}                # {one of those paths: its commands' place unless they name one} (astro.help place)
+CHOICES_RUN = None         # callable(command, line) -> (argv, env) its choices_from LINE runs with, set by
+                           # the caller (astro: where and as the command itself runs); None: bash here
+MOVED = False              # set by astro on a computer without ROS: the browser runs what it
+                           # picks as `astro NAME ...`, so astro places it (help.yaml place:)
 
 
 # ---- data -------------------------------------------------------------------------------
@@ -122,8 +134,9 @@ def candidates(ws=None, prefixes=None):
         yield from sorted(Path(prefix, 'share').glob('*/help.yaml'))
 
 
-def parse(path):
-    """Return one package dict from a help.yaml, normalised; raise ValueError when malformed."""
+def parse(path, default=''):
+    """Return one package dict from a help.yaml, normalised (DEFAULT: its commands' place when neither they nor
+    the file name one); raise ValueError when malformed."""
     data = yaml.safe_load(Path(path).read_text())
     if not isinstance(data, dict) or not isinstance(data.get('package'), str):
         raise ValueError('needs a "package" name')
@@ -144,8 +157,11 @@ def parse(path):
         level = str(command.get('level') or 'core')
         if level not in LEVELS:
             raise ValueError(f'{command["name"]}: level {level} (core or setup)')
+        place = str(command.get('place') or data.get('place') or default or '')
+        if place not in PLACES:
+            raise ValueError(f'{command["name"]}: place {place} (host or home)')
         commands.append(dict(command, name=str(command['name']), run=str(command.get('run') or command['name']),
-                             level=level, host=str(command.get('host') or ''),
+                             level=level, host=str(command.get('host') or ''), place=place,
                              summary=str(command.get('summary', '')), notes=str(command.get('notes') or ''),
                              details=str(command.get('details') or ''),
                              ros=str(command.get('ros') or ''),
@@ -162,7 +178,7 @@ def discover(paths=None):
     packages, errors, seen = [], [], set()
     for path in candidates() if paths is None else paths:
         try:
-            package = parse(path)
+            package = parse(path, PLACED.get(str(path), ''))
         except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
             errors.append(f'help: {path}: {(str(error) or type(error).__name__).splitlines()[0]}')
             continue
@@ -319,10 +335,10 @@ def parse_choices(text):
     return out
 
 
-def run_choices(command, env=None, timeout=30):
-    """[(value, about)] printed by a choices_from shell command (run here); [] when it fails."""
+def run_choices(command, env=None, timeout=30, argv=None):
+    """[(value, about)] printed by a choices_from shell command (run here, or as ARGV); [] when it fails."""
     try:
-        done = subprocess.run(['bash', '-c', command], capture_output=True, text=True, timeout=timeout,
+        done = subprocess.run(argv or ['bash', '-c', command], capture_output=True, text=True, timeout=timeout,
                               env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -365,13 +381,14 @@ def choices_line(command, param, values):
 
 def param_choices(command, param, values=None, timeout=30):
     """[(value, about)] of PARAM: its choices, else its choices_from run (with VALUES for {name}) in the env
-    the command runs with (CHOICES_ENV)."""
+    where and as the command runs (CHOICES_RUN)."""
     if param.get('choices'):
         return [(str(c), '') for c in param['choices']]
     if not param.get('choices_from'):
         return []
-    env = CHOICES_ENV(command) if CHOICES_ENV else None
-    return run_choices(choices_line(command, param, values or {}), env=env, timeout=timeout)
+    line = choices_line(command, param, values or {})
+    argv, env = CHOICES_RUN(command, line) if CHOICES_RUN else (None, None)
+    return run_choices(line, env=env, timeout=timeout, argv=argv)
 
 
 def filtered(choices, text):
@@ -782,10 +799,31 @@ KEYS = [('↑↓ / j k', 'move in the list or the form'),
 
 
 def invocation(command, values):
-    """The line the browser runs: `astro NAME ...` for a command with a host (so it is forwarded there),
-    else its run line."""
+    """The line the browser runs: `astro NAME ...` for a command with a host (so it is forwarded there) or,
+    when MOVED, one not placed on this computer (so astro runs it in the dev container), else its run line."""
     line = build(command, values)
-    return f'astro {command["name"]}{line[len(command["run"]):]}' if command['host'] else line
+    placed = command['host'] or MOVED and command['place'] != 'host'
+    return f'astro {command["name"]}{line[len(command["run"]):]}' if placed else line
+
+
+def place_of(command):
+    """COMMAND's place: host for one with host: (astro forwards it there itself), else its place: ('' unset)."""
+    return 'host' if command['host'] else command['place']
+
+
+def placement(packages, argv):
+    """The place (help.yaml place:) of the command `astro ARGV` names: its longest-named entry; with none,
+    the one place all entries of its noun agree on (astro sim VERB); '' when unknown (place_of)."""
+    best = None
+    for package in packages:
+        for command in package['commands']:
+            words = command['name'].split()
+            if argv[:len(words)] == words and (best is None or len(words) > len(best['name'].split())):
+                best = command
+    if best:
+        return place_of(best)
+    places = {place_of(c) for p in packages for c in p['commands'] if argv and c['name'].startswith(argv[0] + ' ')}
+    return places.pop() if len(places) == 1 else ''
 
 
 def is_set(param, values):

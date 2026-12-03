@@ -23,9 +23,9 @@ UNGUARDED = ('help', 'env', 'use', 'on', 'start', 'sim', '_choices')
 HEADER = ('up', 'down', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
 # Hidden: `_choices KIND` prints a picker's choices (help.yaml choices_from).
 CHOICES = ('test', 'apply', 'on', 'robots', 'stacks', 'options', 'check', 'bags', 'presets')
-# Verbs that need ROS or the robot's data dir and state: run outside ROS, they forward to the profile's
-# astro.home (a registry host or role) unless --here or ASTRO_HERE=1. Every other verb runs where it is typed.
-HOME_VERBS = ('status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle')
+# Where each command runs on a computer without ROS is its help.yaml place: (where(), help.py placement).
+# What a command run in the dev container keeps from this shell: the robot and astro's own switches.
+CARRIED = ('ASTRO_HERE', 'ASTRO_NO_AUTOSTART', 'ASTRO_SIM', 'NO_COLOR', 'TERM')
 MARK_TIMEOUT = remote.MARK_TIMEOUT      # seconds a forwarded mark's ssh may take in the background
 # The background half of a forwarded mark (remote.deliver_mark), run detached by this Python.
 DELIVER = ('import sys; sys.path.insert(0, sys.argv[1]); from astro import config, remote; '
@@ -35,6 +35,19 @@ DELIVER = ('import sys; sys.path.insert(0, sys.argv[1]); from astro import confi
 def help_module():
     """help.py, with the robot profile's astro.help files as extra groups (main sets them)."""
     return helping
+
+
+def help_files(robot):
+    """(paths, {path: place}) of the robot profile's astro.help: each a path, or {file: PATH, place: host|home}
+    (a tool installed on this computer runs where it is installed)."""
+    paths, placed = [], {}
+    for item in (robot.astro.get('help') or [] if robot else []):
+        item = item if isinstance(item, dict) else {'file': item}
+        path = remote.expand(item.get('file') or '')
+        paths.append(path)
+        if item.get('place'):
+            placed[path] = str(item['place'])
+    return paths, placed
 
 
 def select(argv):
@@ -129,9 +142,32 @@ def need_ros(verb):
                            'or set astro.home in the robot profile so astro forwards it there')
 
 
-def forwards(verb, here, ros, home):
-    """True when VERB should run on the robot's home host instead of here."""
-    return verb in HOME_VERBS and not here and not ros and bool(home)
+def where(place, here=False, ros=False, contained=False, home=''):
+    """Where a command typed here runs, from its help.yaml PLACE: 'home' (the robot's astro.home: place home,
+    the profile names one, no ROS here and not --here), 'here' (place host, or inside a container or with ROS),
+    else 'container' (this computer's dev container: a computer without ROS only launches)."""
+    if place == 'home' and home and not here and not ros:
+        return 'home'
+    return 'here' if place == 'host' or ros or contained else 'container'
+
+
+def contained(args, robot, chosen):
+    """`astro ARGS` again in this computer's dev container, for the same robot (CHOSEN: --robot or ASTRO_ROBOT
+    as typed, else the one loaded here) and with astro's switches of this shell (CARRIED)."""
+    name = chosen or (robot.name if robot is not None else '')
+    env = {key: os.environ[key] for key in CARRIED if os.environ.get(key)}
+    env.update({'ASTRO_ROBOT': name} if name else {})
+    try:
+        argv, code = remote.into_container(args, env)
+    except config.Error as error:
+        print(f'astro: {error}', file=sys.stderr)
+        return 1
+    if argv is None:
+        return code
+    dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
+    print('\033[2m(in the dev container)\033[0m' if dim else '(in the dev container)', file=sys.stderr, flush=True)
+    sys.stdout.flush()
+    os.execvp(argv[0], argv)
 
 
 class NoChoice(Exception):
@@ -297,7 +333,7 @@ def print_choices(s, kind, here):
     """`astro _choices KIND`: one VALUE<TAB>about line each. Tests and results live on astro.home, so outside
     ROS those are asked there."""
     home = s.robot.astro.get('home') if kind in ('test', 'apply') else None
-    if forwards('test', here, config.have_ros(), home):
+    if where('home', here, config.have_ros(), True, home) == 'home':
         _, argv, env = remote.home_words(s.robot, str(home), ['_choices', kind], False)
         done = subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         sys.stdout.write(done.stdout)
@@ -683,6 +719,20 @@ def dispatch_env(command=None):
     return env
 
 
+def choices_run(command, line):
+    """(argv, env) a picker's choices_from LINE runs with: bash here in the env COMMAND runs with (dispatch_env);
+    on a computer without ROS (help.MOVED), in the dev container for the robot of that env, unless COMMAND runs
+    on this computer (place host); with no running container, nothing (no choices; the command says why)."""
+    env = dispatch_env(command)
+    if not helping.MOVED or helping.place_of(command) == 'host':
+        return ['bash', '-c', line], env
+    container = config.dev_container()
+    if not container:
+        return ['true'], env
+    robot = {'ASTRO_ROBOT': env['ASTRO_ROBOT']} if env.get('ASTRO_ROBOT') else {}
+    return remote.container_words(container, ['bash', '-c', line], robot, tty=False), None
+
+
 def sim_backend_robot(command):
     """The sim robot when COMMAND's run line is its astro.sim backend (or a verb of it), else None."""
     try:
@@ -910,11 +960,14 @@ def main(argv=None):
     asked = verb in ('use', 'env') and argv[1:2] and not argv[1].startswith('-')
     if asked:                             # astro use R / astro env R: R as if --robot R
         os.environ['ASTRO_ROBOT'] = argv[1]
+    chosen = os.environ.get('ASTRO_ROBOT', '')
     robot, error = load_robot()           # once, before anything imports ROS
-    helping.EXTRA = [remote.expand(p) for p in (robot.astro.get('help') or [] if robot else [])]
-    helping.CHOICES_ENV = dispatch_env    # a picker's choices_from runs as its command does
+    helping.EXTRA, helping.PLACED = help_files(robot)
+    helping.CHOICES_RUN = choices_run     # a picker's choices_from runs where and as its command does
     s = Session(robot, error)
     here = os.environ.get('ASTRO_HERE') == '1'
+    ros, inside = config.have_ros(), remote.in_container()
+    helping.MOVED = not (ros or inside)
     if verb == '_choices':
         if '--here' in argv:
             argv, here = [a for a in argv if a != '--here'], True
@@ -923,6 +976,23 @@ def main(argv=None):
         except config.Error as error:
             print(f'astro _choices: {error}', file=sys.stderr)
             return 1
+    asks_help = verb == 'help' or any(a in ('-h', '--help') for a in argv[1:])      # help text runs anywhere
+    place = 'host' if asks_help else helping.placement(help_module().discover()[0], argv)
+    home = ''
+    if place == 'home':
+        try:
+            home = s.robot.astro.get('home') or ''
+        except config.Error:              # no robot here: the container says why
+            pass
+    spot = where(place, here or '--here' in argv, ros, inside, home)
+    if spot == 'container':
+        try:
+            if verb not in UNGUARDED and robot is not None:
+                guard(robot)              # this shell's domain, refused before the container is asked
+        except config.Error as error:
+            print(f'astro {verb}: {error}', file=sys.stderr)
+            return 1
+        return contained(argv, robot, chosen)
     if verb not in VERBS:
         return dispatch(argv, s)
     if verb == 'help':
@@ -941,34 +1011,33 @@ def main(argv=None):
     if verb == 'rec' and argv[1:2] == ['fetch']:          # runs here: it searches every computer itself
         return rec_fetch(s, argv[2:])
     flag_here = '--here' in argv
-    if verb in HOME_VERBS and flag_here:
+    if place == 'home' and flag_here:
         argv, here = [a for a in argv if a != '--here'], True
     args = parser().parse_args(argv)
     s.no_autostart = s.no_autostart or flag_here
     try:
         if verb not in UNGUARDED:
             guard(s.robot)
-        if verb in HOME_VERBS and not here and not config.have_ros():
+        if spot == 'home':
             home = s.robot.astro.get('home')
-            if forwards(verb, here, False, home):
-                if verb == 'status' and not args.watch and stacks_shown(s):
-                    # the stacks from here (as ssh reaches them), measured while home makes the rest of the page
-                    with concurrent.futures.ThreadPoolExecutor(1) as pool:
-                        shown = pool.submit(stack_lines, s)
-                        code, page, host = forward(s.robot, str(home), argv, env={'ASTRO_NO_STACKS': '1'},
-                                                   capture=True)
-                        print('\n'.join(status.stacks_block(shown.result())), flush=True)
-                    dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
-                    print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr, flush=True)
-                    sys.stdout.write(page)
+            if verb == 'status' and not args.watch and stacks_shown(s):
+                # the stacks from here (as ssh reaches them), measured while home makes the rest of the page
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    shown = pool.submit(stack_lines, s)
+                    code, page, host = forward(s.robot, str(home), argv, env={'ASTRO_NO_STACKS': '1'},
+                                               capture=True)
+                    print('\n'.join(status.stacks_block(shown.result())), flush=True)
+                dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
+                print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr, flush=True)
+                sys.stdout.write(page)
+                return code
+            if verb == 'test' and args.name not in (None, 'list', 'status') and not s.no_autostart:
+                code = stacks.ensure(s.robot, s.root, f'test {args.name}', test_needs(s, args.name))
+                if code:
                     return code
-                if verb == 'test' and args.name not in (None, 'list', 'status') and not s.no_autostart:
-                    code = stacks.ensure(s.robot, s.root, f'test {args.name}', test_needs(s, args.name))
-                    if code:
-                        return code
-                    s.no_autostart = True     # resolved here, once: not again on home
-                return forward(s.robot, str(home), argv,
-                               env={'ASTRO_NO_AUTOSTART': '1'} if s.no_autostart else None)
+                s.no_autostart = True     # resolved here, once: not again on home
+            return forward(s.robot, str(home), argv,
+                           env={'ASTRO_NO_AUTOSTART': '1'} if s.no_autostart else None)
         if verb in HEADER and not (verb == 'test' and args.name == 'list'):
             print(header(verb, s.robot))
         if verb == 'start':

@@ -8,9 +8,18 @@ summary: Run the robot day to day - start and stop it, test it, record, log and 
 commands:
   - name: help
     run: astro help
+    place: host
     summary: Look up any command, fill in its options and run it from one screen; use it whenever you forget how something works.
     notes: Arrow keys move, Enter opens a command, r runs it. For one command in plain text, type astro COMMAND --help.
-    details: Reads every help.yaml of the workspace packages, plus the extra files the robot profile lists under astro.help.
+    details: >-
+      Reads every help.yaml of the workspace packages, plus the extra files the robot profile lists under astro.help.
+      Where a command runs on a computer without ROS is its entry's place: host runs it on this computer
+      (it needs no ROS: it reaches the robot's computers with this computer's ssh setup, or manages this
+      computer); home on the robot profile's astro.home when it names one (--here or ASTRO_HERE=1: not there);
+      every other command, the ones that need ROS or the built workspace, in this computer's dev container (a
+      stopped one is started first; with none astro says to run astro start). A file in the profile's
+      astro.help can give its commands a place ({file: PATH, place: host}). Inside a container or with ROS
+      everything runs where typed.
     params:
       - name: --list
         type: bool
@@ -28,6 +37,7 @@ commands:
 
   - name: start
     run: astro start
+    place: host
     summary: Open a terminal in this computer's development container, starting it first when it is down. Run it from your own terminal.
     notes: The first start on a computer also sets it up and can take a few minutes; after that it opens at once. Exit the terminal and the container keeps running.
     ros: docker start CONTAINER (when stopped); docker exec -it CONTAINER bash
@@ -38,11 +48,13 @@ commands:
       robot, names and config dir from the profile), then devcontainer up, else docker compose up
       -d --no-recreate dev.
       The shell gets the robot profile's environment, as astro on does.
+      On a computer without ROS astro starts a stopped container the same way before running a command in it.
     examples:
       - astro start
 
   - name: "on"
     run: astro on
+    place: host
     summary: Open a terminal on one of the robot's computers (or run one command there), from wherever you are.
     notes: Pick the computer by name, or a unique part of it. With the simulator selected, it runs right here.
     ros: ssh USER@HOST docker exec -it CONTAINER bash
@@ -70,6 +82,7 @@ commands:
 
   - name: env
     run: astro env
+    place: host
     summary: Print the settings a robot's terminal gets, as export lines a script or shell can load.
     notes: eval "$(astro env sim)" turns the current shell into one for that robot, as astro use does.
     ros: export ROS_DOMAIN_ID=N ROS_AUTOMATIC_DISCOVERY_RANGE=... (one line per variable)
@@ -81,6 +94,7 @@ commands:
 
   - name: up
     run: astro up
+    place: host
     summary: Start the robot's software (each part on the computer it belongs to) and wait until it's running. Run this first after power-on.
     notes: Each part prints one line, "up" when it is running or FAILED with the end of its log (see astro logs NAME). It keeps running if your connection drops.
     ros: ssh USER@HOST docker exec CONTAINER bash -c 'setsid -f ros2 launch PKG FILE.launch.py ARGS > LOG'; ros2 topic hz TOPIC
@@ -101,6 +115,7 @@ commands:
 
   - name: down
     run: astro down
+    place: host
     summary: Stop the robot's software, all of it or only the parts you name, cleanly and in the right order.
     notes: Run it before powering off or before a bench tool that needs the hardware to itself.
     ros: ssh USER@HOST docker exec CONTAINER kill -INT -- -PGID
@@ -113,6 +128,7 @@ commands:
 
   - name: logs
     run: astro logs
+    place: host
     summary: Show what one part of the robot's software has been printing, to see why it failed or what it is doing.
     notes: Add -f to keep watching new lines; Ctrl-C stops watching (the part keeps running).
     ros: ssh USER@HOST docker exec CONTAINER tail -F DATA/DATE/stacks/NAME.log
@@ -125,6 +141,7 @@ commands:
 
   - name: status
     run: astro status
+    place: home
     summary: One page that tells you whether the robot is ready - which parts are running, its sensors, any recording, and the next test to do.
     notes: Use --watch to keep it on screen and updating while you work.
     ros: ps -o etimes= -p PID; ros2 topic hz TOPIC; ros2 node list; ros2 topic echo --once TOPIC
@@ -137,6 +154,7 @@ commands:
 
   - name: rec start
     run: astro rec start
+    place: home
     summary: Start recording the robot's data (sensors, commands, position) so you can replay or study a run later.
     notes: Use a short label so you can find it later, e.g. astro rec start lean lake. Stop it with astro rec stop.
     ros: ros2 bag record -s mcap -d 300 -o DIR TOPIC... (or -a)
@@ -152,18 +170,21 @@ commands:
 
   - name: rec stop
     run: astro rec stop
+    place: home
     summary: Stop the recording you started, closing the file cleanly so nothing is lost.
     ros: kill -INT PID
     details: Sends SIGINT to the recorder. Outside ROS it runs on the profile's astro.home host; --here runs it here.
 
   - name: rec ls
     run: astro rec ls
+    place: home
     summary: List today's recordings with when each started and stopped, and the notes you logged during each.
     ros: ros2 bag info DIR
     details: Outside ROS it runs on the profile's astro.home host; --here runs it here.
 
   - name: rec fetch
     run: astro rec fetch
+    place: host
     summary: Find bags on every computer of the robot and copy the ones you pick to a laptop. With no arguments it searches and lets you pick.
     notes: Space picks a bag, a picks every new one, Enter asks where to copy them. A copy that stopped picks up where it left off when you run it again.
     ros: rsync -a --partial -e ssh USER@HOST:DATA/DATE/bags/NAME/ DATA/DATE/bags/NAME/
@@ -193,6 +214,7 @@ commands:
 
   - name: mark
     run: astro mark
+    place: home
     summary: Write a quick note about what just happened ("wind picked up") into today's log and the recording, stamped with the time.
     notes: It returns at once. If the robot can't be reached, the note is kept and sent later with its original time.
     ros: "ros2 topic pub --once /events std_msgs/msg/String \"{data: 'HH:MM:SS  mark  TEXT'}\""
@@ -207,6 +229,7 @@ commands:
 
   - name: log
     run: astro log
+    place: home
     summary: Read today's log - your notes, recordings, tests and changes - to see what happened and when.
     ros: cat DATA/DATE/log.txt
     details: DATA/DATE/log.txt. Outside ROS it runs on the profile's astro.home host; --here runs it here.
@@ -215,6 +238,7 @@ commands:
 
   - name: test
     run: astro test
+    place: home
     summary: Run a guided test that measures how the robot really moves, so its settings can be tuned. Ctrl-C stops the robot.
     notes: Start with astro test list, and astro test status for what to do next; a passive "watch" test just watches while you drive by hand, for small spaces. Each test ends with the astro apply line that saves its result.
     ros: ros2 topic pub /EFFORT geometry_msgs/msg/Twist ... (20 Hz) while ros2 topic echo /ODOM
@@ -235,6 +259,7 @@ commands:
 
   - name: apply
     run: astro apply
+    place: home
     summary: Save a test's result into the robot's settings and use it right away; a backup is kept so astro undo can take it back.
     notes: Leave the name empty to pick from results not yet saved. A result the settings check refuses is rolled back.
     ros: ros2 param set NODE PARAM VALUE
@@ -244,6 +269,7 @@ commands:
 
   - name: undo
     run: astro undo
+    place: home
     summary: "Undo one of today's applies: pick which change to reverse, see exactly what goes back, and the live boat is updated too."
     notes: Only that apply's settings go back; later changes to other settings stay. If a later apply changed the same setting, you choose to restore it anyway or keep it.
     ros: ros2 param set NODE PARAM VALUE
@@ -261,6 +287,7 @@ commands:
 
   - name: bundle
     run: astro bundle
+    place: home
     summary: Pack today's settings, results and log into one file, to share or to replay the day in the simulator.
     notes: It prints the file's name and, if your team set one, the next step to run with it.
     ros: tar czf bundle.tgz STATE DATA/DATE
@@ -270,6 +297,7 @@ commands:
 
   - name: sim up
     run: astro sim up
+    place: host
     level: core
     summary: Start the simulator, a virtual robot in a virtual world, and wait until it is ready to drive.
     notes: Then use the other commands as on the real robot, with the sim selected (e.g. astro on sim).
@@ -281,6 +309,7 @@ commands:
 
   - name: sim down
     run: astro sim down
+    place: host
     level: core
     summary: Stop the simulator when you are done with it.
     details: "The backend is the sim profile's astro.sim, run as `CMD VERB [args]` with that profile's environment."
@@ -289,6 +318,7 @@ commands:
 
   - name: sim status
     run: astro sim status
+    place: host
     level: core
     summary: See what is running in the simulator, without changing anything.
     details: "The backend is the sim profile's astro.sim, run as `CMD VERB [args]` with that profile's environment."
@@ -297,6 +327,7 @@ commands:
 
   - name: sim check
     run: astro sim check
+    place: host
     level: core
     summary: Ask whether the simulator is ready to use; handy in scripts that should wait for it.
     details: "Exit 0 when ready. The backend is the sim profile's astro.sim, run as `CMD VERB [args]` with that profile's environment."
@@ -307,6 +338,7 @@ commands:
 
   - name: sim restart
     run: astro sim restart
+    place: host
     level: core
     summary: Restart one part of the simulator (say, navigation after a code change) and keep the rest running.
     details: "The backend is the sim profile's astro.sim, run as `CMD VERB [args]` with that profile's environment."
@@ -318,6 +350,7 @@ commands:
 
   - name: sim logs
     run: astro sim logs
+    place: host
     level: setup
     summary: Show the simulator's recent output, to see why it failed to start.
     details: "The backend is the sim profile's astro.sim, run as `CMD VERB [args]` with that profile's environment."
@@ -326,6 +359,7 @@ commands:
 
   - name: check
     run: astro check
+    place: host
     summary: Walk through your team's checklist for the day (before launch, after a run) item by item; some items check themselves.
     notes: Use --list to see the items and how they went last time without running anything.
     ros: bash -c COMMAND (each check:)
@@ -342,6 +376,7 @@ commands:
 
   - name: issue
     run: astro issue
+    place: host
     summary: Report a problem you just saw to the team's issue list, with the time, the robot and the latest log lines attached.
     notes: Offline, it is kept and filed by the next astro sync.
     ros: gh issue create -R OWNER/REPO --title TEXT --body-file -
@@ -354,6 +389,7 @@ commands:
 
   - name: sync
     run: astro sync
+    place: host
     summary: Save today's log, results and recording list to the team's shared notes and send any queued issues and notes. Run it at the end of the day.
     notes: Safe to run any time and more than once. Offline, it says so and changes nothing.
     ros: git pull; cp DATA/DATE/log.txt SESSION/; git commit; git push; gh issue create
@@ -366,6 +402,7 @@ commands:
 
   - name: docs
     run: astro docs
+    place: host
     summary: Show where to read up - today's plan, checklists, handoff notes, issues, today's log and recordings, and each project's documentation with links.
     ros: 'none: reads files only (ls; git remote get-url origin)'
     details: The field repo (clone, session, plan, checklists, handoff/, plans/, issues), the day log and bags, and each repo's README.md and docs/*.md with GitHub links.
@@ -374,6 +411,7 @@ commands:
 
   - name: show
     run: astro show
+    place: host
     summary: Summarize a day's session - its plan, which checks passed, how many tests, results and notes, and the open issues.
     ros: cat SESSION/plan.md; gh issue list
     details: With astro.home reached over ssh it reads the synced copy, else today's astro log on home.
@@ -385,6 +423,7 @@ commands:
 
   - name: clock
     run: astro clock
+    place: host
     summary: Check that the robot's computers agree on the time with this one (recordings and logs line up only if they do); --fix corrects them.
     notes: Each computer prints how far off it is. If one keeps drifting, it can't reach its time source.
     ros: ssh USER@HOST 'date +%s.%N; chronyc -n -c sources'
@@ -440,6 +479,7 @@ commands:
 
   - name: setup.linux.sh
     run: ./setup.linux.sh
+    place: host
     level: setup
     summary: Prepare a Linux computer to run the robot's containers, step by step (run it on the computer itself, not in a container).
     notes: Each step explains itself and asks first; running it again is safe.
@@ -474,6 +514,7 @@ commands:
   # hw.sh verbs (machine, network and deploy): astro VERB runs $ROS_WS/hw.sh VERB; hw.sh stays usable directly.
   - name: profile
     run: $ROS_WS/hw.sh whoami
+    place: host
     summary: Show which robot and which computer astro thinks this is, and how it decided.
     notes: If it guessed wrong, pick the robot with astro --robot R (or ASTRO_ROBOT), or run astro profile sync.
     params:
@@ -481,26 +522,31 @@ commands:
       - {name: --registry, type: bool, description: 'Print only the file listing the robot''s computers.'}
   - name: profile env
     run: $ROS_WS/hw.sh env
+    place: host
     summary: Show the robot's network settings, or one of them such as a computer's address.
     details: The robot's network env path, or one key, or a role address as <ROLE>_IP.
     params:
       - {name: key, required: false, description: 'One network setting or computer address to print, e.g. ROUTER_IP.', free: keys come from the profile env file}
   - name: profile show
     run: $ROS_WS/hw.sh profile show
+    place: host
     summary: Show all of a robot's settings as astro sees them, without passwords.
     details: The merged robot profile (its extends chain), secrets left out.
     params:
       - {name: name, default: auto, description: 'Which robot''s settings to show, e.g. sim; auto is this computer''s robot.', free: profile names come from the profile set}
   - name: profile sync
     run: $ROS_WS/hw.sh profile sync
+    place: host
     summary: Update your team's robot settings to the version your team picked; run it when astro warns the settings are out of date.
     details: Checks out the profile set at ASTRO_PROFILES_REF; profile sync URL REF records a new URL and ref first.
   - name: profile secrets
     run: $ROS_WS/hw.sh secrets check
+    place: host
     summary: Check that the passwords and keys the robot needs are filled in; it names what is missing and never shows a value.
     details: Reads ~/.config/astro/secrets.env.
   - name: hot
     run: $ROS_WS/hw.sh hot
+    place: host
     summary: "Put your current code on the robot: sends the projects you pick (even uncommitted changes) to the robot's computers, through the operator laptop if needed, and rebuilds them. Works with no internet on the robot."
     notes: Run it in this computer's own terminal, not inside the container. Try --dry-run first; it shows the way to each computer, what would change there and whether it rebuilds, and sends nothing.
     details: >-
@@ -520,6 +566,7 @@ commands:
       - astro hot astro_dock profiles
   - name: station take
     run: $ROS_WS/hw.sh station take
+    place: host
     level: setup
     summary: Make this laptop the one that operates the robot (its link, network gateway and time source).
     details: Takes the operator station roles (robot link, gateway, time), keys and the station file.
@@ -527,6 +574,7 @@ commands:
       - {name: --dry-run, type: bool, description: Show the steps; change nothing.}
   - name: station release
     run: $ROS_WS/hw.sh station release
+    place: host
     level: setup
     summary: Stop this laptop operating the robot, so another one can take over.
   - name: overlay
@@ -546,10 +594,12 @@ commands:
       - {name: path, description: The folder of that copy (a git worktree).}
   - name: build
     run: $ROS_WS/hw.sh build
+    place: host
     summary: Build the workspace code so your changes take effect; it starts from scratch on its own when it has to.
     details: The workspace's colcon build in its dev container, from clean when the image or colcon defaults changed.
   - name: image
     run: $ROS_WS/hw.sh image
+    place: host
     level: setup
     summary: Show which container image this computer uses, and update it if a newer one is out.
     params:
@@ -557,6 +607,7 @@ commands:
       - {name: --local, type: bool, description: Show the local image built on top of it.}
   - name: device status
     run: $ROS_WS/hw.sh device status
+    place: host
     summary: See how one piece of robot hardware (radio, router, computers) is set up right now, without changing it.
     notes: astro device kinds lists the hardware you can pick.
     details: >-
@@ -571,6 +622,7 @@ commands:
 
   - name: device plan
     run: $ROS_WS/hw.sh device plan
+    place: host
     level: setup
     summary: Preview what device apply would change on one piece of hardware, without changing it.
     details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
@@ -582,6 +634,7 @@ commands:
 
   - name: device apply
     run: $ROS_WS/hw.sh device apply
+    place: host
     level: setup
     summary: Set up one piece of hardware the way the robot's settings say it should be.
     notes: Run device plan first to see the changes; device rollback undoes them.
@@ -594,6 +647,7 @@ commands:
 
   - name: device verify
     run: $ROS_WS/hw.sh device verify
+    place: host
     summary: Check that one piece of hardware is set up the way the robot's settings say; it lists anything that differs.
     details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
     params:
@@ -604,6 +658,7 @@ commands:
 
   - name: device rollback
     run: $ROS_WS/hw.sh device rollback
+    place: host
     level: setup
     summary: Undo the last device apply on one piece of hardware.
     details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
@@ -615,12 +670,14 @@ commands:
 
   - name: device kinds
     run: $ROS_WS/hw.sh device kinds
+    place: host
     level: setup
     summary: List the pieces of hardware the device commands can manage on this robot.
     details: The robot profile's device kinds with their driver, one per line.
 
   - name: net/share.sh
     run: $ROS_WS/net/share.sh
+    place: host
     level: setup
     summary: Share a folder on the network so teammates can open it (run it on the computer, not in a container).
     notes: It asks for the share name, user and password. Its .local name comes from setup.linux.sh --components mdns.
@@ -628,6 +685,7 @@ commands:
 
   - name: net/mesh.sh
     run: $ROS_WS/net/mesh.sh
+    place: host
     level: setup
     summary: Join a private network that links your computers over the internet, with the code its owner sent you; leave it, or run your own.
     details: A Cloudflare WARP mesh. join and leave need only curl and sh; setup, invite, devices, revoke and teardown run cx mesh, or cx's standalone util without cx.

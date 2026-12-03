@@ -1,5 +1,6 @@
-"""astro's forwarding: outside ROS, the verbs that need ROS or the robot's data run on the profile's astro.home
-(`astro on HOME astro ...`). No network: subprocess and the robot are stubbed."""
+"""Where astro runs a command: outside ROS, the home verbs run on the profile's astro.home (`astro on HOME
+astro ...`), the host ones here and the rest in this computer's dev container. No network: subprocess, docker
+and the robot are stubbed."""
 import datetime
 import io
 import os
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 os.environ['ASTRO_FIELD'] = 'off'
 
-from astro import cli, config, remote  # noqa: E402
+from astro import cli, config, remote, stacks  # noqa: E402
 from astro.engine import log  # noqa: E402
 
 
@@ -56,26 +57,64 @@ class FakeRobot:
         return Path('/tmp/data')
 
 
-class Decision(unittest.TestCase):
-    def test_home_verbs_forward_outside_ros(self):
-        for verb in ('status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle'):
-            self.assertTrue(cli.forwards(verb, False, False, 'computer'), verb)
+class Placement(unittest.TestCase):
+    """A command's help.yaml place: says where it runs when typed on a computer without ROS (cli.where)."""
 
-    def test_local_verbs_never_forward(self):
-        for verb in ('help', 'docs', 'on', 'up', 'down', 'clock', 'logs', 'sim', 'check', 'issue', 'sync', 'show',
-                     'whoami', 'env', 'hot'):
-            self.assertFalse(cli.forwards(verb, False, False, 'computer'), verb)
+    def test_the_rule(self):
+        for place, here, ros, contained, home, spot in (
+                ('home', False, False, False, 'computer', 'home'),
+                ('home', True, False, False, 'computer', 'container'),     # --here: not on home
+                ('home', False, False, False, '', 'container'),            # the profile names no home
+                ('home', False, True, True, 'computer', 'here'),
+                ('host', False, False, False, 'computer', 'here'),
+                ('', False, False, False, 'computer', 'container'),
+                ('', False, False, True, '', 'here')):                     # already in a container
+            with self.subTest(place=place, here=here, ros=ros, contained=contained, home=home):
+                self.assertEqual(cli.where(place, here, ros, contained, home), spot)
 
-    def test_here_ros_or_no_home_stays_here(self):
-        self.assertFalse(cli.forwards('test', True, False, 'computer'))
-        self.assertFalse(cli.forwards('test', False, True, 'computer'))
-        self.assertFalse(cli.forwards('test', False, False, None))
-        self.assertFalse(cli.forwards('test', False, False, ''))
+    def test_the_registry_places_each_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = Path(tmp, 'help.yaml')
+            team.write_text('package: team\ncommands:\n  - {name: tool}\n'
+                            '  - {name: viewer, place: home}\n  - {name: arm, host: computer}\n')
+            robot = mock.Mock(astro={'help': [{'file': str(team), 'place': 'host'}, '~/absent.yaml']})
+            paths, placed = cli.help_files(robot)       # astro.help: a tool installed here runs here
+            self.assertEqual(paths[0], str(team))
+            with mock.patch.object(cli.helping, 'PLACED', placed):
+                packages, errors = cli.helping.discover([cli.helping.OWN, team])
+        self.assertEqual(errors, [])
+        for argv, place in ((['help'], 'host'), (['start'], 'host'), (['env', 'sim'], 'host'),
+                            (['sim', 'anything'], 'host'), (['rec', 'fetch'], 'host'), (['profile', 'sync'], 'host'),
+                            (['rec', 'start', 'lean'], 'home'), (['mark', 'wind'], 'home'), (['status'], 'home'),
+                            (['up', 'drive'], 'host'), (['logs', 'nav'], 'host'), (['sync'], 'host'), (['clock'], 'host'),
+                            (['use', 'sim'], ''), (['rviz2'], ''), (['overlay', 'x'], ''), (['nothing'], ''),
+                            (['tool', 'x'], 'host'), (['viewer'], 'home'), (['arm'], 'host')):
+            with self.subTest(argv=argv):
+                self.assertEqual(cli.helping.placement(packages, argv), place)
+        commands = {c['name']: c for p in packages for c in p['commands']}
+        with mock.patch.object(cli.helping, 'MOVED', True):    # the browser leaves the placing to astro
+            self.assertEqual(cli.helping.invocation(commands['rviz2'], {}), 'astro rviz2')
+            self.assertEqual(cli.helping.invocation(commands['profile'], {}), '$ROS_WS/hw.sh whoami')
+
+
+    def test_a_pickers_choices_run_where_the_command_runs(self):
+        line = 'ros2 node list'
+        for moved, place, inside in ((False, '', False), (True, 'host', False), (True, '', True)):
+            command = {'host': '', 'place': place, 'run': 'tool'}
+            with self.subTest(moved=moved, place=place), mock.patch.object(cli.helping, 'MOVED', moved), \
+                    mock.patch.object(config, 'dev_container', return_value='abc123'), \
+                    mock.patch.object(remote, 'container_cwd', return_value=''), \
+                    mock.patch.object(cli, 'dispatch_env', return_value={'ASTRO_ROBOT': 'sim'}):
+                argv, _ = cli.choices_run(command, line)
+                self.assertEqual(argv[-3:], ['bash', '-c', line])
+                self.assertEqual(argv[:2] == ['docker', 'exec'], inside)
+                self.assertEqual('ASTRO_ROBOT=sim' in argv, inside)
 
 
 class Main(unittest.TestCase):
-    def run_main(self, argv, robot, ros=False, env=None):
+    def run_main(self, argv, robot, ros=False, env=None, contained=True):
         with mock.patch.object(config, 'have_ros', return_value=ros), \
+                mock.patch.object(remote, 'in_container', return_value=contained), \
                 mock.patch.object(cli, 'load_robot', return_value=(robot, None)), \
                 mock.patch.object(cli, 'forward', return_value=0) as fwd, \
                 mock.patch.dict(os.environ, env or {}), \
@@ -114,6 +153,15 @@ class Main(unittest.TestCase):
         self.assertIn('needs ROS', err)
         self.assertIn('astro.home', err)
 
+    def test_without_ros_or_a_container_astro_runs_again_in_the_dev_container(self):
+        with mock.patch.object(remote, 'into_container', return_value=(['docker', 'exec'], 0)) as into, \
+                mock.patch.object(cli.os, 'execvp') as execvp:
+            self.run_main(['rviz2'], FakeRobot(), contained=False)
+            self.run_main(['--robot', 'sim', 'mark', 'wind'], FakeRobot(home=None), contained=False)
+        self.assertEqual([c[0][0] for c in into.call_args_list], [['rviz2'], ['mark', 'wind']])
+        self.assertEqual([c[0][1]['ASTRO_ROBOT'] for c in into.call_args_list], ['boat', 'sim'])
+        execvp.assert_called_with('docker', ['docker', 'exec'])
+
     def test_local_verb_with_home_does_not_forward(self):
         with mock.patch.object(cli.field, 'show', return_value=0) as show:
             _, fwd, _ = self.run_main(['show'], FakeRobot())
@@ -144,6 +192,20 @@ class Argv(unittest.TestCase):
         self.assertEqual(argv[:3], ['docker', 'exec', '-i'])
         self.assertIn('ASTRO_ROBOT=boat', argv)
         self.assertEqual(argv[-4:], ['dev1', 'bash', '-c', 'ASTRO_HERE=1 ASTRO_ROBOT=boat astro status'])
+
+    def test_into_the_dev_container_keeps_each_word_and_the_directory(self):
+        with mock.patch.object(config, 'dev_container', return_value='abc123'), \
+                mock.patch.object(remote, 'container_cwd', return_value='/ws/src'):
+            argv, code = remote.into_container(['mark', "it's up"], {'ASTRO_ROBOT': 'boat'}, tty=True)
+        self.assertEqual((code, argv[:3]), (0, ['docker', 'exec', '-it']))
+        self.assertEqual(argv[3:5], ['-w', '/ws/src'])
+        self.assertIn('ASTRO_ROBOT=boat', argv)
+        self.assertEqual(argv[argv.index('abc123'):], ['abc123', 'bash', '-c', 'exec astro "$@"', 'astro', 'mark',
+                                                       "it's up"])
+        with mock.patch.object(config, 'dev_container', return_value=''), \
+                mock.patch('sys.stderr', new=io.StringIO()) as err:
+            self.assertEqual(remote.into_container(['log'], {}), (None, 1))
+        self.assertIn('astro start', err.getvalue())
 
     def test_unknown_home_is_an_error(self):
         with self.assertRaises(config.Error):
@@ -296,3 +358,18 @@ class HereWords(unittest.TestCase):
             with mock.patch.object(remote, 'ssh_command', return_value=['ssh', 'other']) as ssh:
                 self.assertEqual(remote.words(robot, 'other', spec, 'astro status')[0], ['ssh', 'other'])
                 ssh.assert_called_once()
+
+    def test_a_host_placed_stack_on_a_local_robot_execs_into_its_container(self):
+        """astro up/down/logs stay on a host without ROS; the sim's stacks still reach its own container."""
+        robot = mock.Mock(astro={}, env=lambda: {'ROS_DOMAIN_ID': '101'})
+        robot.name = 'sim'
+        robot.hosts.return_value = {'localhost': {'ssh': False, 'container': 'sim_up_ros', 'address': '127.0.0.1',
+                                                  'user': '', 'via': '', 'roles': []}}
+        with mock.patch.object(remote, 'in_container', return_value=False), \
+                mock.patch.object(stacks.subprocess, 'run',
+                                  return_value=stacks.subprocess.CompletedProcess([], 0, 'astro-ok\n', '')) as run:
+            stacks.run_on(robot, mock.Mock(host='localhost'), 'echo astro-ok')
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[:2], ['docker', 'exec'])
+        self.assertEqual(argv[argv.index('sim_up_ros'):], ['sim_up_ros', 'bash', '-c', 'echo astro-ok'])
+        self.assertNotIn('ssh', argv)

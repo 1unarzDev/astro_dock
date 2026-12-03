@@ -8,6 +8,7 @@ container with ROS) right here."""
 import contextlib
 import datetime
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -348,6 +349,74 @@ def on(here, name, cmd):
     return subprocess.call(ssh_command(robot, host, spec, cmd, tty))
 
 
+def wake(root=config.WS, run=subprocess.call, who='astro'):
+    """(this checkout's running dev container or '', exit code): a stopped one is started as it is (docker
+    start, said in one line by WHO), never rebuilt; '' when there is none at all."""
+    container = config.dev_container(root)
+    stopped = '' if container else config.dev_container(root, stopped=True)
+    if stopped:
+        print(f'{who}: starting the stopped dev container as it is (docker start {stopped})', file=sys.stderr)
+        code = run(['docker', 'start', stopped])
+        if code:
+            return '', code
+        container = config.dev_container(root)
+        if not container:
+            raise config.Error(f'the dev container {stopped} did not start (docker logs {stopped} says why)')
+    return container, 0
+
+
+def container_cwd(container, cwd):
+    """CWD as CONTAINER sees it, through the mount holding it (one mounted at the same path first), or ''
+    when no mount holds it."""
+    run = subprocess.run(['docker', 'inspect', '--format', '{{json .Mounts}}', container],
+                         capture_output=True, text=True)
+    try:
+        mounts = json.loads(run.stdout) or []
+    except ValueError:
+        return ''
+    best = None
+    for mount in mounts:
+        source, target = mount.get('Source') or '', mount.get('Destination') or ''
+        try:
+            rest = Path(cwd).relative_to(source)
+        except ValueError:
+            continue
+        rank = (len(source), source == target)
+        if best is None or rank > best[0]:
+            best = (rank, str(Path(target) / rest) if str(rest) != '.' else target)
+    return best[1] if best else ''
+
+
+def into_container(args, env, tty=None, root=config.WS, run=subprocess.call):
+    """(argv, exit code) running `astro ARGS` in this checkout's dev container (wake starts a stopped one),
+    in the same directory when it is mounted there, with ENV's variables; argv is None with a one-line hint
+    when this computer has no dev container."""
+    container, code = wake(root, run)
+    if code:
+        return None, code
+    if not container:
+        print('astro: this computer has no ROS and no dev container to run it in; create one with astro start '
+              '(first time: ./setup.linux.sh)', file=sys.stderr)
+        return None, 1
+    # argv, never a joined string: the container's bash (its BASH_ENV gives the robot's ROS) runs astro "$@"
+    return container_words(container, ['bash', '-c', 'exec astro "$@"', 'astro', *args], env, tty), 0
+
+
+def container_words(container, argv, env, tty=None):
+    """docker exec words running ARGV in CONTAINER in this directory (when mounted there), with ENV's variables
+    and this computer's clock; -it on a terminal."""
+    tty = _tty() if tty is None else tty
+    words = ['docker', 'exec', '-it' if tty else '-i']
+    workdir = container_cwd(container, os.getcwd())
+    if workdir:
+        words += ['-w', workdir]
+    if log.posix_tz():
+        words += ['-e', f'TZ={log.posix_tz()}']      # one clock: the container keeps the host's
+    for key, value in env.items():
+        words += ['-e', f'{key}={value}']
+    return words + [container, *argv]
+
+
 def start(root=config.WS, run=subprocess.call, robot=None):
     """`astro start`: a shell in this checkout's dev container, in this terminal with the robot's environment
     (as `astro on` gives one). A running container opens as it is and a stopped one is started as it is
@@ -358,16 +427,9 @@ def start(root=config.WS, run=subprocess.call, robot=None):
     if in_container():
         print('astro start: already inside a container (astro on HOST opens one of the robot\'s)')
         return 0
-    container = config.dev_container(root)
-    stopped = '' if container else config.dev_container(root, stopped=True)
-    if stopped:
-        print(f'astro start: starting the stopped dev container as it is (docker start {stopped})')
-        code = run(['docker', 'start', stopped])
-        if code:
-            return code
-        container = config.dev_container(root)
-        if not container:
-            raise config.Error(f'the dev container {stopped} did not start (docker logs {stopped} says why)')
+    container, code = wake(root, run, 'astro start')
+    if code:
+        return code
     if not container:
         dev = Path(root) / '.devcontainer'
         print('astro start: no dev container yet; prebuild.sh writes its settings from the robot profile first')

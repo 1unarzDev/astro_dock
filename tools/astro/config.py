@@ -21,7 +21,8 @@ holds no content:
       sim_time: false                   # optional: astro's runs follow /clock (use_sim_time; ASTRO_SIM_TIME=1)
       stacks: {NAME: {host, run, ready, needs, default, with}}   # optional: astro up/down/status (stacks.py)
       field: {repo: OWNER/NAME, url: GIT_URL, dir: PATH, auto: true}  # optional: check/issue/sync/show (field.py)
-      help: [PATH]                      # optional: more help.yaml files (~, ${VAR:-default}), each its own group
+      help: [PATH]                      # optional: more help.yaml files (~, ${VAR:-default}), each its own group;
+                                        # {file: PATH, place: host} gives its commands a place (help.py)
       bundle_next: 'TEXT {bundle}'      # optional: printed after `astro bundle`, {bundle} = the file
       test_needs: [NAME]                # optional: stacks `astro test` starts first when down; a test's own
                                         # `needs` in the tests file replaces it for that test
