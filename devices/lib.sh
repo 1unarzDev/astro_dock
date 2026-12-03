@@ -68,10 +68,11 @@ hw_secrets() {
 # ~/.config/astro/profiles.env; set variables win) names it: ASTRO_PROFILES, a directory you keep up to
 # date, or ASTRO_PROFILES_URL, a git repository hw.sh checks out at HW_ROOT/profiles (gitignored) at
 # ASTRO_PROFILES_REF (a commit, tag or branch; default main). Neither: generic mode. Only those three keys
-# load: the file is not private, unlike the secrets file.
+# load: the file is not private, unlike the secrets file. One reader for hw.sh and astro: profile.py source.
 hw_profiles_config() {
-    HW_PROFILES_CONFIG=${ASTRO_PROFILES_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/astro/profiles.env}
-    hw_load_env "$HW_PROFILES_CONFIG" ASTRO_PROFILES ASTRO_PROFILES_URL ASTRO_PROFILES_REF
+    local out
+    out=$(python3 -I "$HW_ROOT/devices/profile.py" source) || exit 1
+    eval "$out"
 }
 
 # hw_url_shown URL: URL without its user[:token]@, for messages.
@@ -120,33 +121,29 @@ hw_profiles_sync() {
     info "profiles $dir: $(hw_url_shown "$ASTRO_PROFILES_URL") at ${ASTRO_PROFILES_REF:-main} (${commit:0:7})" >&2
 }
 
-# hw_profiles_root: ASTRO_PROFILES > HW_ROOT/profiles once it holds a profile > empty (generic mode).
+# hw_profiles_root: ASTRO_PROFILES > HW_ROOT/profiles once it holds a profile > empty (generic mode); as astro
+# finds it (profile.py root).
 hw_profiles_root() {
-    if [[ -n ${ASTRO_PROFILES:-} ]]; then
-        [[ -d $ASTRO_PROFILES ]] || die "ASTRO_PROFILES=$ASTRO_PROFILES is not a directory"
-        printf '%s\n' "$ASTRO_PROFILES"
-    elif compgen -G "$HW_ROOT/profiles/*/profile.yaml" >/dev/null; then
-        printf '%s\n' "$HW_ROOT/profiles"
-    fi
-    return 0
+    ASTRO_PROFILES=${ASTRO_PROFILES:-} python3 -I "$HW_ROOT/devices/profile.py" root "$HW_ROOT" || exit 1
 }
 
 # hw_init: layers environment > secrets file > the profile chain (devices/profile.py). Every profile of
 # the root loads and is checked; resolution picks this machine's host (--host/ASTRO_HOST, else hostname or
-# a permanent MAC in a registry's STATIC_LEASES) and vessel (--vessel/ASTRO_VESSEL, else the host's). A host
+# a permanent MAC in a registry's STATIC_LEASES) and robot (--robot/ASTRO_ROBOT, else its old name
+# --vessel/ASTRO_VESSEL, else the host's). A host
 # with the operator role, an unlisted --host NAME, or an unlisted machine with an address on exactly one
 # vessel's LAN_SUBNET is a control station (HW_SELF_MEMBER, the fleet's station member; HW_SELF_ROLES);
 # a boat computer never is.
 # ASTRO_PROFILE_DIR (a directory) is for tests.
 # Sets HW_PROFILE (the vessel's directory, else the fleet's), HW_PROFILE_CHAIN, HW_PROFILE_KINDS,
-# HW_SCOPE_ERROR (non-empty without a vessel), ASTRO_HOST, ASTRO_VESSEL, ASTRO_NETWORK_ENV,
+# HW_SCOPE_ERROR (non-empty without a robot), ASTRO_HOST, ASTRO_ROBOT (and ASTRO_VESSEL), ASTRO_NETWORK_ENV,
 # ASTRO_REGISTRY (absolute, or empty) and TETHER_MAP (the chain's pins.yaml layers, for tether). Without a profile root (generic mode) HW_PROFILES_ROOT is empty.
 hw_init() {
     local out
     hw_secrets
     hw_profiles_config
     HW_PROFILES_ROOT='' HW_SCOPE_ERROR='' HW_PROFILE_KINDS='' HW_PROFILE_CHAIN=''
-    export ASTRO_HOST=${ASTRO_HOST:-} ASTRO_VESSEL=${ASTRO_VESSEL:-}
+    export ASTRO_HOST=${ASTRO_HOST:-} ASTRO_ROBOT=${ASTRO_ROBOT:-} ASTRO_VESSEL=${ASTRO_VESSEL:-}
     if [[ -n ${ASTRO_PROFILE_DIR:-} ]]; then
         HW_PROFILE=$ASTRO_PROFILE_DIR HW_PROFILES_ROOT=$(dirname -- "$ASTRO_PROFILE_DIR")
         out=$(python3 -I "$HW_ROOT/devices/profile.py" meta "$HW_PROFILE") || exit 1
@@ -161,14 +158,14 @@ hw_init() {
             warn "profiles/ is not at ASTRO_PROFILES_REF=${ASTRO_PROFILES_REF:-main} ($HW_PROFILES_CONFIG): run $HW_PROGRAM profile sync"
         fi
     fi
-    HW_PROFILES_ROOT=$(hw_profiles_root)
+    HW_PROFILES_ROOT=$(hw_profiles_root) || exit 1
     if [[ -z $HW_PROFILES_ROOT ]]; then
         HW_SCOPE_ERROR="No profiles (generic mode): $HW_PROGRAM profile sync URL [REF], or ASTRO_PROFILES=DIR"
         ASTRO_NETWORK_ENV=${ASTRO_NETWORK_ENV:-} ASTRO_REGISTRY=${ASTRO_REGISTRY:-} TETHER_MAP=${TETHER_MAP:-}
     else
         out=$(python3 -I "$HW_ROOT/devices/profile.py" resolve "$HW_PROFILES_ROOT") || exit 1
         eval "$out"
-        export ASTRO_HOST ASTRO_VESSEL
+        export ASTRO_HOST ASTRO_ROBOT ASTRO_VESSEL
     fi
     # An empty ASTRO_NETWORK_ENV would read as "resolved, no network" to the consumers: never exported.
     [[ -n $ASTRO_NETWORK_ENV ]] || export -n ASTRO_NETWORK_ENV

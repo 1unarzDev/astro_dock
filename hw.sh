@@ -128,10 +128,12 @@ secrets_check() {
 
 need_scope() { [[ -z $HW_SCOPE_ERROR ]] || die "$HW_SCOPE_ERROR"; }
 
-# Global flags: --vessel V, --host H.
+# Global flags: --robot R (--vessel, its old name), --host H.
 while (($#)); do
     case $1 in
-        --vessel) [[ -n ${2:-} ]] || die "--vessel requires a name"; ASTRO_VESSEL=$2; unset ASTRO_PROFILE_DIR; shift 2 ;;
+        --robot) [[ -n ${2:-} ]] || die "--robot requires a name"; ASTRO_ROBOT=$2; unset ASTRO_PROFILE_DIR; shift 2 ;;
+        --vessel) [[ -n ${2:-} ]] || die "--vessel requires a name"; ASTRO_VESSEL=$2; unset ASTRO_ROBOT ASTRO_PROFILE_DIR
+                  shift 2 ;;    # the old name of --robot
         --host) [[ -n ${2:-} ]] || die "--host requires a name"; ASTRO_HOST=$2; shift 2 ;;
         *) break ;;
     esac

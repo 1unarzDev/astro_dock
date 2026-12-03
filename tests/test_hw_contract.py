@@ -102,10 +102,10 @@ class Contract(unittest.TestCase):
         run = subprocess.run(['bash', str(ROOT / 'hw.sh'), 'env'], capture_output=True, text=True,
                              env={**env, 'ASTRO_VESSEL': 'nonexistent'})
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn('not a vessel', run.stderr)
+        self.assertIn('not a robot', run.stderr)
         run = subprocess.run(['bash', str(ROOT / 'hw.sh'), 'env', 'ROUTER_IP'], capture_output=True, text=True, env=env)
         self.assertNotEqual(run.returncode, 0)                          # no match and no --vessel
-        self.assertIn('pass --vessel', run.stderr)
+        self.assertIn('pass --robot', run.stderr)
         run = subprocess.run(['bash', str(ROOT / 'hw.sh'), '--vessel', 'a', 'env', 'ROUTER_IP'],
                              capture_output=True, text=True, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)

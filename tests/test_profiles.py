@@ -104,7 +104,7 @@ class Profiles(unittest.TestCase):
                 self.assertTrue(me['vessel'].startswith('none'))
                 run = self.hw('env', **extra)
                 self.assertNotEqual(run.returncode, 0)
-                self.assertIn('pass --vessel', run.stderr)
+                self.assertIn('pass --robot', run.stderr)
         self.nic('enp1s0', '02:aa:00:00:00:02')                                 # a-cam's MAC: the host, no station
         me = self.whoami(hostname='devcontainer', HW_ADDRS='10.0.1.57/24')
         self.assertTrue(me['host'].startswith('a-cam (MAC'))
@@ -117,7 +117,7 @@ class Profiles(unittest.TestCase):
         env = self.root / 'b/network.env'
         env.write_text(env.read_text().replace('10.0.2.0/24', '10.0.1.0/24'))
         me = self.whoami(HW_ADDRS='10.0.1.57/24')
-        self.assertIn('on the boat LAN of several vessels (a b): pass --vessel', me['host'])
+        self.assertIn('on the LAN of several robots (a b): pass --robot', me['host'])
         self.assertNotIn('station', me)
         self.assertTrue(me['vessel'].startswith('none'))
         me = self.whoami('--vessel', 'b', HW_ADDRS='10.0.1.57/24')
@@ -147,7 +147,7 @@ class Profiles(unittest.TestCase):
         self.assertTrue(self.whoami(ASTRO_HOST='b-pc')['vessel'].startswith('b '))
         self.assertTrue(self.whoami('--vessel', 'b', hostname='op')['vessel'].startswith('b (--vessel'))
         self.assertTrue(self.whoami(ASTRO_VESSEL='b')['vessel'].startswith('b '))
-        for args, error in ((('--vessel', 's'), 'not a vessel'), (('--vessel', 'fleet'), 'not a vessel')):
+        for args, error in ((('--vessel', 's'), 'not a robot'), (('--vessel', 'fleet'), 'not a robot')):
             run = self.hw(*args, 'whoami')
             self.assertNotEqual(run.returncode, 0)
             self.assertIn(error, run.stderr)
@@ -160,7 +160,7 @@ class Profiles(unittest.TestCase):
         for args in (('env',), ('thing', 'status')):
             run = self.hw(*args)
             self.assertNotEqual(run.returncode, 0)
-            for text in ('hostname innovation', '02:00:00:00:00:99', 'a:vessel b:vessel s:station', 'pass --vessel'):
+            for text in ('hostname innovation', '02:00:00:00:00:99', 'a:vessel b:vessel s:station', 'pass --robot'):
                 self.assertIn(text, run.stderr)
         run = self.hw('--vessel', 'a', 'thing', 'status', 'x')
         self.assertEqual(run.stdout, 'status 10.0.1.1 x\n', run.stderr)
@@ -176,7 +176,7 @@ class Profiles(unittest.TestCase):
             f.write('  op: {roles: [operator]}\n')
         run = self.hw('whoami', hostname='op')
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn('op is on vessels a b; pass --vessel', run.stderr)
+        self.assertIn('op is on robots a b; pass --robot', run.stderr)
         me = self.whoami('--vessel', 'b', hostname='op')
         self.assertTrue(me['vessel'].startswith('b '))
         self.assertEqual(me['station'], 's')

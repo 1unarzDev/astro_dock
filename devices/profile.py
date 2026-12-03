@@ -59,13 +59,15 @@ except ImportError:
     try:
         import yaml
     except ImportError:
-        sys.exit('profile.py: PyYAML is missing, so the device profiles cannot load '
-                 '(install it: python3 -m pip install --user pyyaml).')
+        yaml = None          # `source` needs none; every other command says so (main)
+NO_YAML = ('profile.py: PyYAML is missing, so the device profiles cannot load '
+           '(install it: python3 -m pip install --user pyyaml).')
 
 KEY = re.compile(r'\$([A-Z][A-Z0-9_]*)')
 NAME = re.compile(r'[a-z0-9][a-z0-9_-]*')
 META = ('extends', 'kind', 'network_env', 'registry')
-KINDS = ('vessel', 'station')
+ROBOT_KINDS = ('robot', 'vessel')                       # vessel: the old name of robot
+KINDS = (*ROBOT_KINDS, 'station')
 NOT_KINDS = ('profile', 'topology')
 IGNORED_HOSTNAMES = ('local', 'localhost')    # placeholders; prebuild names a dev container after its host
 VIRTUAL = re.compile(r'(lo|docker.*|veth.*|br-.*)$')
@@ -84,7 +86,7 @@ class Map(dict):
 
 # libyaml's parser where PyYAML has it: the same documents, several times faster (a loaded robot computer
 # took seconds per astro command in the pure-Python one).
-SAFE = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+SAFE = getattr(yaml, 'CSafeLoader', yaml.SafeLoader) if yaml else object
 
 
 class Loader(SAFE):
@@ -102,7 +104,8 @@ class Loader(SAFE):
         return out
 
 
-Loader.add_constructor('tag:yaml.org,2002:map', Loader.map)
+if yaml:
+    Loader.add_constructor('tag:yaml.org,2002:map', Loader.map)
 
 
 def load(path):
@@ -419,7 +422,7 @@ class Root:
             if len(linked) != 1:
                 raise Error(f'this machine is a control station, but the fleet has several station members '
                             f'({" ".join(stations)}) and no single one is linked to '
-                            f'{vessel or "a vessel (none resolved; pass --vessel)"} in {self.fleet}/topology.yaml')
+                            f'{vessel or "a robot (none resolved; pass --robot)"} in {self.fleet}/topology.yaml')
             stations = linked
         return stations[0] if stations else ''
 
@@ -473,8 +476,55 @@ def boat_lan(root, vessels, addrs):
     return out
 
 
+SOURCE_KEYS = ('ASTRO_PROFILES', 'ASTRO_PROFILES_URL', 'ASTRO_PROFILES_REF')
+
+
+def source(env=None):
+    """The profile set's source, the one reading of it (hw.sh and astro): {HW_PROFILES_CONFIG: the file,
+    KEY: value} for the SOURCE_KEYS the file sets (ASTRO_PROFILES_CONFIG, default ~/.config/astro/profiles.env;
+    KEY=value lines, quotes and CRLF stripped). A variable already set in ENV, even empty, wins."""
+    env = os.environ if env is None else env
+    conf = env.get('ASTRO_PROFILES_CONFIG') or str(
+        Path(env.get('XDG_CONFIG_HOME') or Path(env.get('HOME') or Path.home()) / '.config') / 'astro/profiles.env')
+    out = {'HW_PROFILES_CONFIG': conf}
+    try:
+        lines = Path(conf).read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, sep, value = line.rstrip('\r').partition('=')
+        if sep and key in SOURCE_KEYS and key not in env:
+            match = re.fullmatch(r'"(.*)"|\'(.*)\'', value)
+            out[key] = next(g for g in match.groups() if g is not None) if match else value
+    return out
+
+
+def profiles_root(ws, env=None):
+    """The profile set: ASTRO_PROFILES (a directory), else WS/profiles once it holds a profile, else None
+    (generic mode)."""
+    env = os.environ if env is None else env
+    found = source(env)
+    root = env.get('ASTRO_PROFILES', found.get('ASTRO_PROFILES', ''))
+    if root:
+        if not Path(root).expanduser().is_dir():
+            raise Error(f'ASTRO_PROFILES={root} is not a directory')
+        return Path(root).expanduser()
+    local = Path(ws) / 'profiles'
+    return local if any(local.glob('*/profile.yaml')) else None
+
+
+def selected(env=None):
+    """(robot name, how it was chosen) from the environment: ASTRO_ROBOT, else ASTRO_VESSEL (its old name);
+    ('', '') when neither names one."""
+    env = os.environ if env is None else env
+    for var, how in (('ASTRO_ROBOT', '--robot/ASTRO_ROBOT'), ('ASTRO_VESSEL', '--vessel/ASTRO_VESSEL')):
+        if env.get(var):
+            return env[var], how
+    return '', ''
+
+
 def resolve(root_path):
-    """Inputs (environment): ASTRO_HOST, ASTRO_VESSEL (overrides); HW_HOSTNAME, HW_SYSFS_NET, HW_ADDRS and
+    """Inputs (environment): ASTRO_HOST, ASTRO_ROBOT (ASTRO_VESSEL, its old name) (overrides); HW_HOSTNAME, HW_SYSFS_NET, HW_ADDRS and
     HW_DT_MODEL (tests: the hostname, /sys/class/net, the IPv4 addresses, /proc/device-tree/model).
 
     Host: --host, else the registry host named like the hostname or whose STATIC_LEASES MAC is a local
@@ -489,7 +539,7 @@ def resolve(root_path):
     hostname = os.environ.get('HW_HOSTNAME') or socket.gethostname().split('.')[0]
     macs = local_macs(os.environ.get('HW_SYSFS_NET', '/sys/class/net'))
     addrs = local_addrs()
-    vessels = [n for n, k in root.members.items() if k == 'vessel']
+    vessels = [n for n, k in root.members.items() if k in ROBOT_KINDS]
     owners = {}                                                  # host -> members listing it
     for member, listed in root.hosts.items():
         for host in listed:
@@ -515,9 +565,9 @@ def resolve(root_path):
             if any(str(a) == address for a in addrs):
                 boat.append(f'address {address} belongs to {name}')
     boat = list(dict.fromkeys(boat))
-    vessel = os.environ.get('ASTRO_VESSEL', '')
-    if vessel and root.members.get(vessel) != 'vessel':
-        raise Error(f'ASTRO_VESSEL/--vessel {vessel}: not a vessel (vessels: {" ".join(vessels)})')
+    vessel, chosen = selected()
+    if vessel and root.members.get(vessel) not in ROBOT_KINDS:
+        raise Error(f'{chosen} {vessel}: not a robot (robots: {" ".join(vessels)})')
     lan = [] if boat else boat_lan(root, [vessel] if vessel else vessels, addrs)
     lan_vessels = sorted({v for v, _, _ in lan})
 
@@ -553,30 +603,30 @@ def resolve(root_path):
         if boat:
             how += f'; a boat computer ({"; ".join(boat)}), never a control station'
         elif len(lan_vessels) > 1:
-            how += f'; on the boat LAN of several vessels ({" ".join(lan_vessels)}): pass --vessel'
+            how += f'; on the LAN of several robots ({" ".join(lan_vessels)}): pass --robot'
     roles = ['operator'] if generic else root.roles(host)
     out.update(ASTRO_HOST=host, HW_SELF_HOW=how, HW_SELF_ROLES=' '.join(roles))
 
     scope_how, scope_error = '', ''
     if vessel:
-        scope_how = '--vessel/ASTRO_VESSEL'
+        scope_how = chosen
     elif host:
-        listed = [m for m in owners.get(host, []) if root.members.get(m) == 'vessel']
+        listed = [m for m in owners.get(host, []) if root.members.get(m) in ROBOT_KINDS]
         on_lan = [v for v in listed if v in lan_vessels] if len(listed) > 1 else []
         if len(on_lan) == 1:                                    # a host of several vessels, on one's LAN
             vessel, scope_how = on_lan[0], f'registry of {on_lan[0]} lists {host}; on its boat LAN'
         elif len(listed) > 1:
-            raise Error(f'{host} is on vessels {" ".join(listed)}; pass --vessel')
+            raise Error(f'{host} is on robots {" ".join(listed)}; pass --robot')
         elif listed:
             vessel, scope_how = listed[0], f'registry of {listed[0]} lists {host}'
         elif generic and len(lan_vessels) == 1:
             _, address, subnet = lan[0]
             vessel, scope_how = lan_vessels[0], f'boat LAN {address} in {subnet}'
     if not vessel:
-        scope_error = f'No vessel for this machine ({checked}; members: {out["HW_MEMBERS"]}); pass --vessel'
+        scope_error = f'No robot for this machine ({checked}; members: {out["HW_MEMBERS"]}); pass --robot'
     out['HW_SELF_MEMBER'] = root.station(vessel) if 'operator' in roles and not boat else ''
     dirs, meta = root.chains[vessel or root.fleet]
-    out.update(ASTRO_VESSEL=vessel, HW_SCOPE_HOW=scope_how, HW_SCOPE_ERROR=scope_error,
+    out.update(ASTRO_ROBOT=vessel, ASTRO_VESSEL=vessel, HW_SCOPE_HOW=scope_how, HW_SCOPE_ERROR=scope_error,
                HW_PROFILE=str(dirs[-1]), HW_PROFILE_CHAIN=' '.join(d.name for d in dirs),
                HW_PROFILE_KINDS=' '.join(kinds(dirs)))
     lines = ['%s=%s' % (k, shlex.quote(v)) for k, v in out.items()]
@@ -594,6 +644,16 @@ def pin_map(dirs):
 
 
 def main(command, *args):
+    if command == 'source':                  # hw_profiles_config: assignments; a variable set in bash wins
+        for key, value in source().items():
+            guard = '' if key == 'HW_PROFILES_CONFIG' else f'[[ -v {key} ]] || '
+            print(f'{guard}{key}={shlex.quote(value)}')
+        return
+    if command == 'root':
+        print(profiles_root(args[0]) or '')
+        return
+    if yaml is None:
+        sys.exit(NO_YAML)
     if command == 'resolve':
         print('\n'.join(resolve(args[0])))
     elif command == 'meta':

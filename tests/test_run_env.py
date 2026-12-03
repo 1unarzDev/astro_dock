@@ -168,7 +168,7 @@ class RunEnvTest(unittest.TestCase):
             # No vessel (an operator laptop off the LAN, or --host without a vessel): 0, said, and the override wins.
             self.assertEqual(domain({}), '0')
             self.assertIsNone(config('ASTRO_VESSEL'))
-            self.assertIn('WARNING: This host resolves no vessel (see ./hw.sh whoami): [ERROR] No vessel for this machine', warnings[-1])
+            self.assertIn('WARNING: This host resolves no vessel (see ./hw.sh whoami): [ERROR] No robot for this machine', warnings[-1])
             self.assertIn('ASTRO_ROS_DOMAIN_ID', warnings[-1])
             self.assertIn('ASTRO_VESSEL', warnings[-1])
             self.assertEqual(domain({}, ASTRO_ROS_DOMAIN_ID='5'), '5')
