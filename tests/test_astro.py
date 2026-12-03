@@ -828,6 +828,37 @@ class Stacks(unittest.TestCase):
             self.assertEqual(stacks.up(robot, '/d', ['sensors'], []), 0)
         self.assertEqual(out.getvalue(), 'sensors already running (started outside astro); using it\n')
         run_on.assert_not_called()
+        section = {'stacks': dict(self.SECTION['stacks'], drive=dict(self.SECTION['stacks']['drive'],
+                                                                     stop='pkill -f {name}@{host}'))}
+        robot, out = mock.Mock(astro=section), io.StringIO()   # --with restarts it when it has a stop: line
+        drive = iter([('external', hand, [])] * 2 + [('down', {}, [])])
+        with mock.patch.object(stacks, 'outside', side_effect=lambda v, s: next(drive) if s.name == 'drive'
+                               else ('external', hand, [])), \
+                mock.patch.object(stacks, 'run_on', return_value=(0, ['astro-stack started'])) as run_on, \
+                mock.patch.object(stacks, 'host_of', return_value='h'), mock.patch.object(stacks, 'clean_shm'), \
+                mock.patch.object(stacks, 'probe', return_value={'/odom': 9.0}), \
+                mock.patch.object(stacks.time, 'sleep'), \
+                mock.patch.object(stacks.clock, 'guard', return_value=True), \
+                mock.patch.object(stacks.log, 'write'), contextlib.redirect_stdout(out):
+            self.assertEqual(stacks.up(robot, '/d', ['drive'], ['controller']), 0)
+        self.assertEqual(out.getvalue().splitlines()[:2],
+                         ['sensors already running (started outside astro); using it',
+                          'drive runs outside astro: restarting it with controller'])
+        self.assertEqual(run_on.call_args_list[0].args[2], 'pkill -f drive@computer')
+        self.assertIn('controller:=true', run_on.call_args_list[1].args[2])
+        robot, out = mock.Mock(astro=self.SECTION), io.StringIO()   # astro's own copy without it: the same
+        with mock.patch.object(stacks, 'outside', side_effect=lambda v, s: ('up', hand, []) if s.name == 'drive'
+                               else ('external', hand, [])), \
+                mock.patch.object(stacks, 'states_of', return_value={'drive': (True, {})}), \
+                mock.patch.object(stacks, 'run_on', return_value=(0, ['astro-stack started'])) as run_on, \
+                mock.patch.object(stacks, 'host_of', return_value='h'), mock.patch.object(stacks, 'clean_shm'), \
+                mock.patch.object(stacks, 'probe', return_value={'/odom': 9.0}), \
+                mock.patch.object(stacks.clock, 'guard', return_value=True), \
+                mock.patch.object(stacks.log, 'write'), contextlib.redirect_stdout(out):
+            self.assertEqual(stacks.up(robot, '/d', ['drive'], ['controller']), 0)
+        self.assertIn('drive runs without controller: restarting it with controller', out.getvalue().splitlines())
+        self.assertIn('kill -INT', run_on.call_args_list[0].args[2])
+        self.assertIn('controller:=true', run_on.call_args_list[1].args[2])
 
     def test_status_asks_each_host_once_all_hosts_at_once(self):
         import threading
@@ -1096,6 +1127,33 @@ class Stacks(unittest.TestCase):
                 out = subprocess.run(['bash', '-c', script.replace('{d}', tmp)], capture_output=True, text=True).stdout
             self.assertEqual(out.split()[-1], '2')
             self.assertEqual(sorted(os.listdir(tmp)), ['fastrtps_held', 'other'])
+
+    def test_a_stacks_file_gives_the_stacks_and_the_profile_changes_them(self):
+        from astro import stacks
+        team = {'run': 'bring {name} on {host}', 'stacks': {
+            'sensors': {'host': ['computer', 'camera'], 'launch': 'theirs',
+                        'ready': {'computer': ['/fcu'], 'camera': ['/points']}},
+            'loc': {'host': 'computer', 'needs': ['sensors'], 'ready': ['/odom']},
+            'percept': {'host': 'camera', 'needs': ['sensors', 'loc'], 'run': 'ros2 run p percept'},
+            'nav': {'host': 'computer', 'needs': ['loc', 'percept'], 'default': False}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'layers.yaml')
+            path.write_text(yaml.safe_dump(team, sort_keys=False))
+            section = {'stacks_file': str(path), 'stacks': {'loc': {'run': None}, 'mission': {'host': 'computer'}}}
+            found = stacks.parse(section)
+        self.assertEqual(list(found), ['sensors@computer', 'sensors@camera', 'loc', 'percept', 'nav', 'mission'])
+        self.assertEqual((found['sensors@camera'].run, found['sensors@camera'].ready), ('bring sensors on camera', ['/points']))
+        self.assertEqual((found['loc'].run, found['loc'].ready), ('', ['/odom']))     # the profile's run: null wins
+        self.assertEqual(found['percept'].run, 'ros2 run p percept')
+        # a need of a stack on several hosts is its share on the same host
+        self.assertEqual(found['loc'].needs, ['sensors@computer'])
+        self.assertEqual(found['percept'].needs, ['sensors@camera', 'loc'])
+        self.assertEqual([s.name for s in stacks.select(found, ['sensors'])], ['sensors@computer', 'sensors@camera'])
+        self.assertEqual([s.name for s in stacks.select(found, ['nav'])],
+                         ['sensors@computer', 'loc', 'sensors@camera', 'percept', 'nav'])
+        up = {'sensors@camera': (True, {}), 'sensors@computer': (False, {})}
+        self.assertEqual(stacks.plan(found, ['percept'], ['sensors'], up)[:2],
+                         ([('sensors@camera', '')], ['sensors@computer', 'percept']))
 
     def test_profile_errors_name_the_stack(self):
         from astro import config, stacks

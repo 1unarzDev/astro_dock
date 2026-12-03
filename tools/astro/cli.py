@@ -97,12 +97,12 @@ def header(verb, robot):
 
 def env_lines(robot):
     """`astro env R`: one export line per variable of the robot (Robot.env)."""
-    return [f'export {key}={shlex.quote(value)}' for key, value in robot.env().items()]
+    return [f'export {key}={shlex.quote(value)}' for key, value in robot.env(here=True).items()]
 
 
 def use(robot):
     """`astro use R`: a shell here with the robot's environment (its prompt says [R:D]); exit returns."""
-    env = dict(os.environ, **robot.env(), __ASTRO_NET_ROBOT=robot.name)
+    env = dict(os.environ, **robot.env(here=True), __ASTRO_NET_ROBOT=robot.name)
     domain = robot.domain()
     env['PS1'] = f'[{robot.name}:{"-" if domain is None else domain}] ' + os.environ.get('PS1', r'\u@\h:\w\$ ')
     print(f'astro use: robot {robot.name} \u00b7 domain {"-" if domain is None else domain} (exit to leave)',
@@ -345,7 +345,7 @@ def print_choices(s, kind, here):
 
 def stacks_shown(s):
     """True when astro status shows a stacks table (the robot has stacks, the caller did not show them)."""
-    return os.environ.get('ASTRO_NO_STACKS') != '1' and bool(s.robot.astro.get('stacks'))
+    return os.environ.get('ASTRO_NO_STACKS') != '1' and bool(s.robot.astro.get('stacks') or s.robot.astro.get('stacks_file'))
 
 
 def stack_lines(s):

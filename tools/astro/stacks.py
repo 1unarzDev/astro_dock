@@ -6,10 +6,20 @@ stops one. The robot profile's `astro.stacks` is an ordered map:
              with: {OPTION: 'ARGS'}}
 
 `host` is a registry host or role; `run: null` marks a stack something else starts (up only waits for its
-ready topics); `with` names extra arguments `astro up --with OPTION` appends. On its host a stack runs in
+ready topics); `with` names extra arguments `astro up --with OPTION` appends. `astro up NAME --with OPTION`
+restarts a running copy that lacks the option: astro's own with its stop, one started elsewhere with the
+stack's `stop: 'COMMAND'` (optional; without it up uses that copy as it is and says the option was not
+applied). On its host a stack runs in
 the dev container in a private tmux server (`tmux -L astro`, session NAME) when tmux is there, else under
 setsid; either way its process group is in DATA/stacks/NAME.pid (`PID EPOCH LOG`) and its output in
 DATA/DATE/stacks/NAME.log.
+
+`astro.stacks_file: PKG/FILE.yaml` (package-relative) reads the stacks from a team file instead: its `stacks:`
+map, in the same keys (others in it are its other readers'), with its `run:` the line of every stack that has
+none; `astro.stacks` then changes or adds stacks over it, key by key. A run line's {name} and {host} are the
+stack's name and host as written. A stack whose host is a list runs on each, as NAME@HOST (its `ready` may map
+each host to its topics); `astro up NAME` means all of them, and another stack's need of NAME the one on its
+own host when there is one.
 
 A stack whose own process is down but whose ready topics already have publishers was started outside astro:
 up and a command's needs use it rather than start a second copy (`astro up --force` starts one anyway), and
@@ -36,7 +46,8 @@ from .engine import log
 from .probe import DISCOVER_S, READY_S, STATUS_TIMEOUT_S, WINDOW_S   # every probe wait, in one place
 
 PROBE = Path(__file__).with_name('probe.py')
-KEYS = {'host', 'run', 'ready', 'needs', 'default', 'with'}
+KEYS = {'host', 'run', 'ready', 'needs', 'default', 'with', 'stop'}
+STOP_S = 30       # how long up waits for a stack's stop line to take its outside copy down
 USING = '{} already running (started outside astro); using it'
 
 
@@ -49,36 +60,77 @@ class Stack:
     needs: list = field(default_factory=list)
     default: bool = True
     options: dict = field(default_factory=dict)
+    group: str = ''        # the name as written: NAME of NAME@HOST, else the name
+    stop: str = ''         # how to stop a copy started outside astro (up restarts it to add --with options)
+
+    def __post_init__(self):
+        self.group = self.group or self.name
+
+
+def raw_stacks(section):
+    """(the stacks map: the stacks file's under astro.stacks, key by key; the file's run line). Keys astro does
+    not know are refused in the profile, left alone in the file (its other readers')."""
+    own = section.get('stacks') or {}
+    if not isinstance(own, dict):
+        raise config.Error('astro.stacks must be a map NAME: {host, run, ready, needs, default, with, stop}')
+    for name, spec in own.items():
+        unknown = set(spec or {}) - KEYS
+        if unknown:
+            raise config.Error(f'astro.stacks.{name}: unknown {", ".join(sorted(unknown))} (keys: {", ".join(sorted(KEYS))})')
+    if not section.get('stacks_file'):
+        return own, ''
+    path = config.find(section['stacks_file'])
+    data = config.load_yaml(path)
+    if not isinstance(data, dict) or not isinstance(data.get('stacks'), dict):
+        raise config.Error(f'{path}: no stacks: map (astro.stacks_file)')
+    merged = {str(name): {k: v for k, v in (spec or {}).items() if k in KEYS} for name, spec in data['stacks'].items()}
+    for name, spec in own.items():
+        merged[str(name)] = {**merged.get(str(name), {}), **(spec or {})}
+    return merged, str(data.get('run') or '')
 
 
 def parse(section):
-    """{name: Stack} in profile order from the astro section's `stacks` map."""
-    raw = section.get('stacks') or {}
-    if not isinstance(raw, dict):
-        raise config.Error('astro.stacks must be a map NAME: {host, run, ready, needs, default, with}')
-    out = {}
+    """{name: Stack} in profile order from the astro section's stacks (raw_stacks); a stack on several hosts is
+    one Stack per host, NAME@HOST, each with .group NAME."""
+    raw, line = raw_stacks(section)
+    out, groups = {}, {}
     for name, spec in raw.items():
-        if not isinstance(spec, dict) or not spec.get('host'):
-            raise config.Error(f'astro.stacks.{name}: needs host (a registry host or role)')
-        unknown = set(spec) - KEYS
-        if unknown:
-            raise config.Error(f'astro.stacks.{name}: unknown {", ".join(sorted(unknown))} (keys: {", ".join(sorted(KEYS))})')
-        out[str(name)] = Stack(str(name), str(spec['host']), str(spec.get('run') or ''),
-                               [str(t) for t in spec.get('ready') or []], [str(n) for n in spec.get('needs') or []],
-                               spec.get('default', True) is not False,
-                               {str(k): str(v) for k, v in (spec.get('with') or {}).items()})
+        spec = spec if isinstance(spec, dict) else {}
+        hosts = spec.get('host') if isinstance(spec.get('host'), list) else [spec.get('host')]
+        if not all(hosts) or not hosts:
+            raise config.Error(f'astro.stacks.{name}: needs host (a registry host or role, or a list)')
+        ready = spec.get('ready') or []
+        for host in map(str, hosts):
+            here = f'{name}@{host}' if len(hosts) > 1 else str(name)
+            run = str((spec['run'] if 'run' in spec else line) or '').replace('{name}', str(name)).replace('{host}', host)
+            topics = ready.get(host) or [] if isinstance(ready, dict) else ready
+            out[here] = Stack(here, host, run, [str(t) for t in topics], [str(n) for n in spec.get('needs') or []],
+                              spec.get('default', True) is not False,
+                              {str(k): str(v) for k, v in (spec.get('with') or {}).items()}, str(name),
+                              str(spec.get('stop') or '').replace('{name}', str(name)).replace('{host}', host))
+            groups.setdefault(str(name), []).append(here)
     for stack in out.values():
+        needs = []
         for need in stack.needs:
-            if need not in out:
-                raise config.Error(f'astro.stacks.{stack.name}: needs {need!r}, which is not a stack')
+            if need not in groups:
+                raise config.Error(f'astro.stacks.{stack.group}: needs {need!r}, which is not a stack')
+            local = [n for n in groups[need] if out[n].host == stack.host]
+            needs += local if len(groups[need]) > 1 and local else groups[need]
+        stack.needs = needs
     return out
+
+
+def named(stacks, name):
+    """The stacks NAME means: itself, or every NAME@HOST of a stack on several hosts ([] when none)."""
+    return [name] if name in stacks else [n for n, s in stacks.items() if s.group == name]
 
 
 def select(stacks, names=()):
     """The stacks to start, needs first, else profile order: NAMES (none: the default ones) and their needs."""
     for name in names:
-        if name not in stacks:
+        if not named(stacks, name):
             raise config.Error(f'no stack {name!r} (stacks: {", ".join(stacks) or "none in astro.stacks"})')
+    names = [n for name in names for n in named(stacks, name)]
     out, visiting = [], set()
 
     def visit(name):
@@ -356,11 +408,30 @@ def up(robot, root, names, options, force=False):
         """True when STACK is up (or used as it runs outside astro); prints its lines in one block."""
         host = host_of(robot, stack)
         how, tail, out = 'external', [], []
-        if stack.run and not force and outside(robot, stack)[0] == 'external':
+        asked = [o for o in options if o in stack.options]
+        if asked and not stack.run:
             with lock:
-                print(USING.format(stack.name))
-            log.write(root, 'stack', f'outside {stack.name}  {host}', robot.astro.get('events'), echo=False)
-            return True
+                print(f'{stack.name} is started elsewhere (run: null): --with {", ".join(asked)} not applied')
+        if stack.run and not force and outside(robot, stack)[0] == 'external':
+            if not (asked and stack.stop):
+                with lock:
+                    print(USING.format(stack.name) + (f'; --with {", ".join(asked)} not applied (it has no stop: '
+                                                      'line to restart it with)' if asked else ''))
+                log.write(root, 'stack', f'outside {stack.name}  {host}', robot.astro.get('events'), echo=False)
+                return True
+            with lock:
+                print(f'{stack.name} runs outside astro: restarting it with {", ".join(asked)}')
+            run_on(robot, stack, stack.stop, light=True)
+            deadline = time.time() + STOP_S
+            while outside(robot, stack)[0] == 'external' and time.time() < deadline:
+                time.sleep(1)
+        elif stack.run and asked:     # astro's own copy without an asked option: the same rule, stop and start
+            up_now, present = (states_of(robot, [stack], asked).get(stack.name) or (False, {}))
+            missing = [o for o in asked if not present.get(o)]
+            if up_now and missing:
+                with lock:
+                    print(f'{stack.name} runs without {", ".join(missing)}: restarting it with {", ".join(asked)}')
+                run_on(robot, stack, stop_script(stack.name, robot_data(robot)), light=True)
         with lock:                  # a host's stale files go once, before its first start
             clean = bool(stack.run) and host not in cleaned
             if clean:
@@ -427,7 +498,8 @@ def down(robot, root, names):
     stacks = parse(robot.astro)
     chosen = [s for s in (select(stacks, names) if names else stacks.values()) if s.run]
     if names:          # what needs a stopped stack goes first
-        chosen += [s for s in stacks.values() if s.run and s not in chosen and any(n in names for n in s.needs)]
+        stopped = {n for name in names for n in named(stacks, name)}
+        chosen += [s for s in stacks.values() if s.run and s not in chosen and stopped & set(s.needs)]
         chosen = [s for s in stacks.values() if s in chosen]
     for stack in reversed(chosen):
         host = host_of(robot, stack)
@@ -521,9 +593,10 @@ def table(found):
 
 def logs(robot, name, follow):
     stacks = parse(robot.astro)
-    if name not in stacks:
+    if len(named(stacks, name)) != 1:
         raise config.Error(f'no stack {name!r} (stacks: {", ".join(stacks)})')
-    stack = stacks[name]
+    stack = stacks[named(stacks, name)[0]]
+    name = stack.name
     host, spec = remote.place(robot, stack.host)
     argv, env = remote.words(robot, host, spec, logs_script(name, robot_data(robot), follow), light=True)
     try:
@@ -555,11 +628,12 @@ def plan(stacks, needs, conflicts, states):
     """(stop, start, restart, options) for a command: STOP [(name, why)] of its conflicts that are up; START
     the needed stacks (and their needs, needs first) that are down; RESTART those up without a needed
     option; OPTIONS the `with` options asked. STATES maps a stack name to (up, {option: present}), or None when its host was not reached (skipped)."""
-    stop = [(n, why) for n, why in map(split_conflict, conflicts) if n in stacks and (states.get(n) or (False,))[0]]
+    stop = [(n, why) for name, why in map(split_conflict, conflicts) for n in named(stacks, name)
+            if (states.get(n) or (False,))[0]]
     wanted = {}
     for name, options in map(split_need, needs):
-        if name in stacks:
-            wanted.setdefault(name, []).extend(o for o in options if o in stacks[name].options)
+        for n in named(stacks, name):
+            wanted.setdefault(n, []).extend(o for o in options if o in stacks[n].options)
     start, restart = [], []
     for stack in select(stacks, list(wanted)) if wanted else []:
         if not stack.run or (stack.name in states and states[stack.name] is None):
@@ -614,12 +688,13 @@ def ensure(robot, root, by, needs=(), conflicts=()):
     if not needs and not conflicts:
         return 0
     stacks = parse(robot.astro)
-    names = {split_need(w)[0] for w in needs} | {split_conflict(c)[0] for c in conflicts}
-    if not names & set(stacks):
+    names = {n for w in needs for n in named(stacks, split_need(w)[0])} \
+        | {n for c in conflicts for n in named(stacks, split_conflict(c)[0])}
+    if not names:
         return 0
     asked = sorted({o for w in needs for o in split_need(w)[1]})
-    needed = {s.name for s in select(stacks, [n for n in {split_need(w)[0] for w in needs} if n in stacks])} \
-        if any(split_need(w)[0] in stacks for w in needs) else set()
+    wanted = [n for w in needs for n in named(stacks, split_need(w)[0])]
+    needed = {s.name for s in select(stacks, wanted)} if wanted else set()
     involved = [s for s in stacks.values() if s.name in names or s.name in needed]
     stop, start, restart, options = plan(stacks, needs, conflicts, states_of(robot, involved, asked))
     for name, why in stop:

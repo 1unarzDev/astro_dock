@@ -19,7 +19,8 @@ holds no content:
       sim: CMD                          # optional (sim profiles): the world backend, `CMD up|down|status`
       instance_env: VAR                 # optional (sim profiles): the backend's instance variable (see below)
       sim_time: false                   # optional: astro's runs follow /clock (use_sim_time; ASTRO_SIM_TIME=1)
-      stacks: {NAME: {host, run, ready, needs, default, with}}   # optional: astro up/down/status (stacks.py)
+      stacks: {NAME: {host, run, ready, needs, default, with, stop}}   # optional: astro up/down/status (stacks.py)
+      stacks_file: PKG/FILE.yaml        # optional: the stacks from a team file; stacks then changes them
       field: {repo: OWNER/NAME, url: GIT_URL, dir: PATH, auto: true}  # optional: check/issue/sync/show (field.py)
       help: [PATH]                      # optional: more help.yaml files (~, ${VAR:-default}), each its own group;
                                         # {file: PATH, place: host} gives its commands a place (help.py)
@@ -246,9 +247,17 @@ class Robot:
             raise Error(f'sim instance {self.instance} is past domain 0 (instances count down from {base})')
         return int(base) - self.instance
 
-    def env(self):
+    def roles_here(self):
+        """This machine's roles on the robot: those of its registry host (a sim's loopback host is here)."""
+        from . import remote
+        me = this_host()
+        return list(dict.fromkeys(role for name, spec in self.hosts().items()
+                                  if remote.is_here(name, spec, me) for role in spec['roles']))
+
+    def env(self, here=False):
         """Every variable this robot sets: astro applies them to itself (cli.main) and to everything it starts;
-        `astro env R` prints them and `astro use R` opens a shell with them."""
+        `astro env R` prints them and `astro use R` opens a shell with them. HERE (those two): also
+        ASTRO_ROLES, this machine's roles on the robot (team launch files read it to pick this computer's share)."""
         out = {'ASTRO_ROBOT': self.name,
                'ASTRO_VESSEL': self.name}        # the old name, for tools that still read it (one release)
         if self.domain() is not None:
@@ -274,6 +283,8 @@ class Robot:
             out['ASTRO_SIM_TIME'] = '1'
         for key, value in (self.astro.get('env') or {}).items():
             out[str(key)] = os.path.expanduser(str(value))
+        if here:
+            out['ASTRO_ROLES'] = ' '.join(self.roles_here())
         return out
 
     def sim_time(self):

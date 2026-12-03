@@ -63,7 +63,7 @@ fi
 # Set ASTRO_DDS_ADDRESS to force an address. Silent at shell start; ros_net -v
 # prints the choice, and the banner shows it too.
 # The robot's environment (astro env: ASTRO_ROBOT, ROS_DOMAIN_ID, the discovery range, ASTRO_NETWORK_ENV,
-# ASTRO_REGISTRY, TETHER_MAP, the state file, the profile's astro.env), resolved once per shell tree and again when
+# ASTRO_REGISTRY, TETHER_MAP, ASTRO_ROLES, the state file, the profile's astro.env), resolved once per shell tree and again when
 # ASTRO_ROBOT names another robot than the one resolved (__ASTRO_NET_ROBOT; `astro use R` exports both). An
 # older container's pinned values belong to its ASTRO_VESSEL, the robot's old name. A run.yaml-managed shell
 # keeps the domain and discovery range its run.yaml sets explicitly (ASTRO_RUN_PINNED), else takes the
