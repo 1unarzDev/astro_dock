@@ -20,7 +20,7 @@ env key of the same name wins.
   profile.py resolve ROOT         load and check every profile, then pick this machine's host and vessel
                                   (shell assignments; see resolve() for the inputs)
   profile.py meta DIR             HW_PROFILE_CHAIN, HW_PROFILE_KINDS, and ASTRO_NETWORK_ENV /
-                                  ASTRO_REGISTRY unless already set (shell assignments)
+                                  ASTRO_REGISTRY / TETHER_MAP unless already set (shell assignments)
   profile.py kind DIR KIND ENV [REGISTRY]
                                   KIND as HW_* assignments; a set HW_* wins; $KEY reads the
                                   environment, then ENV and the role keys of REGISTRY (default: the
@@ -583,7 +583,14 @@ def resolve(root_path):
     for key, var in (('network_env', 'ASTRO_NETWORK_ENV'), ('registry', 'ASTRO_REGISTRY')):
         value = (meta[key] or '') if vessel else ''
         lines.append('[[ -n ${%s:-} ]] || %s=%s' % (var, var, shlex.quote(value)))
+    lines.append('[[ -n ${TETHER_MAP:-} ]] || TETHER_MAP=%s' % shlex.quote(pin_map(dirs) if vessel else ''))
     return lines
+
+
+def pin_map(dirs):
+    """TETHER_MAP: every chain directory's pins.yaml, root first, ':'-separated. A missing file is an empty
+    layer whose boards/ still counts, so a fleet's board files need no fleet pins.yaml."""
+    return ':'.join(str(d / 'pins.yaml') for d in dirs)
 
 
 def main(command, *args):
@@ -595,6 +602,7 @@ def main(command, *args):
         print('HW_PROFILE_KINDS=%s' % shlex.quote(' '.join(kinds(dirs))))
         for key, var in (('network_env', 'ASTRO_NETWORK_ENV'), ('registry', 'ASTRO_REGISTRY')):
             print('[[ -n ${%s:-} ]] || %s=%s' % (var, var, shlex.quote(meta[key] or '')))
+        print('[[ -n ${TETHER_MAP:-} ]] || TETHER_MAP=%s' % shlex.quote(pin_map(dirs)))
     elif command == 'kind':
         directory, kind, env_path, *registry = args
         dirs, meta = chain(directory)

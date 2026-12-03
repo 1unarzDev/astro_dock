@@ -1,0 +1,10 @@
+# Vessel a's named pins (tether; astro exports TETHER_MAP): a drive group (two ESCs and their power switch), a servo and a light.
+boards:
+  main: {type: example-board}
+pins:
+  drive_left:  {at: main/3, kind: esc}
+  drive_right: {at: main/4, kind: esc, invert: true}
+  drive_power: {at: main/5, kind: switch}
+  light:       {at: main/6, kind: switch, timeout: 2.0}
+groups:
+  drive: {pins: [drive_left, drive_right], power: drive_power}

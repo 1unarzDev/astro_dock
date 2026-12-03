@@ -237,16 +237,19 @@ class RunEnvTest(unittest.TestCase):
                     self.assertEqual(values.get('ASTRO_RUN_MANAGED'), '1' if managed else None)
                     self.assertEqual(values['ASTRO_REGISTRY'], WS + '/profiles/a/devices.yaml')
                     self.assertEqual(values['ASTRO_NETWORK_ENV'], WS + '/profiles/a/network.env')
+                    self.assertEqual(values['TETHER_MAP'], f'{WS}/profiles/fleet/pins.yaml:{WS}/profiles/a/pins.yaml')
                     self.assertEqual(registry_hosts(values), sorted(hosts) + ['1'])
             # A managed shell (ASTRO_RUN_MANAGED: ros_net returns at once) exports them too.
             shell = subprocess.run(
                 ['env', '-i', 'PATH=/usr/bin:/bin', f'HOME={root}', f'ROS_WS={root}', 'ASTRO_RUN_MANAGED=1',
                  'ASTRO_BANNER=0', *(f'{k}={env[k]}' for k in ('ASTRO_SECRETS', 'ASTRO_PROFILES_CONFIG',
                                                               'HW_HOSTNAME', 'HW_SYSFS_NET', 'ASTRO_VESSEL')),
-                 'bash', '-c', '. "$ROS_WS/.devcontainer/dev.bashrc"; env | grep "^ASTRO_\\(REGISTRY\\|NETWORK_ENV\\)=" | sort'],
+                 'bash', '-c', '. "$ROS_WS/.devcontainer/dev.bashrc"; env | grep "^\\(ASTRO_REGISTRY\\|ASTRO_NETWORK_ENV\\|TETHER_MAP\\)=" | sort'],
                 capture_output=True, text=True)
             self.assertEqual(shell.stdout.split(), [f'ASTRO_NETWORK_ENV={root}/profiles/a/network.env',
-                                                    f'ASTRO_REGISTRY={root}/profiles/a/devices.yaml'], shell.stderr)
+                                                    f'ASTRO_REGISTRY={root}/profiles/a/devices.yaml',
+                                                    f'TETHER_MAP={root}/profiles/fleet/pins.yaml:{root}/profiles/a/pins.yaml'],
+                             shell.stderr)
 
     def resolve(self, text, env=None):
         with tempfile.TemporaryDirectory() as tmp:

@@ -34,6 +34,10 @@ astro rec stop && astro rec fetch  # close the bag and copy it here
 the background on their host, so an ssh drop never stops them. Logs, bags and results go under `DATA/DATE/`
 (`$ASTRO_DATA`, else the profile's `astro.data`).
 
+Named hardware pins come from [tether](https://github.com/1unarzDev/tether), a separate package: astro exports
+`TETHER_MAP`, the `pins.yaml` of each profile in the chain (root first), and a sim profile's `pins.yaml` puts the
+same pins on virtual boards.
+
 Devices and hosts: `astro device status|plan|verify|apply KIND` and `astro device hosts apply`, which checks the synced
 profile commit out on every host. Secrets live in `~/.config/astro/secrets.env`, never in a repo.
 [tests/data/profiles](tests/data/profiles) is a complete example profile set.

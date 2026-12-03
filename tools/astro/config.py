@@ -197,7 +197,7 @@ class Vessel:
 
     def env(self):
         """The variables `astro on NAME` / `astro sim` export for this vessel."""
-        out = {'ASTRO_VESSEL': self.name}
+        out = {'ASTRO_VESSEL': self.name, 'TETHER_MAP': profile.pin_map(self.dirs)}
         if self.network.get('ROS_DOMAIN_ID'):
             out['ROS_DOMAIN_ID'] = str(int(self.network['ROS_DOMAIN_ID']) + self.instance)
         if self.is_sim:

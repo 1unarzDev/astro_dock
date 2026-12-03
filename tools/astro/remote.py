@@ -159,7 +159,25 @@ def local_env(vessel, inside):
         for key in ('ASTRO_STATE', str(vessel.astro.get('state_env') or '')):
             if key in env and raw:
                 env[key] = raw
+        layers = [container_path(layer) for layer in env.get('TETHER_MAP', '').split(':')]
+        if all(layers):
+            env['TETHER_MAP'] = ':'.join(layers)
+        else:                                     # a layer outside this checkout: the container resolves its own
+            env.pop('TETHER_MAP', None)
     return env
+
+
+def container_path(path):
+    """PATH inside this checkout's dev container (the workspace is mounted at the compose file's ROS_WS), or ''
+    when it lies outside the checkout."""
+    compose = config.WS / '.devcontainer' / 'docker-compose.yml'
+    try:
+        ws = next((line.split(':', 1)[1].strip() for line in compose.read_text().splitlines()
+                   if line.strip().startswith('ROS_WS:')), '')
+        relative = Path(path).relative_to(config.WS)
+    except (OSError, ValueError):
+        return ''
+    return f'{ws}/{relative}' if ws and path else ''
 
 
 def in_container():

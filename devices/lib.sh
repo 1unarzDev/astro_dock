@@ -139,8 +139,8 @@ hw_profiles_root() {
 # a boat computer never is.
 # ASTRO_PROFILE_DIR (a directory) is for tests.
 # Sets HW_PROFILE (the vessel's directory, else the fleet's), HW_PROFILE_CHAIN, HW_PROFILE_KINDS,
-# HW_SCOPE_ERROR (non-empty without a vessel), ASTRO_HOST, ASTRO_VESSEL, ASTRO_NETWORK_ENV and
-# ASTRO_REGISTRY (absolute, or empty). Without a profile root (generic mode) HW_PROFILES_ROOT is empty.
+# HW_SCOPE_ERROR (non-empty without a vessel), ASTRO_HOST, ASTRO_VESSEL, ASTRO_NETWORK_ENV,
+# ASTRO_REGISTRY (absolute, or empty) and TETHER_MAP (the chain's pins.yaml layers, for tether). Without a profile root (generic mode) HW_PROFILES_ROOT is empty.
 hw_init() {
     local out
     hw_secrets
@@ -164,7 +164,7 @@ hw_init() {
     HW_PROFILES_ROOT=$(hw_profiles_root)
     if [[ -z $HW_PROFILES_ROOT ]]; then
         HW_SCOPE_ERROR="No profiles (generic mode): $HW_PROGRAM profile sync URL [REF], or ASTRO_PROFILES=DIR"
-        ASTRO_NETWORK_ENV=${ASTRO_NETWORK_ENV:-} ASTRO_REGISTRY=${ASTRO_REGISTRY:-}
+        ASTRO_NETWORK_ENV=${ASTRO_NETWORK_ENV:-} ASTRO_REGISTRY=${ASTRO_REGISTRY:-} TETHER_MAP=${TETHER_MAP:-}
     else
         out=$(python3 -I "$HW_ROOT/devices/profile.py" resolve "$HW_PROFILES_ROOT") || exit 1
         eval "$out"
@@ -172,6 +172,7 @@ hw_init() {
     fi
     # An empty ASTRO_NETWORK_ENV would read as "resolved, no network" to the consumers: never exported.
     [[ -n $ASTRO_NETWORK_ENV ]] || export -n ASTRO_NETWORK_ENV
+    if [[ -n $TETHER_MAP ]]; then export TETHER_MAP; else export -n TETHER_MAP; fi
 }
 
 # hw_load_kind KIND: the merged KIND.yaml of the profile chain as HW_* variables; set HW_* win.

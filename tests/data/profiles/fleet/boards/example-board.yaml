@@ -1,0 +1,11 @@
+# An example board file (tether): each physical pin, what it can do and how the linux driver reaches it.
+# A real one names the board's own PWM controllers and GPIO banks; see tether's pinmap.py.
+driver: linux
+header: J1
+pins:
+  '1':  {label: 3V3}
+  '2':  {label: GND}
+  '3':  {label: PWM0, pwm: {chip: '/sys/devices/platform/pwm0.pwm/pwm/pwmchip*', channel: 0}}
+  '4':  {label: PWM1, pwm: {chip: '/sys/devices/platform/pwm1.pwm/pwm/pwmchip*', channel: 0}}
+  '5':  {label: GPIO_A1, gpio: {bank: gpioA, line: 1}}
+  '6':  {label: GPIO_A2, gpio: {bank: gpioA, line: 2}}

@@ -198,6 +198,8 @@ class Layering(unittest.TestCase):
         self.assertIn("HW_PROFILE_KINDS='extra other thing'", meta.stdout)
         self.assertIn('ASTRO_NETWORK_ENV=%s' % (self.root / 'mid/net.env'), meta.stdout)   # inherited, relative to mid
         self.assertIn('ASTRO_REGISTRY=%s' % (self.root / 'leaf/reg.yaml'), meta.stdout)
+        layers = ':'.join(str(self.root / d / 'pins.yaml') for d in ('base', 'mid', 'leaf'))
+        self.assertIn('TETHER_MAP=%s' % layers, meta.stdout)                  # root first, one per chain dir
 
     def refused(self, *args):
         run = profile_py(*args)

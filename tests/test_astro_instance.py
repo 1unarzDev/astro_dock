@@ -46,6 +46,14 @@ class Instance(unittest.TestCase):
         self.assertEqual(vessel.state(), self.state)
         self.assertEqual(crossing['WORLD_STATE'], str(self.state))
 
+    def test_the_pin_map_follows_the_vessel(self):
+        _, env, crossing = self.vessel('0')
+        self.assertEqual(env['TETHER_MAP'], str(self.dir / 'profiles' / 'world' / 'pins.yaml'))
+        self.assertNotIn('TETHER_MAP', crossing)        # outside the checkout: the container resolves its own
+        here = config.WS / 'profiles' / 'x' / 'pins.yaml'
+        self.assertTrue(remote.container_path(str(here)).endswith('/profiles/x/pins.yaml'))
+        self.assertEqual(remote.container_path('/elsewhere/pins.yaml'), '')
+
     def test_instance_3_has_its_own_domain_container_data_and_state(self):
         vessel, env, crossing = self.vessel('3')
         self.assertEqual(env['ROS_DOMAIN_ID'], '104')

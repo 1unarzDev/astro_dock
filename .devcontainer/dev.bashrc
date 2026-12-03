@@ -62,21 +62,23 @@ fi
 # Off the vessel subnet (simulation, home) the static profile applies unchanged.
 # Set ASTRO_DDS_ADDRESS to force an address. Silent at shell start; ros_net -v
 # prints the choice, and the banner shows it too.
-# The vessel's network env and host registry, resolved once per shell tree by hw.sh and exported as
-# ASTRO_NETWORK_ENV and ASTRO_REGISTRY, in every shell (a run.yaml-managed one too; prebuild also puts
+# The vessel's network env, host registry and pin map, resolved once per shell tree by hw.sh and exported as
+# ASTRO_NETWORK_ENV, ASTRO_REGISTRY and TETHER_MAP, in every shell (a run.yaml-managed one too; prebuild also puts
 # them in the container's environment for processes no shell starts); never exported empty (nav and
 # testing would read that as "no network" and stay quiet), so without a vessel (generic mode or an
 # unregistered machine without ASTRO_VESSEL) they stay unset.
 __astro_network_env() {
-  local env registry
+  local env registry pins
   if [[ -z "${ASTRO_NETWORK_ENV:-}" && -z "${__ASTRO_NET_RESOLVED:-}${__ASTRO_NET_RESOLVING:-}" ]]; then
     __ASTRO_NET_RESOLVED=1    # once per shell, not exported
     # One lookup for both (each hw.sh run resolves the vessel, about a second on a boat computer).
-    { read -r env; read -r registry; } < <(__ASTRO_NET_RESOLVING=1 "$ROS_WS/hw.sh" whoami --paths 2>/dev/null)
+    { read -r env; read -r registry; read -r pins; } < <(__ASTRO_NET_RESOLVING=1 "$ROS_WS/hw.sh" whoami --paths 2>/dev/null)
     if [[ -n "$env" ]]; then export ASTRO_NETWORK_ENV="$env"; else unset ASTRO_NETWORK_ENV; fi
     if [[ -z "${ASTRO_REGISTRY:-}" ]]; then
       if [[ -n "$registry" ]]; then export ASTRO_REGISTRY="$registry"; else unset ASTRO_REGISTRY; fi
     fi
+    # The vessel's pin map layers for tether (TETHER_MAP); a set one (astro on, astro sim) wins.
+    [[ -n "${TETHER_MAP:-}" || -z "$pins" ]] || export TETHER_MAP="$pins"
   fi
   printf '%s' "${ASTRO_NETWORK_ENV:-/nonexistent}"
 }
