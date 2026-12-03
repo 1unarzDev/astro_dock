@@ -55,6 +55,8 @@ class RunEnvTest(unittest.TestCase):
             self.assertTrue((root / '.config/astro').is_dir())
             self.assertEqual(values['ROS_DOMAIN_ID'], '73')
             self.assertEqual(values['ROS_AUTOMATIC_DISCOVERY_RANGE'], 'LOCALHOST')
+            self.assertEqual(values['ASTRO_RUN_PINNED'], 'ROS_DOMAIN_ID ROS_AUTOMATIC_DISCOVERY_RANGE')   # run.yaml set them
+            self.assertEqual(run_env.pinned([ROOT / 'config/run.yaml'], {}), [])     # the baseline alone sets neither
             self.assertEqual(values['ASTRO_DATA'], WS + '/bags/experiment')
             self.assertEqual(values['RMW_IMPLEMENTATION'], 'rmw_fastrtps_cpp')
             override = root / '.devcontainer/docker-compose.override.yml'
@@ -84,10 +86,10 @@ class RunEnvTest(unittest.TestCase):
             self.assertEqual(name(), 'from_env')
             self.assertEqual(name(ASTRO_CONTAINER='mine'), 'mine')
 
-    def test_prebuild_takes_the_vessel_domain(self):
-        """The vessel's network env names the domain (fixture a: 7), injected without PyYAML with the
-        vessel itself; every other host keeps ROS 2's default 0 (a stale adapter, no vessel, no
-        profiles, macOS without PyYAML); ASTRO_ROS_DOMAIN_ID and ASTRO_VESSEL still win when Compose starts."""
+    def test_prebuild_pins_only_the_robot(self):
+        """prebuild writes the robot this host resolves (ASTRO_ROBOT, without PyYAML too) and nothing else of it:
+        the ROS domain, network env and registry stay ROS 2's default / unset for the dev shell to resolve. A
+        host without a robot says why; Compose's ASTRO_ROBOT and ASTRO_ROS_DOMAIN_ID still win."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ('.devcontainer', 'config', 'devices'):
@@ -114,142 +116,76 @@ class RunEnvTest(unittest.TestCase):
                               'runpy.run_path(sys.argv[0], run_name="__main__")\' "$@"\n')
             noyaml.chmod(0o755)
             linux, mac = stubs('linux', 'Linux'), stubs('mac', 'Darwin', python=str(noyaml))
-            env = {'PATH': linux, 'HOME': str(root), 'ASTRO_SECRETS': '/nonexistent',
+            env = {'PATH': linux, 'HOME': str(root), 'ASTRO_SECRETS': '/nonexistent', 'ASTRO_NO_PULL': '1',
                    'ASTRO_PROFILES': str(ROOT / 'tests/data/profiles'), 'HW_HOSTNAME': 'x', 'HW_SYSFS_NET': '/nonexistent'}
             prebuild = str(root / '.devcontainer/prebuild.sh')
             override = root / '.devcontainer/docker-compose.override.yml'
             compose = ['docker', 'compose', '-f', str(root / '.devcontainer/docker-compose.yml'),
                        '-f', str(override), 'config', '--format', 'json']
 
-            warnings = []
-
-            def config(key='ROS_DOMAIN_ID', **extra):
-                result = subprocess.run(compose, env={**env, **extra}, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                dev = json.loads(result.stdout)['services']['dev']
-                return names(dev) if key == 'names' else dev['environment'].get(key)
-
-            def domain(vessel, **extra):
-                run = subprocess.run(['bash', prebuild], env={**env, **vessel}, capture_output=True, text=True)
+            def container(robot, **compose_env):
+                """prebuild with ROBOT's environment, then (warnings, the dev service's environment)."""
+                run = subprocess.run(['bash', prebuild], env={**env, **robot}, capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, run.stderr)
-                warnings.append(run.stderr)
-                return config(**extra)
-            # A stale adapter (pulled, prebuild not rerun) has no domain: ROS 2's default.
-            shutil.copy(root / '.devcontainer/docker-compose.override.linux.yml', override)
-            self.assertEqual(config(), '0')
-            self.assertEqual(domain({'ASTRO_VESSEL': 'a'}), '7')
-            self.assertNotIn('WARNING', warnings[-1])
-            # The profile's container names (hosts.yaml container:) through .devcontainer/.env; the environment wins.
-            self.assertEqual(config('names'), ('fixture_dev', 'fixture=127.0.1.1', 'fixture'))
-            self.assertTrue((root / '.config/fixture').is_dir())
-            self.assertEqual(config('names', ASTRO_CONTAINER='mine')[0], 'mine')
-            # ASTRO_ALIAS names the alias; ASTRO_HOSTNAME (this machine's name) leaves it alone.
-            self.assertEqual(config('names', ASTRO_ALIAS='team')[1], 'team=127.0.1.1')
-            self.assertEqual(config('names', ASTRO_HOSTNAME='laptop')[1], 'fixture=127.0.1.1')
-            # A profile hw.sh rejects falls back to the generic names, and says so with hw.sh's reason.
-            domain({'ASTRO_VESSEL': 'a', 'HW_CONTAINER_NAME': 'a b'})
-            self.assertIn("container.name 'a b' is not a plain name", warnings[-1])
-            self.assertIn('WARNING: hw.sh hosts compose failed', warnings[-1])
-            self.assertEqual(config('names')[0], 'astro_dev')
-            self.assertEqual(domain({'ASTRO_VESSEL': 'a'}, ASTRO_ROS_DOMAIN_ID='99'), '99')
-            # The container keeps the vessel this host resolved (also off its LAN); Compose's ASTRO_VESSEL wins.
-            self.assertEqual(config('ASTRO_VESSEL'), 'a')
-            # The fixture lies outside this checkout, so the container cannot see it: no paths to it.
-            self.assertIsNone(config('ASTRO_REGISTRY'))
-            self.assertIsNone(config('ASTRO_NETWORK_ENV'))
-            self.assertEqual(config('ASTRO_VESSEL', ASTRO_VESSEL='b'), 'b')
+                result = subprocess.run(compose, env={**env, **compose_env}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return run.stderr, json.loads(result.stdout)['services']['dev']['environment']
+
+            warnings, values = container({'ASTRO_ROBOT': 'a'})
+            self.assertNotIn('WARNING', warnings)
+            self.assertEqual(values['ASTRO_ROBOT'], 'a')
+            self.assertEqual(values['ROS_DOMAIN_ID'], '0')
+            for pinned in ('ASTRO_VESSEL', 'ASTRO_NETWORK_ENV', 'ASTRO_REGISTRY', 'TETHER_MAP'):
+                self.assertNotIn(pinned, values)
+            self.assertEqual(container({'ASTRO_VESSEL': 'a'})[1]['ASTRO_ROBOT'], 'a')        # the old name
+            _, values = container({'ASTRO_ROBOT': 'a'}, ASTRO_ROBOT='b', ASTRO_ROS_DOMAIN_ID='5')
+            self.assertEqual((values['ASTRO_ROBOT'], values['ROS_DOMAIN_ID']), ('b', '5'))
             # An unregistered hostname names no host; a registry host (by hostname) is the container's ASTRO_HOST.
-            self.assertIsNone(config('ASTRO_HOST'))
-            self.assertEqual(domain({'HW_HOSTNAME': 'a-pc'}), '7')
-            self.assertEqual(config('ASTRO_HOST'), 'a-pc')
-            self.assertEqual(config('ASTRO_HOST', ASTRO_HOST='op'), 'op')
-            self.assertEqual(domain({'ASTRO_VESSEL': 'b'}), '0')    # a vessel env without ROS_DOMAIN_ID: no warning
-            self.assertNotIn('WARNING', warnings[-1])
-            # No vessel (an operator laptop off the LAN, or --host without a vessel): 0, said, and the override wins.
-            self.assertEqual(domain({}), '0')
-            self.assertIsNone(config('ASTRO_VESSEL'))
-            self.assertIn('WARNING: This host resolves no vessel (see ./hw.sh whoami): [ERROR] No robot for this machine', warnings[-1])
-            self.assertIn('ASTRO_ROS_DOMAIN_ID', warnings[-1])
-            self.assertIn('ASTRO_VESSEL', warnings[-1])
-            self.assertEqual(domain({}, ASTRO_ROS_DOMAIN_ID='5'), '5')
-            # macOS: the mac adapter (its own environment block) takes the vessel's domain without PyYAML ...
-            self.assertEqual(domain({'ASTRO_VESSEL': 'a', 'PATH': stubs('mac-yaml', 'Darwin')}), '7')
-            # ... and without PyYAML hw.sh says so, and the fleet default stays.
-            self.assertEqual(domain({'ASTRO_VESSEL': 'a', 'PATH': mac}), '0')
-            self.assertIn('PyYAML is missing', warnings[-1])
-            # No profiles at all (a generic checkout): astro_dock's default, said once, no warning.
-            self.assertEqual(domain({'ASTRO_PROFILES': '', 'ASTRO_PROFILES_CONFIG': '/nonexistent'}), '0')
-            self.assertNotIn('WARNING', warnings[-1])
-            self.assertEqual(config('names')[0], 'astro_dev')     # and the generic names again
+            _, values = container({'HW_HOSTNAME': 'a-pc'})
+            self.assertEqual((values['ASTRO_HOST'], values['ASTRO_ROBOT']), ('a-pc', 'a'))
+            # No robot (an operator laptop off the LAN, or --host without one): said, with how to set one.
+            warnings, values = container({})
+            self.assertNotIn('ASTRO_ROBOT', values)
+            self.assertIn('WARNING: This host resolves no robot (see ./hw.sh whoami): [ERROR] No robot for this machine',
+                          warnings)
+            self.assertIn('ASTRO_ROBOT=NAME', warnings)
+            # macOS without PyYAML: hw.sh says so and the container gets no robot.
+            warnings, values = container({'ASTRO_ROBOT': 'a', 'PATH': mac})
+            self.assertIn('PyYAML is missing', warnings)
+            self.assertNotIn('ASTRO_ROBOT', values)
+            # A profile hw.sh rejects falls back to the generic names, and says so with hw.sh's reason.
+            warnings, _ = container({'ASTRO_ROBOT': 'a', 'HW_CONTAINER_NAME': 'a b'})
+            self.assertIn("container.name 'a b' is not a plain name", warnings)
+            self.assertIn('WARNING: hw.sh hosts compose failed', warnings)
 
-    def test_every_process_gets_the_vessel_registry(self):
-        """The vessel's registry and network env reach a run.yaml-managed shell (whose ros_net returns early)
-        and, as container paths in Compose's environment, a process no shell starts (docker exec without bash,
-        a container without BASH_ENV): the registry lists every host of the vessel either way."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            for name in ('.devcontainer', 'config', 'devices'):
-                shutil.copytree(ROOT / name, root / name, symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-            shutil.copy(ROOT / 'hw.sh', root / 'hw.sh')
-            shutil.copytree(ROOT / 'tests/data/profiles', root / 'profiles')     # this checkout's profile set
-            stubs = root / 'stubs'
-            stubs.mkdir()
-            (stubs / 'uname').write_text('#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; -n) echo testhost;; esac\n')
-            (stubs / 'getent').write_text('#!/bin/sh\nexit 0\n')
-            for stub in ('uname', 'getent'):
-                (stubs / stub).chmod(0o755)
-            for tool in ('bash', 'dirname', 'basename', 'mktemp', 'cp', 'sed', 'cut', 'rm', 'mv', 'docker', 'mkdir',
-                         'grep', 'tr', 'awk', 'python3', 'git', 'head', 'tail'):
-                (stubs / tool).symlink_to('/usr/bin/' + tool)
-            env = {'PATH': str(stubs), 'HOME': str(root), 'ASTRO_SECRETS': '/nonexistent',
-                   'ASTRO_PROFILES_CONFIG': '/nonexistent', 'HW_HOSTNAME': 'x', 'HW_SYSFS_NET': '/nonexistent',
-                   'ASTRO_VESSEL': 'a'}
-            override = root / '.devcontainer/docker-compose.override.yml'
-            hosts = {'a-pc', 'a-cam', 'op', 'a-router'}
+    def test_the_dev_shell_takes_its_robots_environment(self):
+        """dev.bashrc resolves the robot's environment (astro env) once per shell tree, again when ASTRO_ROBOT
+        names another robot; an older container's pins (ASTRO_VESSEL + its paths) stay; a run.yaml-managed shell
+        takes the robot's domain and discovery range unless its run.yaml set them (ASTRO_RUN_PINNED), never 0."""
+        profiles = ROOT / 'tests/data/profiles'
 
-            def container(**extra):
-                run = subprocess.run(['bash', str(root / '.devcontainer/prebuild.sh')], env=env, capture_output=True,
-                                     text=True)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                compose = ['docker', 'compose', '-f', str(root / '.devcontainer/docker-compose.yml'), '-f',
-                           str(override), 'config', '--format', 'json']
-                result = subprocess.run(compose, env={**env, **extra}, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return json.loads(result.stdout)['services']['dev']['environment']
+        def shell(**env):
+            base = {'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'ROS_WS': str(ROOT), 'ASTRO_BANNER': '0',
+                    'ASTRO_SECRETS': '/nonexistent', 'ASTRO_PROFILES': str(profiles), 'HW_HOSTNAME': 'x',
+                    'HW_SYSFS_NET': '/nonexistent', 'ASTRO_RUN_MANAGED': '1'}
+            run = subprocess.run(['bash', '-c', '. "$ROS_WS/.devcontainer/dev.bashrc"; env'], env={**base, **env},
+                                 capture_output=True, text=True)
+            return dict(line.split('=', 1) for line in run.stdout.splitlines() if '=' in line)
 
-            def registry_hosts(values):
-                """A process started with only Compose's environment (paths mapped from the workspace mount)."""
-                mapped = {k: v.replace(WS, str(root)) for k, v in values.items()
-                          if k in ('ROS_WS', 'ASTRO_REGISTRY', 'ASTRO_NETWORK_ENV')}
-                read = ('import os, yaml; print(" ".join(sorted(yaml.safe_load(open(os.environ["ASTRO_REGISTRY"]))'
-                        '["hosts"])), open(os.environ["ASTRO_NETWORK_ENV"]).read().count("ROS_DOMAIN_ID=7"))')
-                run = subprocess.run(['env', '-i', 'PATH=/usr/bin:/bin', *(f'{k}={v}' for k, v in mapped.items()),
-                                      'python3', '-c', read], capture_output=True, text=True)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                return run.stdout.split()
+        a = shell(ASTRO_ROBOT='a', ASTRO_RUN_MANAGED='')
+        self.assertEqual((a['ROS_DOMAIN_ID'], a['ASTRO_NETWORK_ENV'], a['ASTRO_REGISTRY'], a['TETHER_MAP']),
+                         ('7', str(profiles / 'a/network.env'), str(profiles / 'a/devices.yaml'),
+                          f'{profiles}/fleet/pins.yaml:{profiles}/a/pins.yaml'))
+        old = shell(ASTRO_VESSEL='a', ROS_DOMAIN_ID='7', ASTRO_NETWORK_ENV='/pinned/network.env')
+        self.assertEqual((old['ASTRO_ROBOT'], old['ASTRO_NETWORK_ENV']), ('a', '/pinned/network.env'))
+        switched = shell(ASTRO_ROBOT='b', ASTRO_VESSEL='a', ASTRO_NETWORK_ENV='/pinned/network.env')
+        self.assertEqual(switched['ASTRO_NETWORK_ENV'], str(profiles / 'b/network.env'))
+        managed = shell(ASTRO_ROBOT='a', ROS_DOMAIN_ID='0', ASTRO_RUN_PINNED='')
+        self.assertEqual((managed['ROS_DOMAIN_ID'], managed['ASTRO_REGISTRY']), ('7', str(profiles / 'a/devices.yaml')))
+        pinned = shell(ASTRO_ROBOT='a', ROS_DOMAIN_ID='3', ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST',
+                       ASTRO_RUN_PINNED='ROS_DOMAIN_ID ROS_AUTOMATIC_DISCOVERY_RANGE')
+        self.assertEqual((pinned['ROS_DOMAIN_ID'], pinned['ROS_AUTOMATIC_DISCOVERY_RANGE']), ('3', 'LOCALHOST'))
 
-            for managed in (False, True):
-                with self.subTest(managed=managed):
-                    if managed:    # the operator's run.yaml, in the config directory prebuild made
-                        (next((root / '.config').iterdir()) / 'run.yaml').write_text('{}\n')
-                    # The host's own values are host paths: Compose's environment never replaces the container's.
-                    values = container(ASTRO_REGISTRY='/host/devices.yaml', ASTRO_NETWORK_ENV='/host/network.env')
-                    self.assertEqual(values.get('ASTRO_RUN_MANAGED'), '1' if managed else None)
-                    self.assertEqual(values['ASTRO_REGISTRY'], WS + '/profiles/a/devices.yaml')
-                    self.assertEqual(values['ASTRO_NETWORK_ENV'], WS + '/profiles/a/network.env')
-                    self.assertEqual(values['TETHER_MAP'], f'{WS}/profiles/fleet/pins.yaml:{WS}/profiles/a/pins.yaml')
-                    self.assertEqual(registry_hosts(values), sorted(hosts) + ['1'])
-            # A managed shell (ASTRO_RUN_MANAGED: ros_net returns at once) exports them too.
-            shell = subprocess.run(
-                ['env', '-i', 'PATH=/usr/bin:/bin', f'HOME={root}', f'ROS_WS={root}', 'ASTRO_RUN_MANAGED=1',
-                 'ASTRO_BANNER=0', *(f'{k}={env[k]}' for k in ('ASTRO_SECRETS', 'ASTRO_PROFILES_CONFIG',
-                                                              'HW_HOSTNAME', 'HW_SYSFS_NET', 'ASTRO_VESSEL')),
-                 'bash', '-c', '. "$ROS_WS/.devcontainer/dev.bashrc"; env | grep "^\\(ASTRO_REGISTRY\\|ASTRO_NETWORK_ENV\\|TETHER_MAP\\)=" | sort'],
-                capture_output=True, text=True)
-            self.assertEqual(shell.stdout.split(), [f'ASTRO_NETWORK_ENV={root}/profiles/a/network.env',
-                                                    f'ASTRO_REGISTRY={root}/profiles/a/devices.yaml',
-                                                    f'TETHER_MAP={root}/profiles/fleet/pins.yaml:{root}/profiles/a/pins.yaml'],
-                             shell.stderr)
 
     def resolve(self, text, env=None):
         with tempfile.TemporaryDirectory() as tmp:

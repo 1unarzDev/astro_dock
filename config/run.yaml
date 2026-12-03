@@ -1,4 +1,4 @@
-ros:                 # domain_id: the vessel's ROS_DOMAIN_ID (its profile), else ROS 2's 0; ASTRO_ROS_DOMAIN_ID overrides
+ros:                 # domain_id: ROS 2's 0 unless set here; ASTRO_ROS_DOMAIN_ID overrides (a dev shell takes the robot's unless an operator run.yaml or an override sets it)
   discovery_range: SUBNET
 data:
   root: bags         # under the workspace (ROS_WS) unless absolute; ASTRO_DATA overrides

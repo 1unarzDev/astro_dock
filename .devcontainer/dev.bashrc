@@ -3,8 +3,8 @@
 ASTRO_DIR="${BASH_SOURCE[0]%/*}"
 export ROS_WS="${ROS_WS:-${ASTRO_DIR%/.devcontainer}}"
 
-# hw.sh resolving the vessel for the shell loading this file (__astro_network_env below) is itself a bash
-# script, so BASH_ENV brings it here too. It reads profile files only: it needs no ROS, vessel or DDS pin,
+# astro resolving the robot for the shell loading this file (__astro_network_env below) may start bash
+# scripts, so BASH_ENV brings them here too. They read profile files only: they need no ROS, robot or DDS pin,
 # and doing them again there made every container shell several seconds slower and stopped the shared
 # ros2 daemon (the child saw a different DDS address than its parent).
 [[ -z "${__ASTRO_NET_RESOLVING:-}" ]] || return 0
@@ -54,35 +54,48 @@ fi
 # (e.g. large raw point clouds) opts into it from its launch files.
 [[ -n "${ASTRO_RUN_MANAGED:-}" ]] || unset FASTDDS_BUILTIN_TRANSPORTS
 
-# Pin DDS to this host's address on the vessel subnet. A viewer laptop may also be
+# Pin DDS to this host's address on the robot subnet. A viewer laptop may also be
 # on Wi-Fi, WARP or Docker networks; left to choose, Fast DDS advertises every
 # interface and Cyclone binds the default-route one, so data goes nowhere while
 # discovery still lists the topics. Detected again by each new shell and by
 # rviz2, so a changed adapter or address only needs the process restarted.
-# Off the vessel subnet (simulation, home) the static profile applies unchanged.
+# Off the robot subnet (simulation, home) the static profile applies unchanged.
 # Set ASTRO_DDS_ADDRESS to force an address. Silent at shell start; ros_net -v
 # prints the choice, and the banner shows it too.
-# The vessel's network env, host registry and pin map, resolved once per shell tree by hw.sh and exported as
-# ASTRO_NETWORK_ENV, ASTRO_REGISTRY and TETHER_MAP, in every shell (a run.yaml-managed one too; prebuild also puts
-# them in the container's environment for processes no shell starts); never exported empty (nav and
-# testing would read that as "no network" and stay quiet), so without a vessel (generic mode or an
-# unregistered machine without ASTRO_VESSEL) they stay unset.
+# The robot's environment (astro env: ASTRO_ROBOT, ROS_DOMAIN_ID, the discovery range, ASTRO_NETWORK_ENV,
+# ASTRO_REGISTRY, TETHER_MAP, the state file, the profile's astro.env), resolved once per shell tree and again when
+# ASTRO_ROBOT names another robot than the one resolved (__ASTRO_NET_ROBOT; `astro use R` exports both). An
+# older container's pinned values belong to its ASTRO_VESSEL, the robot's old name. A run.yaml-managed shell
+# keeps the domain and discovery range its run.yaml sets explicitly (ASTRO_RUN_PINNED), else takes the
+# robot's. Without a robot (generic mode, or an unregistered machine without ASTRO_ROBOT) nothing is exported: nav and testing would read an empty path as "no network".
+[[ -n "${ASTRO_ROBOT:-}" || -z "${ASTRO_VESSEL:-}" ]] || export ASTRO_ROBOT="$ASTRO_VESSEL"
 __astro_network_env() {
-  local env registry pins
-  if [[ -z "${ASTRO_NETWORK_ENV:-}" && -z "${__ASTRO_NET_RESOLVED:-}${__ASTRO_NET_RESOLVING:-}" ]]; then
+  local want="${ASTRO_ROBOT:-}" have="${__ASTRO_NET_ROBOT:-${ASTRO_VESSEL:-}}" out domain range
+  if [[ -z "${__ASTRO_NET_RESOLVING:-}" ]] && { [[ -n "$want" && "$want" != "$have" ]] ||
+      [[ -z "${ASTRO_NETWORK_ENV:-}" && -z "${__ASTRO_NET_RESOLVED:-}" ]]; }; then
     __ASTRO_NET_RESOLVED=1    # once per shell, not exported
-    # One lookup for both (each hw.sh run resolves the vessel, about a second on a boat computer).
-    { read -r env; read -r registry; read -r pins; } < <(__ASTRO_NET_RESOLVING=1 "$ROS_WS/hw.sh" whoami --paths 2>/dev/null)
-    if [[ -n "$env" ]]; then export ASTRO_NETWORK_ENV="$env"; else unset ASTRO_NETWORK_ENV; fi
-    if [[ -z "${ASTRO_REGISTRY:-}" ]]; then
-      if [[ -n "$registry" ]]; then export ASTRO_REGISTRY="$registry"; else unset ASTRO_REGISTRY; fi
+    out="$(__ASTRO_NET_RESOLVING=1 python3 "$ROS_WS/tools/bin/astro" env 2>/dev/null)" || out=
+    if [[ -n "$out" ]]; then
+      domain="${ROS_DOMAIN_ID-}" range="${ROS_AUTOMATIC_DISCOVERY_RANGE-}"
+      eval "$out"
+      export __ASTRO_NET_ROBOT="$ASTRO_ROBOT"
+      # run.yaml's own choice (ASTRO_RUN_PINNED: what it or an override set) stays; the rest is the robot's
+      [[ " ${ASTRO_RUN_PINNED:-} " != *" ROS_DOMAIN_ID "* ]] || export ROS_DOMAIN_ID="$domain"
+      [[ " ${ASTRO_RUN_PINNED:-} " != *" ROS_AUTOMATIC_DISCOVERY_RANGE "* ]] || export ROS_AUTOMATIC_DISCOVERY_RANGE="$range"
     fi
-    # The vessel's pin map layers for tether (TETHER_MAP); a set one (astro on, astro sim) wins.
-    [[ -n "${TETHER_MAP:-}" || -z "$pins" ]] || export TETHER_MAP="$pins"
+    [[ -n "${ASTRO_NETWORK_ENV:-}" ]] || unset ASTRO_NETWORK_ENV
+    [[ -n "${ASTRO_REGISTRY:-}" ]] || unset ASTRO_REGISTRY
   fi
   printf '%s' "${ASTRO_NETWORK_ENV:-/nonexistent}"
 }
 __astro_network_env >/dev/null
+
+# The prompt says which robot and domain a shell works on: [ROBOT:DOMAIN] (astro use R opens one for R).
+__astro_prompt() { [[ -z "${ASTRO_ROBOT:-}" ]] || printf '[%s:%s] ' "$ASTRO_ROBOT" "${ROS_DOMAIN_ID:-0}"; }
+if [[ $- == *i* && "${PS1:-}" != *__astro_prompt* ]]; then
+  [[ ! "${PS1:-}" =~ ^\[[a-z0-9_-]+:[0-9-]+\]\ (.*)$ ]] || PS1="${BASH_REMATCH[1]}"   # astro use's own marker
+  PS1='$(__astro_prompt)'"${PS1:-\$ }"
+fi
 
 ros_net() {
   [[ -z "${ASTRO_RUN_MANAGED:-}" ]] || return 0
@@ -95,7 +108,7 @@ ros_net() {
     [[ -d "$run" && ! -L "$run" && -O "$run" && "$(stat -c %a "$run" 2>/dev/null)" == 700 ]] || return 0
   fi
   [[ "${ROS_DISTRO:-jazzy}" == jazzy && -f "$profile" ]] || return 0
-  # The vessel's network env as profile.py reads it (data, never run as shell): its subnet, the first
+  # The robot's network env as profile.py reads it (data, never run as shell): its subnet, the first
   # reservation's address, then the gateway and every reserved address.
   mapfile -t lan < <(python3 -I -c '
 import importlib.util, sys
@@ -108,11 +121,11 @@ print(env.get("LAN_SUBNET", ""), (leased or [""])[0], " ".join([env.get("GATEWAY
   subnet="${ASTRO_DDS_SUBNET:-${lan[0]:-}}"
   # A user-set ASTRO_DDS_ADDRESS wins; the address ros_net itself exported
   # (remembered in __ASTRO_DDS_AUTO) is not an override and is detected again.
-  # Otherwise the kernel's source address toward the vessel
-  # (a host with Wi-Fi and the vessel link both on the subnet must use the route's
+  # Otherwise the kernel's source address toward the robot
+  # (a host with Wi-Fi and the robot link both on the subnet must use the route's
   # one), else the first interface primary address (SIOCGIFADDR) in the subnet;
   # secondaries such as a bridge's own are skipped; the image has no iproute2.
-  # The route target is any vessel host: the first reservation.
+  # The route target is any robot host: the first reservation.
   transport="${lan[1]:-}"
   override="${ASTRO_DDS_ADDRESS:-}"
   [[ "$override" != "${__ASTRO_DDS_AUTO:-}" ]] || override=
@@ -153,7 +166,7 @@ tree.write(sys.argv[2], xml_declaration=True, encoding='UTF-8')
 EOF
     profile="$pinned"
     export CYCLONEDDS_URI="<CycloneDDS><Domain><General><Interfaces><NetworkInterface address=\"$address\"/></Interfaces></General></Domain></CycloneDDS>"
-    # The vessel hosts (the gateway and every reserved address) are static peers: discovery
+    # The robot hosts (the gateway and every reserved address) are static peers: discovery
     # reaches them by unicast even when the radio drops multicast. Multicast stays on, so
     # other hosts still find each other. A user-set ROS_STATIC_PEERS wins, as for the address.
     peers=
@@ -175,7 +188,7 @@ EOF
   export ASTRO_DDS_ADDRESS="$address"
   [[ -n "$override" ]] || export __ASTRO_DDS_AUTO="$address"
   export FASTRTPS_DEFAULT_PROFILES_FILE="$profile" FASTDDS_DEFAULT_PROFILES_FILE="$profile"
-  [[ "${1:-}" != -v ]] || echo "DDS: ${address:-all interfaces (not on ${subnet:-the vessel subnet})}"
+  [[ "${1:-}" != -v ]] || echo "DDS: ${address:-all interfaces (not on ${subnet:-the robot subnet})}"
   return 0
 }
 ros_net
@@ -189,7 +202,7 @@ rviz2() {
   fi
   local middleware="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
   ros_net >/dev/null
-  # On the vessel subnet ros_net already pins Fast DDS to one interface, the vessel
+  # On the robot subnet ros_net already pins Fast DDS to one interface, the robot
   # one, so RViz stays on it. Elsewhere Cyclone keeps a viewer with Ethernet,
   # Wi-Fi and several addresses on one interface.
   if [[ -z "$ASTRO_DDS_ADDRESS" && "${ROS_DISTRO:-}" == jazzy && -f "/opt/ros/jazzy/lib/librmw_cyclonedds_cpp.so" ]]; then

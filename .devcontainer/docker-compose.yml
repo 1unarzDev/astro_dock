@@ -23,7 +23,7 @@ services:
     stop_grace_period: 30s
     environment:
       ROS_AUTOMATIC_DISCOVERY_RANGE: SUBNET
-      ROS_DOMAIN_ID: ${ASTRO_ROS_DOMAIN_ID:-0}     # ROS 2's default; prebuild injects the vessel's (its profile)
+      ROS_DOMAIN_ID: ${ASTRO_ROS_DOMAIN_ID:-0}     # ROS 2's default; the dev shell sets the robot's (dev.bashrc)
       ROS_WS: /home/roboboat/roboboat_ws
       ASTRO_DATA: /home/roboboat/roboboat_ws/bags   # the data root (run.yaml data.root)
       # astro's own directory under the mounted ~/.config (run.yaml); a profile's container: config_dir renames it.
@@ -35,7 +35,7 @@ services:
     volumes:
       - ..:/home/roboboat/roboboat_ws
       # The user's whole config directory, at the same paths as on the host: astro's (profiles.env,
-      # secrets.env, run.yaml) and any team's (a vessel profile's state file, e.g. astro.state) survive
+      # secrets.env, run.yaml) and any team's (a robot profile's state file, e.g. astro.state) survive
       # container rebuilds, and a new container never misses one a profile names. prebuild.sh creates it.
       - ${HOME}/.config:/home/roboboat/.config
       # Worktrees at their host paths, testable in place (hw.sh overlay, hw.sh pyenv); prebuild also

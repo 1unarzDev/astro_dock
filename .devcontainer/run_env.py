@@ -12,8 +12,10 @@ import yaml
 # The container's workspace, as docker-compose.yml mounts it (its ROS_WS); a relative data.root lies under it.
 WS = yaml.safe_load((Path(__file__).with_name('docker-compose.yml')).read_text())['services']['dev']['environment']['ROS_WS']
 KEYS = {'ros.domain_id': int, 'ros.discovery_range': str, 'data.root': str, 'transport.mode': str}
-# The domain is the vessel's (its profile; prebuild layers it in): without one, ROS 2's own default.
+# The domain: run.yaml's, else ROS 2's own default; a dev shell takes the robot's for each of these two that
+# no run.yaml beyond the baseline (config/run.yaml) and no override sets (ASTRO_RUN_PINNED, dev.bashrc).
 DEFAULTS = {'ros.domain_id': 0}
+ROBOT_KEYS = {'ros.domain_id': 'ROS_DOMAIN_ID', 'ros.discovery_range': 'ROS_AUTOMATIC_DISCOVERY_RANGE'}
 ENV = {'ASTRO_ROS_DOMAIN_ID': 'ros.domain_id', 'ROS_DOMAIN_ID': 'ros.domain_id',
        'ROS_AUTOMATIC_DISCOVERY_RANGE': 'ros.discovery_range', 'ASTRO_DATA': 'data.root'}
 # Transport controls a shell overlay could otherwise keep alongside the managed profile.
@@ -114,8 +116,16 @@ def resolve(files, env):
     return effective
 
 
-def project(values):
-    return {'ROS_DOMAIN_ID': str(values['ros.domain_id']),
+def pinned(files, env):
+    """The robot's variables (ROBOT_KEYS) that a run.yaml after the baseline (FILES[0]) or ENV sets explicitly."""
+    keys = {key for path in files[1:] for key, _ in flatten(load(path), path)}
+    keys |= {key for name, key in ENV.items() if env.get(name)}
+    return [var for key, var in ROBOT_KEYS.items() if key in keys]
+
+
+def project(values, pins=()):
+    return {'ASTRO_RUN_PINNED': ' '.join(pins),
+            'ROS_DOMAIN_ID': str(values['ros.domain_id']),
             'ROS_AUTOMATIC_DISCOVERY_RANGE': values['ros.discovery_range'],
             'ASTRO_DATA': values['data.root'], 'RMW_IMPLEMENTATION': 'rmw_fastrtps_cpp',
             'FASTDDS_DEFAULT_PROFILES_FILE': WS + '/config/fastdds.xml',
@@ -130,7 +140,7 @@ def main():
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
     try:
-        env = project(resolve(args.file, os.environ))
+        env = project(resolve(args.file, os.environ), pinned(args.file, os.environ))
         with open(args.adapter) as stream:
             adapter = yaml.safe_load(stream)
         dev = adapter['services']['dev']
