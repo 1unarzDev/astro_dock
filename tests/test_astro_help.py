@@ -323,7 +323,7 @@ class EntryQualityTest(unittest.TestCase):
 
     def test_auto_detection_runs_in_the_background_and_fills_the_form_when_done(self):
         browser = object.__new__(astro_help.Browser)
-        browser.detected, browser.pending, browser.g = {}, set(), astro_help.ASCII
+        browser.detected, browser.pending, browser.g, browser.values = {}, set(), astro_help.ASCII, {}
         port = {'name': 'port', 'default': 'auto', 'type': 'str', 'form': 'positional',
                 'choices_from': "sleep 0.5; printf '/dev/ttyACM0\\n'"}
         cmd, package = {'name': 'x', 'params': [port]}, {'package': 'p'}

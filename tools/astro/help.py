@@ -38,14 +38,18 @@ help.yaml schema (unknown keys are ignored):
             type: str           # str | int | float | bool | path | list (space-separated)
             default: 5.0
             choices: [a, b]
-            choices_from: 'CMD' # shell command, run here: one choice per line, optionally VALUE<TAB>about;
-                                # a missing required one is picked from that list on a terminal
-                                # (with default: auto, its first line is what auto finds)
+            choices_from: 'CMD' # shell command, run where the command runs: one choice per line, optionally
+                                # VALUE<TAB>about; a missing required one (or one with choices) is picked
+                                # from that list on a terminal, typing filters it (with default: auto, its
+                                # first line is what auto finds). {other} is another param's value,
+                                # shell-quoted ('' unset); such a param is asked after the ones it names,
+                                # and the command line keeps the declared order
             list: true          # optional: the details page lists choices_from's choices and their about
                                 # (for a short list that explains the command, such as a launch's parts)
             description: one line   # what the value means in real terms; core entries: at least 8 words
                                 # and, unless a bool or choice, e.g. VALUE
-            free: why it is typed   # a str with no choices: why it cannot be picked (issue text, a label)
+            free: why it is typed   # a str with no choices: why it cannot be picked (issue text, a label);
+                                # with choices_from: pick one, or type a new value (a new name)
             required: false     # positional params default to required
             form: option        # positional | option | switch | launch, overrides the inference
         examples: [full command lines]
@@ -81,6 +85,8 @@ FORMS = ('positional', 'option', 'switch', 'launch')
 LEVELS = ('core', 'setup')
 TRUE = ('true', 'on', 'yes', '1')
 EXTRA = []                 # more help.yaml paths, set by the caller (astro: the profile's astro.help)
+CHOICES_ENV = None         # callable(command) -> the env its choices_from runs with, set by the caller
+                           # (astro: the env the command itself runs with); None: this process's
 
 
 # ---- data -------------------------------------------------------------------------------
@@ -249,7 +255,7 @@ def type_text(param):
     """What a field takes, in plain words: number, whole number, on/off, file, text, one of A/B/C, or pick
     from a list (choices found when opened)."""
     if param.get('choices_from') and not param.get('choices'):
-        return 'pick from a list'
+        return 'pick or type' if param.get('free') else 'pick from a list'
     if kind(param) == 'switch' or param['type'] == 'bool':
         return 'on/off'
     return style.type_name(param['type'], param.get('choices') or ())
@@ -323,6 +329,58 @@ def run_choices(command, env=None, timeout=30):
     return parse_choices(done.stdout)
 
 
+REF = re.compile(r'(?<!\$)\{([\w-]+)\}')       # {name} in choices_from; never a shell ${VAR}
+
+
+def refs(param, params):
+    """The names of PARAMS that PARAM's choices_from takes as {name} (a param's name without dashes)."""
+    names = {p['name'].lstrip('-') for p in params}
+    own = param['name'].lstrip('-')
+    return [n for n in REF.findall(str(param.get('choices_from') or '')) if n in names and n != own]
+
+
+def ask_order(params):
+    """PARAMS in the order they are asked: as declared, but a param whose choices_from names {other} after
+    that other (a cycle stays as declared)."""
+    out, left = [], list(params)
+    while left:
+        done = {p['name'].lstrip('-') for p in out}
+        ready = next((p for p in left if set(refs(p, left + out)) <= done), left[0])
+        out.append(ready)
+        left.remove(ready)
+    return out
+
+
+def choices_line(command, param, values):
+    """PARAM's choices_from with each {name} replaced by that param's value in VALUES, shell-quoted."""
+    by = {p['name'].lstrip('-'): p for p in command['params']}
+
+    def value(match):
+        other = by.get(match.group(1))
+        if other is None:
+            return match.group(0)
+        return shlex.quote(shown(values.get(other['name']), other))
+    return REF.sub(value, str(param['choices_from']))
+
+
+def param_choices(command, param, values=None, timeout=30):
+    """[(value, about)] of PARAM: its choices, else its choices_from run (with VALUES for {name}) in the env
+    the command runs with (CHOICES_ENV)."""
+    if param.get('choices'):
+        return [(str(c), '') for c in param['choices']]
+    if not param.get('choices_from'):
+        return []
+    env = CHOICES_ENV(command) if CHOICES_ENV else None
+    return run_choices(choices_line(command, param, values or {}), env=env, timeout=timeout)
+
+
+def filtered(choices, text):
+    """The indexes of CHOICES [(value, about)] that every word of TEXT is in (any case, value or about)."""
+    want = text.lower().split()
+    return [i for i, (value, about) in enumerate(choices)
+            if all(w in f'{value} {about}'.lower() for w in want)]
+
+
 def choice_rows(choices, current=None):
     """[(value column, about)] of a picker: each value, the CURRENT one followed by (current), padded to
     one width so the descriptions line up."""
@@ -331,40 +389,67 @@ def choice_rows(choices, current=None):
     return [(f'{h:<{width}}', about) for h, (_, about) in zip(heads, choices)]
 
 
-def pick(title, choices, stream=None, current=None):
-    """The chosen value from [(value, about)]: an arrow-key list on a terminal (a numbered one without
-    curses), the CURRENT value marked (current); None when cancelled. Without a terminal it prints the
-    choices and returns None."""
+def pick(title, choices, stream=None, current=None, free=False):
+    """The chosen value from [(value, about)]: an arrow-key list on a terminal that typing filters (a numbered
+    one without curses, where a word filters), the CURRENT value marked (current); FREE: a typed value that is
+    no choice is taken too; None when cancelled. Without a terminal it prints the choices and returns None."""
     stream = stream or sys.stderr
-    if not choices:
+    if not choices and not free:
         print(f'{title} nothing to choose from', file=stream)
         return None
-    rows = choice_rows(choices, current)
+    rows = choice_rows(choices, current) if choices else []
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print(f'{title} give one of', file=stream)
+        print(f'{title} give one of' if choices else f'{title} type one', file=stream)
         for head, about in rows:
             print(f'  {head}  {about}'.rstrip())
         return None
     try:
         locale.setlocale(locale.LC_ALL, '')
         os.environ.setdefault('ESCDELAY', '25')
-        return curses.wrapper(lambda screen: Picker(screen, title, choices, current).run())
+        return curses.wrapper(lambda screen: Picker(screen, title, choices, current, free).run())
     except curses.error:
         pass
-    print(title, file=stream)
-    for i, (head, about) in enumerate(rows, 1):
-        print(f'{i:>3}) {head}  {about}'.rstrip(), file=stream)
-    try:
-        entered = input(f'number or name [1-{len(choices)}, empty cancels]: ').strip()
-    except EOFError:
-        return None
-    if entered.isdigit() and 1 <= int(entered) <= len(choices):
-        return choices[int(entered) - 1][0]
-    return next((v for v, _ in choices if v == entered), None)
+    return pick_lines(title, choices, rows, stream, free)
 
 
-MENU_KEYS = {True: '↑↓ move · Enter choose · Esc/q cancel',
-             False: 'up/down move - Enter choose - Esc/q cancel'}
+def pick_lines(title, choices, rows, stream, free=False):
+    """pick without curses: the numbered list; a number or a value chooses, another word narrows the list to
+    the choices it is in (one left: chosen; FREE: the word itself is offered as a new value after them, or
+    taken when it is in none); empty cancels."""
+    shown_, new = list(range(len(choices))), None
+    while True:
+        print(title, file=stream)
+        for n, i in enumerate(shown_, 1):
+            print(f'{n:>3}) {rows[i][0]}  {rows[i][1]}'.rstrip(), file=stream)
+        if new is not None:
+            print(f'{len(shown_) + 1:>3}) {new}  (new)', file=stream)
+        if len(shown_) < len(choices):
+            print(f'     ({len(shown_)} of {len(choices)})', file=stream)
+        count = len(shown_) + (new is not None)
+        try:
+            entered = input(f'number, name or a word to filter{" (or a new value)" if free else ""}'
+                            f'{f" [1-{count}" if count else " ["}, empty cancels]: ').strip()
+        except EOFError:
+            return None
+        if not entered:
+            return None
+        if entered.isdigit() and 1 <= int(entered) <= count:
+            return choices[shown_[int(entered) - 1]][0] if int(entered) <= len(shown_) else new
+        if entered in [v for v, _ in choices]:
+            return entered
+        narrowed = filtered(choices, entered)
+        if len(narrowed) == 1 and not free or not narrowed and free:
+            return choices[narrowed[0]][0] if narrowed else entered
+        if free:
+            new = entered
+        elif not narrowed:
+            print(f'nothing matches {entered}', file=stream)
+            continue
+        shown_ = narrowed
+
+
+MENU_KEYS = {True: 'type to filter · ↑↓ move · Enter choose · Esc cancel',
+             False: 'type to filter - up/down move - Enter choose - Esc cancel'}
 
 
 def colours():
@@ -383,16 +468,22 @@ def colours():
     return {'accent': curses.color_pair(1)}
 
 
-def menu(screen, y, x, h, w, title, choices, row=0, attr=0, current=None, utf=True, rule=False):
+def menu(screen, y, x, h, w, title, choices, row=0, attr=0, current=None, utf=True, rule=False, free=False):
     """Draw and run an arrow-key list in the box (y, x, h, w): the title, one row per choice with its
     dim description (the CURRENT index marked (current); the cursor row marked › and bold, its value in
-    the accent ATTR), the keys (and, with RULE, a line closing the box); the chosen index or None (Esc, q)."""
+    the accent ATTR), the keys (and, with RULE, a line closing the box). Typing filters the rows (filtered;
+    Backspace edits, Esc clears, n of m shown); FREE adds the typed text as a last row. The chosen index, the
+    typed text when its row is chosen, or None (Esc with no filter, Left)."""
     values = [v for v, _ in choices]
-    rows = choice_rows(choices, values[current] if current is not None else None)
-    top = None
+    rows = choice_rows(choices, values[current] if current is not None else None) if choices else []
+    top, text = None, ''
     while True:
+        view = filtered(choices, text) if text else list(range(len(choices)))
+        typed = free and text.strip() and text.strip() not in values
+        count = len(view) + bool(typed)
+        row = max(0, min(row, count - 1))
         room = max(h - 2 - rule, 1)
-        last, top = top, max(0, min(row - room // 2, len(choices) - room))
+        last, top = top, max(0, min(row - room // 2, count - room))
         if last is not None and top != last:
             screen.clearok(True)                 # repaint whole when it scrolls (see Browser.draw_list)
         for i in range(h):
@@ -402,30 +493,43 @@ def menu(screen, y, x, h, w, title, choices, row=0, attr=0, current=None, utf=Tr
                 pass
         try:
             screen.addstr(y, x, f' {title}'[:w - 1], curses.A_BOLD)
-            for i, (head, about) in enumerate(rows[top:top + room], 1):
-                index = top + i - 1
-                chosen = index == row
+            lines = [rows[i] for i in view] + ([(text.strip(), '(new)')] if typed else [])
+            for i, (head, about) in enumerate(lines[top:top + room], 1):
+                chosen = top + i - 1 == row
                 screen.addstr(y + i, x, f' {style.mark(chosen, utf)}'[:w - 1], curses.A_BOLD if chosen else 0)
                 screen.addstr(y + i, x + 3, head[:max(w - 4, 0)], (curses.A_BOLD | attr) if chosen else 0)
                 if about and x + 5 + len(head) < x + w - 1:
                     screen.addstr(y + i, x + 5 + len(head), about[:w - 6 - len(head)], curses.A_DIM)
-            more = f'  ({row + 1}/{len(choices)})' if len(choices) > room else ''
-            screen.addstr(y + h - 1 - rule, x, f' {MENU_KEYS[utf]}{more}'[:w - 1], curses.A_DIM)
+            if text:
+                keys = f' /{text}  {len(view)} of {len(choices)}{" · " if utf else " - "}Enter choose' \
+                       f'{" · " if utf else " - "}Esc clear'
+            else:
+                keys = f' {MENU_KEYS[utf]}' + (f'  ({row + 1}/{count})' if count > room else '')
+            screen.addstr(y + h - 1 - rule, x, keys[:w - 1], curses.A_DIM)
             if rule:
                 screen.addstr(y + h - 1, x, ('─' if utf else '-') * (w - 1), curses.A_DIM)
         except curses.error:
             pass
         key = screen.get_wch()
-        if key in (curses.KEY_UP, 'k'):
+        if key == curses.KEY_UP:
             row = max(0, row - 1)
-        elif key in (curses.KEY_DOWN, 'j'):
-            row = min(len(choices) - 1, row + 1)
+        elif key == curses.KEY_DOWN:
+            row = min(count - 1, row + 1)
         elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
-            row = max(0, min(len(choices) - 1, row + (room if key == curses.KEY_NPAGE else -room)))
-        elif key in ('\n', '\r', curses.KEY_ENTER, ' '):
-            return row
-        elif key in ('q', '\x1b', curses.KEY_LEFT):
+            row = max(0, min(count - 1, row + (room if key == curses.KEY_NPAGE else -room)))
+        elif key in ('\n', '\r', curses.KEY_ENTER) or key == ' ' and not text:
+            if row < len(view):
+                return view[row]
+            if typed:
+                return text.strip()
+        elif key in (curses.KEY_BACKSPACE, '\x7f', '\b'):
+            text, row = text[:-1], 0
+        elif key == '\x1b' and text:
+            text, row = '', 0
+        elif key in ('\x1b', curses.KEY_LEFT):
             return None
+        elif isinstance(key, str) and key.isprintable():
+            text, row = text + key, 0
 
 
 def utf8():
@@ -435,8 +539,8 @@ def utf8():
 
 
 class Picker:
-    def __init__(self, screen, title, choices, current=None):
-        self.screen, self.title, self.choices = screen, title, choices
+    def __init__(self, screen, title, choices, current=None, free=False):
+        self.screen, self.title, self.choices, self.free = screen, title, choices, free
         values = [v for v, _ in choices]
         self.current = values.index(current) if current in values else None
         self.accent = colours().get('accent', 0)
@@ -445,9 +549,9 @@ class Picker:
     def run(self):
         h, w = self.screen.getmaxyx()
         self.screen.erase()
-        index = menu(self.screen, 0, 0, min(h, len(self.choices) + 2), w, self.title, self.choices,
-                     self.current or 0, self.accent, current=self.current, utf=utf8())
-        return None if index is None else self.choices[index][0]
+        index = menu(self.screen, 0, 0, min(h, len(self.choices) + 2 + self.free), w, self.title, self.choices,
+                     self.current or 0, self.accent, current=self.current, utf=utf8(), free=self.free)
+        return index if index is None or isinstance(index, str) else self.choices[index][0]
 
 
 # ---- plain text -------------------------------------------------------------------------
@@ -941,7 +1045,7 @@ class Browser:
         """[(line segments, field index)] of the param form: per field its name, value and a short hint in
         columns, then its description, dim and indented under it (the focused field's whole, the others'
         first two lines)."""
-        g, values, params = self.g, self.values_for(package, command), command['params']
+        g, values, params = self.g, self.values_for(package, command), ask_order(command['params'])
         name_w = min(max(len(p['name']) for p in params), width // 3)
         texts = [self.value_text(package, command, p, values) for p in params]
         hint_w = max(len(field_hint(p, True)) for p in params)
@@ -1034,8 +1138,10 @@ class Browser:
     def detect(self, package, command):
         """Run each auto field's choices_from once, in the background (the form stays usable and shows
         detecting until it ends): its first line is what auto finds."""
-        def find(key, lister):
-            found = run_choices(lister, timeout=10)
+        values = dict(self.values_for(package, command))
+
+        def find(key, param):
+            found = param_choices(command, param, values, timeout=10)
             self.detected[key] = found[0][0] if found else ''
             self.pending.discard(key)
         for param in command['params']:
@@ -1043,19 +1149,32 @@ class Browser:
             if (shown(param.get('default')) == 'auto' and param.get('choices_from')
                     and key not in self.detected and key not in self.pending):
                 self.pending.add(key)
-                threading.Thread(target=find, args=(key, param['choices_from']), daemon=True).start()
+                threading.Thread(target=find, args=(key, param), daemon=True).start()
 
     def choose(self, package, command, param, values):
         """The picker of a choice field: the unset row (auto, default or not set) first unless the field is
-        required, then each choice with its description; the current one marked."""
-        if param.get('choices_from'):
+        required, then each choice with its description; the current one marked. A free one also takes a
+        typed value (a new name). A param whose choices_from names {other} needs that other set first."""
+        free = bool(param.get('free'))
+        if param.get('choices_from') and not param.get('choices'):
+            by = {p['name'].lstrip('-'): p for p in command['params']}
+            first = [n for n in refs(param, command['params'])
+                     if not shown(values.get(by[n]['name'], by[n].get('default')), by[n])]
+            if first:
+                self.status = f'set {", ".join(first)} first: the {param["name"]} choices depend on it'
+                return
             self.status = f'listing {param["name"]} ...'
             self.draw()
             self.screen.refresh()
-            choices = run_choices(param['choices_from'])
+            choices = param_choices(command, param, values)
             self.status = ''
-            if not choices and not param.get('choices'):
-                self.status = f'{param["choices_from"]}: no choices; Enter on a text field types one'
+            if not choices and free:
+                entered = self.ask(f'{param["name"]} (nothing listed; type one) = ', shown(values.get(param['name'])))
+                if entered:
+                    values[param['name']] = entered
+                return
+            if not choices:
+                self.status = f'{choices_line(command, param, values)}: no choices'
                 return
         else:
             choices = [(str(c), 'default' if shown(c) == shown(param.get('default')) else '')
@@ -1072,18 +1191,20 @@ class Browser:
             current = 0
         h, w = self.screen.getmaxyx()
         x = min(34, w // 3) + 3                                  # the right pane, as drawn
-        index = menu(self.screen, 1, x, min(h - 6, len(rows) + 3), w - x - 1,
+        index = menu(self.screen, 1, x, min(h - 6, len(rows) + 3 + free), w - x - 1,
                      f'Choose {param["name"]} for {command["name"]}', rows, current or 0, self.style('accent'),
-                     current, utf=self.g is UNICODE, rule=True)
+                     current, utf=self.g is UNICODE, rule=True, free=free)
         if index is None:
             return
-        if unset and index == 0:
+        if isinstance(index, str):                              # a typed new value (free)
+            values[param['name']] = index
+        elif unset and index == 0:
             values.pop(param['name'], None)
         else:
             values[param['name']] = rows[index][0]
 
     def edit(self, package, command):
-        param, values = command['params'][self.param], self.values_for(package, command)
+        param, values = ask_order(command['params'])[self.param], self.values_for(package, command)
         current = values.get(param['name'], param.get('default'))
         if param['form'] == 'switch' or param['type'] == 'bool':
             values[param['name']] = shown(current).lower() not in TRUE
@@ -1139,7 +1260,7 @@ class Browser:
                     if entered is not None:
                         self.word, self.row = entered, None
                 continue
-            params = command['params']
+            params = ask_order(command['params'])     # the form asks a param after those its choices name
             if key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
                 self.cmd_top += 1 if key == curses.KEY_NPAGE else -1  # draw() clamps it
             elif key in (curses.KEY_UP, 'k'):

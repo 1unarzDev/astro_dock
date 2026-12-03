@@ -122,7 +122,7 @@ class Choices(unittest.TestCase):
             {'name': 'part', 'description': 'The part.', 'choices_from': "printf 'camera\\tthe zed\\n'"}]})
         seen = {}
 
-        def pick(title, options, current=None):
+        def pick(title, options, current=None, free=False):
             seen['title'] = title
             return None                                   # Esc
 
@@ -138,9 +138,43 @@ class Choices(unittest.TestCase):
         entry = package({'name': 'device', 'params': [{'name': 'part', 'choices_from': 'echo camera'},
                                                       {'name': '--fast', 'type': 'bool'}]})['commands'][0]
         self.assertEqual(cli.fill(HELP, entry, ['lidar']), ['lidar'])
-        self.assertEqual(cli.fill(HELP, entry, ['--fast'], pick=lambda title, options, current=None: options[0][0]),
+        self.assertEqual(cli.fill(HELP, entry, ['--fast'], pick=lambda title, options, **_: options[0][0]),
                          ['--fast', 'camera'])
 
+
+    def test_typing_filters_by_any_case_word_in_the_value_or_its_about(self):
+        options = [('thruster_fl', 'esc at main/12'), ('water_gun', 'switch at main/16'), ('Lights', 'pixel')]
+        for text, want in (('', [0, 1, 2]), ('ESC', [0]), ('main', [0, 1]), ('light', [2]), ('gun main', [1]),
+                           ('gun 12', []), ('ack', [])):
+            with self.subTest(text=text):
+                self.assertEqual(HELP.filtered(options, text), want)
+
+    def test_the_line_picker_takes_a_number_a_name_a_filter_word_or_a_new_value(self):
+        options = [('thruster_fl', 'esc'), ('thruster_fr', 'esc'), ('water_gun', 'switch')]
+        rows = HELP.choice_rows(options)
+        for typed, free, want in ((['2'], False, 'thruster_fr'), (['water_gun'], False, 'water_gun'),
+                                  (['gun'], False, 'water_gun'), (['thr', '2'], False, 'thruster_fr'),
+                                  (['nope', ''], False, None), (['horn'], True, 'horn'),
+                                  (['thruster', '3'], True, 'thruster'), ([''], True, None)):
+            with self.subTest(typed=typed, free=free), mock.patch('builtins.input', side_effect=typed):
+                self.assertEqual(HELP.pick_lines('Pick:', options, rows, io.StringIO(), free), want)
+
+    def test_a_choice_that_names_another_is_asked_after_it_with_its_value_and_kept_in_declared_order(self):
+        entry = package({'name': 'pin set', 'run': 'echo', 'params': [
+            {'name': 'name', 'choices_from': 'echo gun', 'free': 'a new name'},
+            {'name': 'at', 'choices_from': "printf '%s\\n' {kind}/1 ${name}"},     # ${name}: the shell's
+            {'name': 'kind', 'choices': ['an esc', 'switch']}]})['commands'][0]
+        asked = []
+
+        def pick(title, options, current=None, free=False):
+            asked.append((title.split()[2], options, free))
+            return options[0][0]
+
+        self.assertEqual(cli.fill(HELP, entry, ['horn'], pick=pick), ['horn', 'an esc/1', 'an esc'])
+        self.assertEqual(asked, [('kind', [('an esc', ''), ('switch', '')], False),
+                                 ('at', [('an esc/1', '')], False)])
+        self.assertEqual(cli.fill(HELP, entry, [], pick=pick)[0], 'gun')
+        self.assertEqual(asked[2][2], True)                    # name: pick one or type a new one
 
 class StatusHasTheStacks(unittest.TestCase):
     def test_table_and_page(self):

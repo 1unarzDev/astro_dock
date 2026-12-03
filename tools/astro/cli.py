@@ -139,16 +139,16 @@ class NoChoice(Exception):
 
 
 class Cancelled(Exception):
-    """Esc or q in a picker: one line, exit 1."""
+    """Esc in a picker: one line, exit 1."""
 
 
-def choose(title, options, current=None):
+def choose(title, options, current=None, free=False):
     """The value picked from [(value, about)]: an arrow-key list on a terminal under TITLE (what is being
-    chosen), CURRENT marked; Cancelled on Esc/q. Without a terminal the choices are printed and NoChoice
-    is raised."""
-    value = help_module().pick(title, options, current=current)
+    chosen) that typing filters, CURRENT marked; FREE: a typed new value too; Cancelled on Esc. Without a
+    terminal the choices are printed and NoChoice is raised."""
+    value = help_module().pick(title, options, current=current, free=free)
     if value is None:
-        raise Cancelled if options and sys.stdin.isatty() and sys.stdout.isatty() else NoChoice
+        raise Cancelled if (options or free) and sys.stdin.isatty() and sys.stdout.isatty() else NoChoice
     return value
 
 
@@ -647,23 +647,24 @@ def entry_host(robot, command, here, me, inside):
 
 
 def fill(module, command, args, pick=None):
-    """ARGS with each missing required positional param that has choices_from picked (on a terminal; else the
-    choices are printed and NoChoice raised)."""
+    """ARGS with the missing required positional params that have choices (or choices_from) picked, on a
+    terminal (else the choices are printed and NoChoice raised): asked in module.ask_order (a param whose
+    choices_from names {other} after that other, with its value), appended in the declared order."""
     pick = pick or choose
     given = [a for a in args if not a.startswith('-')]
-    args = list(args)
-    for i, param in enumerate(p for p in command['params'] if p['form'] == 'positional'):
-        if i < len(given):
-            continue
-        if not (param.get('choices_from') and module.is_required(param)):
+    positional = [p for p in command['params'] if p['form'] == 'positional']
+    values = {p['name']: value for p, value in zip(positional, given)}
+    todo = []
+    for param in positional[len(given):]:
+        if not ((param.get('choices') or param.get('choices_from')) and module.is_required(param)):
             break
-        options = module.run_choices(param['choices_from'], env=dispatch_env(command))
-        value = pick(f'Pick the {param["name"]} for astro {command["name"]}'
-                     + (f' ({param["description"]})' if param.get('description') else '') + ':',
-                     options, current=shown_default(module, param))
-        args.append(value)
-        given.append(value)
-    return args
+        todo.append(param)
+    for param in module.ask_order(todo):
+        options = module.param_choices(command, param, values)
+        values[param['name']] = pick(f'Pick the {param["name"]} for astro {command["name"]}'
+                                     + (f' ({param["description"]})' if param.get('description') else '') + ':',
+                                     options, current=shown_default(module, param), free=bool(param.get('free')))
+    return list(args) + [values[p['name']] for p in todo]
 
 
 def shown_default(module, param):
@@ -911,6 +912,7 @@ def main(argv=None):
         os.environ['ASTRO_ROBOT'] = argv[1]
     robot, error = load_robot()           # once, before anything imports ROS
     helping.EXTRA = [remote.expand(p) for p in (robot.astro.get('help') or [] if robot else [])]
+    helping.CHOICES_ENV = dispatch_env    # a picker's choices_from runs as its command does
     s = Session(robot, error)
     here = os.environ.get('ASTRO_HERE') == '1'
     if verb == '_choices':
