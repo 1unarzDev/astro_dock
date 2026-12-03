@@ -143,7 +143,7 @@ class SetupRepos(unittest.TestCase):
         self.assertFalse((self.ws / 'src/alpha').exists())
         self.assertNotIn('/src/alpha/', self.excluded())
 
-    def test_selection_host_role_and_vessel(self):
+    def test_selection_host_role_and_robot(self):
         listed = lambda run: [l.split()[0] for l in run.stdout.splitlines() if l.startswith('  ') and not l.lstrip().startswith('$') and ' https:' in l]
         run, _ = self.setup('--dry-run')                                    # no self, no role: all
         self.assertEqual(listed(run), ['alpha'])

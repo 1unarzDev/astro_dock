@@ -1,4 +1,4 @@
-"""`astro rec fetch`: find the bags on every computer of the vessel and copy the picked ones to one of them.
+"""`astro rec fetch`: find the bags on every computer of the robot and copy the picked ones to one of them.
 
 Search: each registry ssh host (its own shell finds the dev container's data root on the host, bagscan.py)
 and this machine (its data root), in parallel with a short timeout; one line per host that can't be reached.
@@ -29,10 +29,10 @@ HERE = 'here'
 
 # ---- search -----------------------------------------------------------------------------------------------
 
-def data_expr(vessel):
-    """The data root as the dev container's shell sees it (config.Vessel.data_root inside the container)."""
-    data = vessel.astro.get('data')
-    n = getattr(vessel, 'instance', 0)
+def data_expr(robot):
+    """The data root as the dev container's shell sees it (config.Robot.data_root inside the container)."""
+    data = robot.astro.get('data')
+    n = getattr(robot, 'instance', 0)
     sub = f'/i{n}' if n else ''
     if not data:
         return '"${ASTRO_DATA:-${ROS_WS:-$PWD}/bags}"' + sub
@@ -42,18 +42,18 @@ def data_expr(vessel):
     return shlex.quote(data) if data.startswith('/') else '"${ROS_WS:-$PWD}"/' + shlex.quote(data)
 
 
-def places(vessel, me):
+def places(robot, me):
     """[(name, spec or None)]: this machine (None) first, then every other registry ssh host with an address."""
-    hosts = vessel.hosts()
+    hosts = robot.hosts()
     out = [(me or HERE, None)]
     return out + [(n, s) for n, s in hosts.items() if s['ssh'] and s['address'] and n != me]
 
 
-def scan_argv(vessel, host, spec):
+def scan_argv(robot, host, spec):
     """ssh argv running bagscan.py (on stdin) in HOST's own shell, against its dev container's data root."""
-    find, container = remote.container_find(vessel, spec)
-    words, target = remote.ssh_base(vessel, host, spec)
-    script = f'{find}python3 - {container} {shlex.quote(data_expr(vessel))}'
+    find, container = remote.container_find(robot, spec)
+    words, target = remote.ssh_base(robot, host, spec)
+    script = f'{find}python3 - {container} {shlex.quote(data_expr(robot))}'
     return words + ['-o', 'BatchMode=yes', target, script]
 
 
@@ -102,16 +102,16 @@ def short(rel):
     return parts[-1]
 
 
-def scan_here(vessel, me):
-    root = vessel.data_root()
+def scan_here(robot, me):
+    root = robot.data_root()
     container = '' if remote.in_container() else config.dev_container()
     alive = bagscan.container_alive(container) if container else bagscan.local_alive
     return parse(me or HERE, bagscan.lines(str(root), alive))
 
 
-def scan_host(vessel, host, spec):
+def scan_host(robot, host, spec):
     try:
-        done = subprocess.run(scan_argv(vessel, host, spec), input=Path(bagscan.__file__).read_text(),
+        done = subprocess.run(scan_argv(robot, host, spec), input=Path(bagscan.__file__).read_text(),
                               capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return dict(parse(host, []), error=f'no answer in {TIMEOUT} s')
@@ -121,12 +121,12 @@ def scan_host(vessel, host, spec):
     return found
 
 
-def search(vessel, me, only=None, say=print):
+def search(robot, me, only=None, say=print):
     """{host: parse()} of this machine and every registry ssh host (ONLY: just those), in parallel; one line
     each for those that can't be searched."""
-    wanted = [(n, s) for n, s in places(vessel, me) if not only or n in only]
+    wanted = [(n, s) for n, s in places(robot, me) if not only or n in only]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(wanted), 1)) as pool:
-        jobs = {n: pool.submit(scan_here, vessel, me) if s is None else pool.submit(scan_host, vessel, n, s)
+        jobs = {n: pool.submit(scan_here, robot, me) if s is None else pool.submit(scan_host, robot, n, s)
                 for n, s in wanted}
         found = {n: job.result() for n, job in jobs.items()}
     for name, result in found.items():
@@ -209,13 +209,13 @@ def one_source(matches, wanted):
 
 # ---- copy -------------------------------------------------------------------------------------------------
 
-def ssh_e(vessel, host, spec):
+def ssh_e(robot, host, spec):
     """(rsync -e words, user@address) reaching HOST's own shell as `astro on` does."""
-    words, target = remote.ssh_base(vessel, host, spec)
+    words, target = remote.ssh_base(robot, host, spec)
     return shlex.join(words + ['-o', 'BatchMode=yes']), target
 
 
-def copy_argv(vessel, src, dest, rel, tty=False):
+def copy_argv(robot, src, dest, rel, tty=False):
     """argv run here copying the bag REL from SRC to DEST ({host, spec (None: here), root}): rsync -a --partial
     (resumable) here, or on DEST's own shell when neither end is here."""
     flags = ['-a', '--partial'] + (['--info=progress2'] if tty else [])
@@ -225,22 +225,22 @@ def copy_argv(vessel, src, dest, rel, tty=False):
     if src['spec'] is None and dest['spec'] is None:
         raise config.Error('the source and destination are both this machine')
     if dest['spec'] is None:
-        shell, target = ssh_e(vessel, src['host'], src['spec'])
+        shell, target = ssh_e(robot, src['host'], src['spec'])
         return ['rsync', *flags, '-e', shell, f'{target}:{src_path}', dest_path]
     if src['spec'] is None:
-        shell, target = ssh_e(vessel, dest['host'], dest['spec'])
+        shell, target = ssh_e(robot, dest['host'], dest['spec'])
         return ['rsync', *flags, '-e', shell, '--rsync-path', f'mkdir -p {shlex.quote(parent)} && rsync',
                 src_path, f'{target}:{dest_path}']
     # Neither is here: DEST pulls from SRC over its own ssh (the operator key there when it has one).
-    _, target = remote.ssh_base(vessel, src['host'], src['spec'])
-    key = vessel.hosts_kind.get('operator_key')
+    _, target = remote.ssh_base(robot, src['host'], src['spec'])
+    key = robot.hosts_kind.get('operator_key')
     script = 'e="ssh -o BatchMode=yes -o ConnectTimeout=8"; '
     if key:
         k = '"$HOME"/.config/' + shlex.quote(str(key))
         script += (f'[ -f {k}/id_ed25519 ] && e="$e -i {k}/id_ed25519 -o UserKnownHostsFile={k}/known_hosts"; ')
     script += (f'mkdir -p {shlex.quote(parent)} && rsync {" ".join(flags)} -e "$e" '
                f'{shlex.quote(f"{target}:{src_path}")} {shlex.quote(dest_path)}')
-    return remote.host_shell(vessel, dest['host'], dest['spec'], script)
+    return remote.host_shell(robot, dest['host'], dest['spec'], script)
 
 
 def plan(items, dest, say=print):
@@ -260,7 +260,7 @@ def plan(items, dest, say=print):
     return out
 
 
-def copy(vessel, found, items, dest_name, me, say=print):
+def copy(robot, found, items, dest_name, me, say=print):
     """Copy ITEMS to DEST_NAME one by one; one summary line and a `rec` log line here. The exit code."""
     dest = found[dest_name]
     todo = plan(items, dest, say)
@@ -271,7 +271,7 @@ def copy(vessel, found, items, dest_name, me, say=print):
     if dest['free'] and total > dest['free']:
         raise config.Error(f'{size_text(total)} picked but {dest_name} has {size_text(dest["free"])} free '
                            '(pick fewer, or free space there)')
-    specs = {n: s for n, s in places(vessel, me)}
+    specs = {n: s for n, s in places(robot, me)}
     end = {'host': dest_name, 'spec': specs.get(dest_name), 'root': dest['root']}
     if end['spec'] is None or any(specs.get(b['host']) is None for b in todo):
         if not shutil.which('rsync'):
@@ -285,7 +285,7 @@ def copy(vessel, found, items, dest_name, me, say=print):
         if end['spec'] is None:                     # a remote end makes its own (--rsync-path, mkdir -p)
             Path(end['root'], item['rel']).parent.mkdir(parents=True, exist_ok=True)
         try:
-            code = subprocess.call(copy_argv(vessel, start, end, item['rel'], tty))
+            code = subprocess.call(copy_argv(robot, start, end, item['rel'], tty))
         except KeyboardInterrupt:
             say('stopped; run the same command again to resume')
             return 130
@@ -297,7 +297,7 @@ def copy(vessel, found, items, dest_name, me, say=print):
                + ', '.join(f'{b["host"]}:{b["id"]}' for b in done) if done else f'fetch to {dest_name}: nothing copied')
     if failed:
         summary += f'; {len(failed)} failed'
-    log.write(vessel.data_root(), 'rec', summary, vessel.astro.get('events') if config.have_ros() else None)
+    log.write(robot.data_root(), 'rec', summary, robot.astro.get('events') if config.have_ros() else None)
     return 1 if failed else 0
 
 
@@ -372,16 +372,16 @@ def select(items, dest, title):
     return curses.wrapper(run)
 
 
-def destinations(vessel, found, me):
+def destinations(robot, found, me):
     """[(host, about)] for the destination picker: this machine, operator hosts, then the others."""
-    hosts = vessel.hosts()
+    hosts = robot.hosts()
     roles = lambda n: hosts.get(n, {}).get('roles', [])
     order = sorted(found, key=lambda n: (n != me and n != HERE, 'operator' not in roles(n), n))
     return [(n, f'{size_text(found[n]["free"])} free  '
                 + ('this machine' if n in (me, HERE) else ' '.join(roles(n)))) for n in order]
 
 
-def wizard(vessel, found, me, pick, sources=None, dest=None):
+def wizard(robot, found, me, pick, sources=None, dest=None):
     items = rows(found, sources)
     if not items:
         print('no bags found')
@@ -394,10 +394,10 @@ def wizard(vessel, found, me, pick, sources=None, dest=None):
         print('nothing picked')
         return 0
     if not dest:
-        options = destinations(vessel, found, me)
+        options = destinations(robot, found, me)
         dest = pick(f'Copy {len(chosen)} bag{"s" if len(chosen) > 1 else ""} '
                     f'({size_text(sum(items[i]["size"] for i in chosen))}) to:', options, current=here)
-    return copy(vessel, found, [items[i] for i in chosen], dest, me)
+    return copy(robot, found, [items[i] for i in chosen], dest, me)
 
 
 class Cancelled(Exception):
@@ -423,17 +423,17 @@ class Usage(config.Error):
     pass
 
 
-def resolve(vessel, me, name):
+def resolve(robot, me, name):
     """A --from/--to name as searched: here, this machine's name, a registry host, or a host's role."""
     if name in (None, '', HERE, me):
         return me or HERE
     try:
-        return remote.place(vessel, name)[0]
+        return remote.place(robot, name)[0]
     except config.Error:
         raise Usage(f'no host {name!r} (astro rec fetch --list names the hosts it searched)') from None
 
 
-def main(vessel, argv, pick, tty=None):
+def main(robot, argv, pick, tty=None):
     """The exit code; PICK(title, options, current) is the destination picker (cli.choose)."""
     try:
         args = parser().parse_args([a for a in argv if a != '--here'])
@@ -442,13 +442,13 @@ def main(vessel, argv, pick, tty=None):
                     '[BAG...|--new|--date YYYY-MM-DD]') from None
     tty = (sys.stdin.isatty() and sys.stdout.isatty()) if tty is None else tty
     me = config.this_host()
-    sources = [resolve(vessel, me, s) for s in args.source] or None
-    dest = resolve(vessel, me, args.dest) if args.dest else None
+    sources = [resolve(robot, me, s) for s in args.source] or None
+    dest = resolve(robot, me, args.dest) if args.dest else None
     quiet = args.json or args.names
     say = (lambda line: print(line, file=sys.stderr)) if quiet else print
     if not quiet:
-        say(f'searching {len(places(vessel, me))} computers for bags ...')
-    found = search(vessel, me, say=say)
+        say(f'searching {len(places(robot, me))} computers for bags ...')
+    found = search(robot, me, say=say)
     if sources:
         missing = [s for s in sources if s not in found]
         if missing:
@@ -473,7 +473,7 @@ def main(vessel, argv, pick, tty=None):
                 print('copy with: astro rec fetch [--from HOST] [--to HOST] BAG... | --new | --date YYYY-MM-DD')
         return 0 if args.listing else 2
     if not copying:
-        return wizard(vessel, found, me, pick, sources, dest)
+        return wizard(robot, found, me, pick, sources, dest)
     picked = []
     for wanted in args.bags:
         matches = [b for b in find(items, wanted) if b['host'] != to] or find(items, wanted)
@@ -485,4 +485,4 @@ def main(vessel, argv, pick, tty=None):
             say('no bags match' + (f' --date {args.date}' if args.date else '') + (' --new' if args.new else ''))
         seen = {b['rel'] for b in picked}
         picked += [b for b in chosen if not (b['rel'] in seen or seen.add(b['rel']))]
-    return copy(vessel, found, picked, to, me, say)
+    return copy(robot, found, picked, to, me, say)

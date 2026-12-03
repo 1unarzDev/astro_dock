@@ -1,8 +1,8 @@
 """`astro on NAME [cmd...]` and `astro sim VERB`: where a command runs.
 
-NAME is a registry host of the vessel (exact name, else a unique substring; any vessel's registry when the
-current one has none) reached over ssh, then `docker exec` into its dev container; or a vessel profile
-whose registry has no ssh host (the sim), run on this machine with that vessel's environment: inside the
+NAME is a registry host of the robot (exact name, else a unique substring; any robot's registry when the
+current one has none) reached over ssh, then `docker exec` into its dev container; or a robot profile
+whose registry has no ssh host (the sim), run on this machine with that robot's environment: inside the
 registry host's `container:` when it names one, else this checkout's dev container, else (already in a
 container with ROS) right here."""
 import contextlib
@@ -29,42 +29,38 @@ def _members(root):
     return sorted(d.name for d in Path(root).iterdir() if (d / 'profile.yaml').exists()) if root else []
 
 
-def find_host(name):
-    """(vessel, host name, spec) for NAME among the registry hosts."""
-    try:
-        here = config.Vessel()
-        vessels = [here]
-    except config.Error:
-        here, vessels = None, []
+def find_host(here, name):
+    """(robot, host name, spec) for NAME among the registry hosts: HERE's (the current robot, or None) first."""
+    robots = [here] if here else []
     root = config.profiles_root()
     for member in _members(root):
         if not here or member != here.name:
             try:
-                vessels.append(config.Vessel(member))
+                robots.append(config.Robot(member))
             except config.Error:
                 continue
     for exact in (True, False):
-        for vessel in vessels:
-            hosts = vessel.hosts()
+        for robot in robots:
+            hosts = robot.hosts()
             found = [h for h in hosts if (h == name if exact else name in h) and hosts[h]['ssh']]
             if len(found) == 1:
-                return vessel, found[0], hosts[found[0]]
+                return robot, found[0], hosts[found[0]]
             if len(found) > 1:
-                raise config.Error(f'{name!r} matches several hosts of {vessel.name}: {", ".join(found)}')
-    listed = sorted({h for v in vessels for h, s in v.hosts().items() if s['ssh']})
+                raise config.Error(f'{name!r} matches several hosts of {robot.name}: {", ".join(found)}')
+    listed = sorted({h for v in robots for h, s in v.hosts().items() if s['ssh']})
     raise config.Error(f'no ssh host matches {name!r} (hosts: {", ".join(listed) or "none"}; '
-                       f'local vessels: {", ".join(local_vessels()) or "none"})')
+                       f'local robots: {", ".join(local_robots()) or "none"})')
 
 
-def local_vessels():
+def local_robots():
     out = []
     for member in _members(config.profiles_root()):
         try:
-            vessel = config.Vessel(member)
+            robot = config.Robot(member)
         except config.Error:
             continue
-        hosts = vessel.hosts()
-        if vessel.registry and hosts and not any(spec['ssh'] for spec in hosts.values()):
+        hosts = robot.hosts()
+        if robot.registry and hosts and not any(spec['ssh'] for spec in hosts.values()):
             out.append(member)
     return out
 
@@ -97,36 +93,36 @@ def mux_options():
     return ['-o', 'ControlMaster=auto', '-o', f'ControlPersist={MUX_PERSIST_S}', '-o', f'ControlPath={path}/%C']
 
 
-def ssh_base(vessel, host, spec):
+def ssh_base(robot, host, spec):
     """(ssh words, target) reaching HOST's own shell: the operator key and the via jump host when set, over
     a shared connection (mux_options)."""
     if not spec['address']:
-        raise config.Error(f'{host} has no address in {vessel.registry}')
+        raise config.Error(f'{host} has no address in {robot.registry}')
     target = f'{spec["user"]}@{spec["address"]}' if spec['user'] else spec['address']
     words = ['ssh', '-o', 'ConnectTimeout=8'] + mux_options()   # an unreachable host fails in seconds, never hangs
-    key_dir = vessel.hosts_kind.get('operator_key')
+    key_dir = robot.hosts_kind.get('operator_key')
     if key_dir:
         base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / str(key_dir)
         if (base / 'id_ed25519').exists():
             words += ['-i', str(base / 'id_ed25519'), '-o', f'UserKnownHostsFile={base / "known_hosts"}']
     if spec['via']:
-        via = vessel.hosts().get(spec['via'])
+        via = robot.hosts().get(spec['via'])
         if via and via['address']:
             words += ['-J', f'{via["user"]}@{via["address"]}' if via['user'] else via['address']]
     return words, target
 
 
-def host_shell(vessel, host, spec, script):
+def host_shell(robot, host, spec, script):
     """argv running SCRIPT (bash) in HOST's own shell over ssh, outside its container (clocks, chrony)."""
-    words, target = ssh_base(vessel, host, spec)
+    words, target = ssh_base(robot, host, spec)
     return words + ['-o', 'BatchMode=yes', target, 'bash -c ' + shlex.quote(script)]
 
 
-def container_find(vessel, spec):
+def container_find(robot, spec):
     """(shell that sets c, the container word) naming a registry host's dev container in its own shell."""
-    name = spec['container'] or (vessel.hosts_kind.get('container') or {}).get('name') \
+    name = spec['container'] or (robot.hosts_kind.get('container') or {}).get('name') \
         or config.compose_default_container()
-    project = vessel.hosts_kind.get('compose_project')
+    project = robot.hosts_kind.get('compose_project')
     find = ''
     if not spec['container']:   # the dev service of the host's compose project, else any compose dev service, else the name
         dev = '--filter label=com.docker.compose.service=dev'
@@ -136,11 +132,11 @@ def container_find(vessel, spec):
     return find, (f'"${{c:-{name}}}"' if find else shlex.quote(name))
 
 
-def ssh_command(vessel, host, spec, cmd, tty, light=False):
+def ssh_command(robot, host, spec, cmd, tty, light=False):
     """argv running CMD (none: a shell) in HOST's dev container. LIGHT: without the container's BASH_ENV
     shell setup (ROS, DDS pinning: seconds on a robot computer), for scripts that need no ROS."""
-    words, target = ssh_base(vessel, host, spec)
-    find, container = container_find(vessel, spec)
+    words, target = ssh_base(robot, host, spec)
+    find, container = container_find(robot, spec)
     words += ['-t'] if tty else []
     tz = '-e TZ="$(tail -n1 /etc/localtime 2>/dev/null)" '   # one clock: the container keeps its host's
     tz += '-e BASH_ENV= ' if light else ''
@@ -150,13 +146,15 @@ def ssh_command(vessel, host, spec, cmd, tty, light=False):
     return words + [target, remote]
 
 
-def local_env(vessel, inside):
-    """The vessel's variables; paths stay as written (~, workspace-relative) when they cross into a container."""
-    env = vessel.env()
+def local_env(robot, inside):
+    """The robot's variables; paths stay as written (~, workspace-relative) when they cross into a container,
+    whose own shell resolves the network env and registry from ASTRO_ROBOT (dev.bashrc)."""
+    env = robot.env()
     if not inside:
-        env.pop('ASTRO_DATA', None)               # the container resolves its own data root from the profile
-        raw = vessel.state_raw() if vessel.astro.get('state') else ''
-        for key in ('ASTRO_STATE', str(vessel.astro.get('state_env') or '')):
+        for key in ('ASTRO_DATA', 'ASTRO_NETWORK_ENV', 'ASTRO_REGISTRY', 'ASTRO_VESSEL'):
+            env.pop(key, None)                    # the container resolves its own from the profile
+        raw = robot.state_raw() if robot.astro.get('state') else ''
+        for key in ('ASTRO_STATE', str(robot.astro.get('state_env') or '')):
             if key in env and raw:
                 env[key] = raw
         layers = [container_path(layer) for layer in env.get('TETHER_MAP', '').split(':')]
@@ -184,13 +182,13 @@ def in_container():
     return Path('/.dockerenv').exists() or bool(os.environ.get('ROS_DISTRO'))
 
 
-def local_words(vessel, container, cmd, tty, light=False):
-    """(argv, env) running `bash -c cmd` (no cmd: a shell) with the vessel's environment on this machine:
+def local_words(robot, container, cmd, tty, light=False):
+    """(argv, env) running `bash -c cmd` (no cmd: a shell) with the robot's environment on this machine:
     in CONTAINER, else this checkout's dev container, else right here when already in a container. LIGHT:
     as ssh_command."""
     if not container and in_container():
         args = ['bash', '-c', cmd] if cmd else ['bash', '-i']
-        env = dict(os.environ, **local_env(vessel, True))
+        env = dict(os.environ, **local_env(robot, True))
         if light:
             env.pop('BASH_ENV', None)
         return args, env
@@ -198,11 +196,11 @@ def local_words(vessel, container, cmd, tty, light=False):
         container = config.dev_container()
         if not container:
             raise config.Error('no running dev container for this checkout (start it, or name one with '
-                               f'container: on the {vessel.name} registry host)')
+                               f'container: on the {robot.name} registry host)')
     words = ['docker', 'exec', '-it' if tty else '-i'] + (['-e', 'BASH_ENV='] if light else [])
     if log.posix_tz():
         words += ['-e', f'TZ={log.posix_tz()}']      # one clock: the container keeps the host's
-    for key, value in local_env(vessel, False).items():
+    for key, value in local_env(robot, False).items():
         words += ['-e', f'{key}={value}']
     return words + [container, 'bash'] + (['-c', cmd] if cmd else []), None
 
@@ -217,33 +215,34 @@ def is_here(host, spec, me=None):
     return bool(host) and (host == me or host == 'localhost' or str(spec.get('address') or '') in LOCAL_ADDRESSES)
 
 
-def place(vessel, host):
-    """(name, spec) of HOST in the vessel's registry: a host name, else the one host with that role."""
-    hosts = vessel.hosts()
+def place(robot, host):
+    """(name, spec) of HOST in the robot's registry: a host name, else the one host with that role."""
+    hosts = robot.hosts()
     if host in hosts:
         return host, hosts[host]
     found = [h for h, spec in hosts.items() if host in spec['roles']]
     if len(found) != 1:
-        raise config.Error(f'{host!r} is {"several hosts" if found else "no host or role"} of {vessel.name} '
+        raise config.Error(f'{host!r} is {"several hosts" if found else "no host or role"} of {robot.name} '
                            f'({", ".join(found or hosts) or "no registry"})')
     return found[0], hosts[found[0]]
 
 
-def words(vessel, host, spec, cmd, tty=False, light=False):
+def words(robot, host, spec, cmd, tty=False, light=False):
     """(argv, env) running `bash -c cmd` in HOST's dev container: ssh + docker exec, or here when HOST is this
     machine (its own host shell must not ssh to itself) or has ssh: false. LIGHT: as ssh_command."""
     if spec['ssh'] and not is_here(host, spec):
-        return ssh_command(vessel, host, spec, [cmd] if cmd else [], tty, light), None
-    return local_words(vessel, spec['container'], cmd, tty, light)
+        return ssh_command(robot, host, spec, [cmd] if cmd else [], tty, light), None
+    return local_words(robot, spec['container'], cmd, tty, light)
 
 
-def home_words(vessel, home, args, tty, env=None):
+def home_words(robot, home, args, tty, env=None):
     """(host name, argv, env) running `astro ARGS` on HOME (a registry host or role) in its dev container,
     with ENV's variables set. ASTRO_HERE=1 keeps it there."""
-    host, spec = place(vessel, home)
-    sets = ''.join(f'{k}={shlex.quote(str(v))} ' for k, v in (env or {}).items())
+    host, spec = place(robot, home)
+    env = {'ASTRO_ROBOT': robot.name, **(env or {})}         # the same robot there
+    sets = ''.join(f'{k}={shlex.quote(str(v))} ' for k, v in env.items())
     cmd = f'ASTRO_HERE=1 {sets}astro' + ''.join(' ' + shlex.quote(a) for a in args)
-    argv, env = words(vessel, host, spec, cmd, tty)
+    argv, env = words(robot, host, spec, cmd, tty)
     return host, argv, env
 
 
@@ -255,9 +254,9 @@ def home_words(vessel, home, args, tty, env=None):
 MARK_TIMEOUT = 20      # seconds a forwarded mark's ssh may take
 
 
-def pending_path(vessel):
+def pending_path(robot):
     base = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
-    return base / 'astro' / f'{vessel.name}-marks.pending'
+    return base / 'astro' / f'{robot.name}-marks.pending'
 
 
 @contextlib.contextmanager
@@ -269,8 +268,8 @@ def _locked(path):
         yield handle
 
 
-def queue_mark(vessel, at, text):
-    path = pending_path(vessel)
+def queue_mark(robot, at, text):
+    path = pending_path(robot)
     with _locked(path) as handle:
         handle.write(f'{at}\t{" ".join(str(text).split())}\n')
         handle.flush()
@@ -278,10 +277,10 @@ def queue_mark(vessel, at, text):
     return path
 
 
-def send_mark(vessel, home, at, words):
+def send_mark(robot, home, at, words):
     """True when `astro mark --at AT WORDS` ran on HOME (exit 0) within MARK_TIMEOUT s."""
     try:
-        _, argv, env = home_words(vessel, home, ['mark', '--at', at, *words], False)
+        _, argv, env = home_words(robot, home, ['mark', '--at', at, *words], False)
         done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=MARK_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired, config.Error):
@@ -289,16 +288,16 @@ def send_mark(vessel, home, at, words):
     return done.returncode == 0
 
 
-def replay_marks(vessel, home):
+def replay_marks(robot, home):
     """Send the pending marks to HOME in order, keeping those from the first failure on. (sent, left)."""
-    path = pending_path(vessel)
+    path = pending_path(robot)
     if not path.exists():
         return 0, 0
     with _locked(path) as handle:
         rows = [line.rstrip('\n').split('\t', 1) for line in handle if '\t' in line]
         sent = 0
         for at, text in rows:
-            if not send_mark(vessel, home, at, text.split()):
+            if not send_mark(robot, home, at, text.split()):
                 break
             sent += 1
         handle.seek(0)
@@ -314,12 +313,12 @@ def replay_marks(vessel, home):
     return sent, len(rows) - sent
 
 
-def deliver_mark(vessel, home, at, words):
+def deliver_mark(robot, home, at, words):
     """The background half of a forwarded mark: send it, else keep it pending and say so in one line."""
-    if send_mark(vessel, home, at, words):
-        replay_marks(vessel, home)
+    if send_mark(robot, home, at, words):
+        replay_marks(robot, home)
         return 0
-    path = queue_mark(vessel, at, ' '.join(words))
+    path = queue_mark(robot, at, ' '.join(words))
     print(f'astro mark: {home} not reachable; kept in {path} (sent on the next forwarded command or astro sync)',
           file=sys.stderr)
     return 1
@@ -334,25 +333,26 @@ def mark_time(at):
     return when.astimezone().replace(tzinfo=None) if when.tzinfo else when
 
 
-def on(name, cmd):
+def on(here, name, cmd):
+    """`astro on NAME [cmd]`: HERE is the current robot (or None)."""
     tty = _tty()
     root = config.profiles_root()
-    if name in _members(root) and name in local_vessels():
-        vessel = config.Vessel(name)
-        container = next((s['container'] for s in vessel.hosts().values() if s['container']), '')
-        argv, env = local_words(vessel, container, ' '.join(cmd), tty)
+    if name in _members(root) and name in local_robots():
+        robot = config.Robot(name)
+        container = next((s['container'] for s in robot.hosts().values() if s['container']), '')
+        argv, env = local_words(robot, container, ' '.join(cmd), tty)
         if env is not None:
             os.execvpe(argv[0], argv, env)
         return subprocess.call(argv)
-    vessel, host, spec = find_host(name)
-    return subprocess.call(ssh_command(vessel, host, spec, cmd, tty))
+    robot, host, spec = find_host(here, name)
+    return subprocess.call(ssh_command(robot, host, spec, cmd, tty))
 
 
-def start(root=config.WS, run=subprocess.call):
-    """`astro start`: a shell in this checkout's dev container, in this terminal with the vessel's environment
+def start(root=config.WS, run=subprocess.call, robot=None):
+    """`astro start`: a shell in this checkout's dev container, in this terminal with the robot's environment
     (as `astro on` gives one). A running container opens as it is and a stopped one is started as it is
     (`docker start`): neither is rebuilt or recreated. Only with no container at all is one created: prebuild.sh
-    first, every time (it writes the vessel's ROS domain, container name and config dir from the profile; an
+    first, every time (it writes the robot's ROS domain, container name and config dir from the profile; an
     old override or a missing .env would give Compose's generic defaults), then `devcontainer up`, else
     `docker compose up -d --no-recreate dev`."""
     if in_container():
@@ -370,7 +370,7 @@ def start(root=config.WS, run=subprocess.call):
             raise config.Error(f'the dev container {stopped} did not start (docker logs {stopped} says why)')
     if not container:
         dev = Path(root) / '.devcontainer'
-        print('astro start: no dev container yet; prebuild.sh writes its settings from the vessel profile first')
+        print('astro start: no dev container yet; prebuild.sh writes its settings from the robot profile first')
         code = run([str(dev / 'prebuild.sh')])
         if code:
             return code
@@ -384,14 +384,10 @@ def start(root=config.WS, run=subprocess.call):
         container = config.dev_container(root)
         if not container:
             raise config.Error('the dev container did not come up (docker ps shows what runs)')
-    try:
-        vessel = config.Vessel()
-    except config.Error:
-        vessel = None                     # no profile set yet: a plain shell, no vessel environment
-    if vessel is None:
+    if robot is None:                     # no profile set yet: a plain shell, no robot environment
         argv = ['docker', 'exec', '-it' if _tty() else '-i', container, 'bash']
     else:
-        argv, _ = local_words(vessel, container, '', _tty())
+        argv, _ = local_words(robot, container, '', _tty())
     os.execvp(argv[0], argv)
 
 
@@ -409,30 +405,30 @@ def expand(text, env=None):
     return os.path.expanduser(VAR.sub(one, str(text)))
 
 
-def sim_vessel():
+def sim_robot():
     wanted = os.environ.get('ASTRO_SIM')
     if wanted:
-        return config.Vessel(wanted)
+        return config.Robot(wanted)
     found = []
     for member in _members(config.profiles_root()):
         try:
-            vessel = config.Vessel(member)
+            robot = config.Robot(member)
         except config.Error:
             continue
-        if vessel.astro.get('sim'):
-            found.append(vessel)
+        if robot.astro.get('sim'):
+            found.append(robot)
     if len(found) != 1:
-        raise config.Error('no vessel profile has astro.sim (the sim backend command: CMD up|down|status)'
+        raise config.Error('no robot profile has astro.sim (the sim backend command: CMD up|down|status)'
                            if not found else f'several profiles have astro.sim ({", ".join(v.name for v in found)}); '
                                              'set ASTRO_SIM=NAME')
     return found[0]
 
 
 def sim(verb, args):
-    vessel = sim_vessel()
-    command = vessel.astro.get('sim')
+    robot = sim_robot()
+    command = robot.astro.get('sim')
     if not command:
-        raise config.Error(f'vessel profile {vessel.name} has no astro.sim (the sim backend command)')
-    env = dict(os.environ, **vessel.env())
+        raise config.Error(f'robot profile {robot.name} has no astro.sim (the sim backend command)')
+    env = dict(os.environ, **robot.env())
     words = shlex.split(expand(command, env)) + [verb] + list(args)
     return subprocess.call(words, env=env)

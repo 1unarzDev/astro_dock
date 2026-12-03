@@ -12,7 +12,7 @@ git clone --recurse-submodules https://github.com/1unarzDev/astro_dock.git && cd
 ./setup.linux.sh                    # asks before each stage; --dry-run previews them
 tools/bin/astro start               # starts the dev container and opens a shell in it
 astro profile sync URL REF          # point this machine at your profile set
-astro profile                       # which host and vessel this is
+astro profile                       # which host and robot this is
 ```
 
 On Windows or macOS use `setup.windows.bat` or `./setup.mac.sh` with Docker Desktop running. This repository is the

@@ -20,7 +20,6 @@ class Start(unittest.TestCase):
         (self.root / '.devcontainer').mkdir()
         patches = [mock.patch.object(remote, 'in_container', return_value=False),
                    mock.patch.object(remote, '_tty', return_value=True),
-                   mock.patch.object(config, 'Vessel', side_effect=config.Error('no profile')),
                    mock.patch.object(remote.os, 'execvp')]
         for patch in patches:
             patch.start()
@@ -66,7 +65,7 @@ class Start(unittest.TestCase):
         assert self.ran == [[str(self.root / '.devcontainer' / 'prebuild.sh')],
                             ['devcontainer', 'up', '--workspace-folder', str(self.root)]]
         assert remote.os.execvp.call_args[0][1][-2:] == ['abc123', 'bash']
-        # an old override exists and no devcontainer CLI: prebuild still runs first (the vessel's domain and
+        # an old override exists and no devcontainer CLI: prebuild still runs first (the robot's domain and
         # config dir come from it), then compose creates it, never recreating one
         (self.root / '.devcontainer' / 'docker-compose.override.yml').write_text('')
         self.ran.clear()

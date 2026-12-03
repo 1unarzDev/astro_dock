@@ -50,7 +50,8 @@ Usage: ./setup.linux.sh [options]
 Options:
   --dry-run                 Print commands without running them
   --components LIST         clock,docker,gpu,devices,devtools,deps,mdns,compose,repos,gateway,boat,jetson,operator-key
-  --vessel NAME             The vessel profile (default: this machine's, as ./hw.sh whoami finds it)
+  --robot NAME              The robot profile (default: this machine's, as ./hw.sh whoami finds it;
+                            --vessel is its old name)
   --host NAME               This machine's registry host, or any other name for a generic control
                             station (default: found by hostname, MAC or boat-LAN address)
   --role ROLE               Repos stage: the role whose repositories to add to repos.all (repeatable;
@@ -71,12 +72,12 @@ while (($#)); do
             [[ $# -gt 0 ]] || { echo "--components requires a value" >&2; exit 2; }
             COMPONENTS="$1"
             ;;
-        --vessel|--host|--role)
+        --robot|--vessel|--host|--role)
             option="$1"
             shift
             [[ $# -gt 0 ]] || { echo "$option requires a value" >&2; exit 2; }
             case "$option" in
-                --vessel) export ASTRO_VESSEL="$1" ;;
+                --robot|--vessel) export ASTRO_ROBOT="$1" ;;
                 --host) export ASTRO_HOST="$1" ;;
                 --role) ROLES+=(--role "$1") ;;
             esac

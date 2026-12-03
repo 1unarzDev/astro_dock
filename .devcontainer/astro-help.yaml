@@ -10,7 +10,7 @@ commands:
     run: astro help
     summary: Look up any command, fill in its options and run it from one screen; use it whenever you forget how something works.
     notes: Arrow keys move, Enter opens a command, r runs it. For one command in plain text, type astro COMMAND --help.
-    details: Reads every help.yaml of the workspace packages, plus the extra files the vessel profile lists under astro.help.
+    details: Reads every help.yaml of the workspace packages, plus the extra files the robot profile lists under astro.help.
     params:
       - name: --list
         type: bool
@@ -35,9 +35,9 @@ commands:
       The container is this checkout's dev service (ASTRO_CONTAINER, .devcontainer/.env, else the one Compose
       labels as this checkout's). A running one opens as it is and a stopped one is started as it is (docker
       start); neither is rebuilt or recreated. Only with none at all is one created: prebuild.sh first (the
-      vessel's ROS domain, names and config dir from the profile), then devcontainer up, else docker compose up
+      robot, names and config dir from the profile), then devcontainer up, else docker compose up
       -d --no-recreate dev.
-      The shell gets the vessel profile's environment, as astro on does.
+      The shell gets the robot profile's environment, as astro on does.
     examples:
       - astro start
 
@@ -46,7 +46,7 @@ commands:
     summary: Open a terminal on one of the robot's computers (or run one command there), from wherever you are.
     notes: Pick the computer by name, or a unique part of it. With the simulator selected, it runs right here.
     ros: ssh USER@HOST docker exec -it CONTAINER bash
-    details: The host is a registry host of the vessel profile; a vessel without ssh hosts (the sim) runs the shell here with its environment.
+    details: The host is a registry host of the robot profile; a robot without ssh hosts (the sim) runs the shell here with its environment.
     params:
       - {name: host, choices_from: 'astro _choices on', description: 'Which computer of the robot to open, e.g. a part of its name or sim; leave empty to pick from a list.'}
       - {name: cmd, type: list, required: false, description: 'One command to run there instead of a terminal, e.g. astro test list.'}
@@ -54,13 +54,38 @@ commands:
       - astro on sim
       - astro on sim astro test list
 
+  - name: use
+    run: astro use
+    summary: Open a terminal here that works on another robot, such as the simulator, while this one stays as it is.
+    notes: The prompt starts with [ROBOT:DOMAIN]; every astro and ros2 command in it reaches that robot only. Type exit to go back.
+    ros: bash -i with the robot's environment (ASTRO_ROBOT, ROS_DOMAIN_ID, ROS_AUTOMATIC_DISCOVERY_RANGE, ...)
+    details: >-
+      The robot for one command is astro --robot R VERB; for a shell, ASTRO_ROBOT=R; else ASTRO_VESSEL (its old
+      name); else this computer's own robot. astro applies the robot's environment (astro env R) to itself and
+      everything it starts, and refuses to run when the shell's ROS_DOMAIN_ID is another robot's.
+    params:
+      - {name: robot, required: false, choices_from: 'astro _choices robots', description: 'Which robot the terminal is for, e.g. sim; leave empty for the current one.'}
+    examples:
+      - astro use sim
+
+  - name: env
+    run: astro env
+    summary: Print the settings a robot's terminal gets, as export lines a script or shell can load.
+    notes: eval "$(astro env sim)" turns the current shell into one for that robot, as astro use does.
+    ros: export ROS_DOMAIN_ID=N ROS_AUTOMATIC_DISCOVERY_RANGE=... (one line per variable)
+    details: ASTRO_ROBOT, ROS_DOMAIN_ID (a sim instance N counts down from the profile's), the discovery range, ASTRO_NETWORK_ENV, ASTRO_REGISTRY, the data dir and state file (and astro.state_env), ASTRO_SIM_TIME, and the profile's astro.env.
+    params:
+      - {name: robot, required: false, choices_from: 'astro _choices robots', description: 'Which robot to print the settings of, e.g. sim; leave empty for the current one.'}
+    examples:
+      - astro env sim
+
   - name: up
     run: astro up
     summary: Start the robot's software (each part on the computer it belongs to) and wait until it's running. Run this first after power-on.
     notes: Each part prints one line, "up" when it is running or FAILED with the end of its log (see astro logs NAME). It keeps running if your connection drops.
     ros: ssh USER@HOST docker exec CONTAINER bash -c 'setsid -f ros2 launch PKG FILE.launch.py ARGS > LOG'; ros2 topic hz TOPIC
     details: >-
-      The parts are the vessel profile's astro.stacks, started in order with their needs first; a part is up when
+      The parts are the robot profile's astro.stacks, started in order with their needs first; a part is up when
       its ready topics publish (at most 60 s each). Each runs in a private tmux server (tmux -L astro) when the
       container has tmux, else under setsid; its log is DATA/DATE/stacks/NAME.log. A part whose ready topics already
       publish without astro's own process (started by hand) is used, not started twice; before starting
@@ -116,7 +141,7 @@ commands:
     notes: Use a short label so you can find it later, e.g. astro rec start lean lake. Stop it with astro rec stop.
     ros: ros2 bag record -s mcap -d 300 -o DIR TOPIC... (or -a)
     details: >-
-      Records an mcap bag in 300 s splits into DATA/DATE/bags/HHMMSS-LABEL. Presets come from the vessel
+      Records an mcap bag in 300 s splits into DATA/DATE/bags/HHMMSS-LABEL. Presets come from the robot
       profile's astro.bags file; the events topic is always recorded. Outside ROS it runs on the profile's
       astro.home host; --here runs it here.
     params:
@@ -173,7 +198,7 @@ commands:
     ros: "ros2 topic pub --once /events std_msgs/msg/String \"{data: 'HH:MM:SS  mark  TEXT'}\""
     details: >-
       Published on the events topic. Outside ROS it runs on the profile's astro.home host in the background
-      (ssh killed after 20 s); a failed one is kept in ~/.local/state/astro/VESSEL-marks.pending and sent after
+      (ssh killed after 20 s); a failed one is kept in ~/.local/state/astro/ROBOT-marks.pending and sent after
       the next forwarded command or astro sync. --here runs it here.
     params:
       - {name: text, type: list, description: 'What happened, in your own words, e.g. wind picked up from north.'}
@@ -194,7 +219,7 @@ commands:
     notes: Start with astro test list, and astro test status for what to do next; a passive "watch" test just watches while you drive by hand, for small spaces. Each test ends with the astro apply line that saves its result.
     ros: ros2 topic pub /EFFORT geometry_msgs/msg/Twist ... (20 Hz) while ros2 topic echo /ODOM
     details: >-
-      Tests and groups come from the vessel profile's astro.tests file; Ctrl-C sends neutral. The software it
+      Tests and groups come from the robot profile's astro.tests file; Ctrl-C sends neutral. The software it
       needs (the profile's astro.test_needs, or a test's own needs) starts first. Each test prints its control
       layer and old -> new values; a test with rec: records a bag while it runs. A watch test publishes nothing:
       it fits from the operator's steady single-axis holds until its levels are covered. Outside ROS it runs on the profile's astro.home host, and keeps running if
@@ -239,7 +264,7 @@ commands:
     summary: Pack today's settings, results and log into one file, to share or to replay the day in the simulator.
     notes: It prints the file's name and, if your team set one, the next step to run with it.
     ros: tar czf bundle.tgz STATE DATA/DATE
-    details: A tgz of the state file and DATA/DATE; then prints the vessel profile's astro.bundle_next with {bundle} replaced. Outside ROS it runs on astro.home; --here runs it here.
+    details: A tgz of the state file and DATA/DATE; then prints the robot profile's astro.bundle_next with {bundle} replaced. Outside ROS it runs on astro.home; --here runs it here.
     params:
       - {name: --bags, type: bool, description: 'Also include today''s recordings in the file (it gets large).'}
 
@@ -431,7 +456,7 @@ commands:
       - name: --non-interactive
         type: bool
         description: No prompts (needs --yes).
-      - name: --vessel
+      - name: --robot
         default: auto
         description: Which robot this computer belongs to; auto finds it.
       - name: --host
@@ -450,20 +475,20 @@ commands:
   - name: profile
     run: $ROS_WS/hw.sh whoami
     summary: Show which robot and which computer astro thinks this is, and how it decided.
-    notes: If it guessed wrong, set the robot with ASTRO_VESSEL or run astro profile sync.
+    notes: If it guessed wrong, pick the robot with astro --robot R (or ASTRO_ROBOT), or run astro profile sync.
     params:
       - {name: --root, type: bool, description: 'Print only the folder the robot settings come from.'}
       - {name: --registry, type: bool, description: 'Print only the file listing the robot''s computers.'}
   - name: profile env
     run: $ROS_WS/hw.sh env
     summary: Show the robot's network settings, or one of them such as a computer's address.
-    details: The vessel's network env path, or one key, or a role address as <ROLE>_IP.
+    details: The robot's network env path, or one key, or a role address as <ROLE>_IP.
     params:
       - {name: key, required: false, description: 'One network setting or computer address to print, e.g. ROUTER_IP.', free: keys come from the profile env file}
   - name: profile show
     run: $ROS_WS/hw.sh profile show
     summary: Show all of a robot's settings as astro sees them, without passwords.
-    details: The merged vessel profile (its extends chain), secrets left out.
+    details: The merged robot profile (its extends chain), secrets left out.
     params:
       - {name: name, default: auto, description: 'Which robot''s settings to show, e.g. sim; auto is this computer''s robot.', free: profile names come from the profile set}
   - name: profile sync
@@ -480,7 +505,7 @@ commands:
     notes: Run it in this computer's own terminal, not inside the container. Try --dry-run first; it shows the way to each computer, what would change there and whether it rebuilds, and sends nothing.
     details: >-
       REPO is any src/REPO, astro_dock (the workspace) or profiles (also pins the host's ASTRO_PROFILES_REF).
-      Each boat host that runs it is reached by ssh straight, else through its registry jump or the vessel's
+      Each boat host that runs it is reached by ssh straight, else through its registry jump or the robot's
       operator station as a jump; the route prints first. The working tree goes as a git bundle, checked out on
       field/DATE after the host's own edits are backed up; then one colcon build per host of the packages that
       need it, and one result line per host. hw.sh hosts apply returns the hosts to main.
@@ -535,7 +560,7 @@ commands:
     summary: See how one piece of robot hardware (radio, router, computers) is set up right now, without changing it.
     notes: astro device kinds lists the hardware you can pick.
     details: >-
-      The kinds come from the vessel profile, each with its driver; hw.sh KIND VERB is the same. Profiles live
+      The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same. Profiles live
       where ~/.config/astro/profiles.env says (ASTRO_PROFILES, or ASTRO_PROFILES_URL at ASTRO_PROFILES_REF);
       secrets in ~/.config/astro/secrets.env (mode 600).
     params:
@@ -548,7 +573,7 @@ commands:
     run: $ROS_WS/hw.sh device plan
     level: setup
     summary: Preview what device apply would change on one piece of hardware, without changing it.
-    details: The kinds come from the vessel profile, each with its driver; hw.sh KIND VERB is the same.
+    details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
     params:
       - {name: kind, choices_from: '$ROS_WS/hw.sh device kinds', description: 'Which piece of hardware to look at, e.g. radio; leave empty to pick.'}
       - {name: args, type: list, required: false, description: 'Extra options for that hardware, e.g. --verbose (astro device plan KIND --help).'}
@@ -560,7 +585,7 @@ commands:
     level: setup
     summary: Set up one piece of hardware the way the robot's settings say it should be.
     notes: Run device plan first to see the changes; device rollback undoes them.
-    details: The kinds come from the vessel profile, each with its driver; hw.sh KIND VERB is the same.
+    details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
     params:
       - {name: kind, choices_from: '$ROS_WS/hw.sh device kinds', description: 'Which piece of hardware to set up, e.g. radio; leave empty to pick.'}
       - {name: args, type: list, required: false, description: 'Extra options for that hardware, e.g. --verbose (astro device apply KIND --help).'}
@@ -570,7 +595,7 @@ commands:
   - name: device verify
     run: $ROS_WS/hw.sh device verify
     summary: Check that one piece of hardware is set up the way the robot's settings say; it lists anything that differs.
-    details: The kinds come from the vessel profile, each with its driver; hw.sh KIND VERB is the same.
+    details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
     params:
       - {name: kind, choices_from: '$ROS_WS/hw.sh device kinds', description: 'Which piece of hardware to check, e.g. radio; leave empty to pick.'}
       - {name: args, type: list, required: false, description: 'Extra options for that hardware, e.g. --verbose (astro device verify KIND --help).'}
@@ -581,7 +606,7 @@ commands:
     run: $ROS_WS/hw.sh device rollback
     level: setup
     summary: Undo the last device apply on one piece of hardware.
-    details: The kinds come from the vessel profile, each with its driver; hw.sh KIND VERB is the same.
+    details: The kinds come from the robot profile, each with its driver; hw.sh KIND VERB is the same.
     params:
       - {name: kind, choices_from: '$ROS_WS/hw.sh device kinds', description: 'Which piece of hardware to restore, e.g. radio; leave empty to pick.'}
       - {name: args, type: list, required: false, description: 'Extra options for that hardware, e.g. --verbose (astro device rollback KIND --help).'}
@@ -592,7 +617,7 @@ commands:
     run: $ROS_WS/hw.sh device kinds
     level: setup
     summary: List the pieces of hardware the device commands can manage on this robot.
-    details: The vessel profile's device kinds with their driver, one per line.
+    details: The robot profile's device kinds with their driver, one per line.
 
   - name: net/share.sh
     run: $ROS_WS/net/share.sh

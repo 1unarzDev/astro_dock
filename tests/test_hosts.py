@@ -227,7 +227,7 @@ class Hosts(unittest.TestCase):
                 self.assertIn("== a docker exec -i -e ASTRO_BUILD_IMAGE=$(docker inspect --format '{{{{.Image}}}}' {0}) {0} bash -s".format(container), calls)
                 self.assertIn('dir=$HOME/%s;' % ROOT.name, calls)
 
-    def test_compose_prints_the_profiles_container_names_without_a_vessel(self):
+    def test_compose_prints_the_profiles_container_names_without_a_robot(self):
         result, _ = self.run_script('compose', ASTRO_VESSEL='', HW_HOSTNAME='nobody')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split(), ['ASTRO_CONTAINER=fixture_dev', 'ASTRO_ALIAS=fixture',

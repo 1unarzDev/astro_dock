@@ -1,5 +1,5 @@
-"""astro's forwarding: outside ROS, the verbs that need ROS or the vessel's data run on the profile's astro.home
-(`astro on HOME astro ...`). No network: subprocess and the vessel are stubbed."""
+"""astro's forwarding: outside ROS, the verbs that need ROS or the robot's data run on the profile's astro.home
+(`astro on HOME astro ...`). No network: subprocess and the robot are stubbed."""
 import datetime
 import io
 import os
@@ -26,7 +26,7 @@ def setUpModule():
     unittest.addModuleCleanup(patch.stop)
 
 
-class FakeVessel:
+class FakeRobot:
     name = 'boat'
     registry = 'devices.yaml'
     hosts_kind = {}
@@ -41,8 +41,13 @@ class FakeVessel:
                 'boat-cam': {'user': 'crew', 'address': '10.0.0.3', 'ssh': True, 'container': '',
                              'workspace': '', 'via': '', 'roles': ['camera']}}
 
+    is_sim = False
+
     def env(self):
-        return {'ASTRO_VESSEL': self.name}
+        return {'ASTRO_ROBOT': self.name}
+
+    def domain(self):
+        return 42
 
     def state(self):
         return Path('/tmp/state.yaml')
@@ -69,9 +74,9 @@ class Decision(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def run_main(self, argv, vessel, ros=False, env=None):
+    def run_main(self, argv, robot, ros=False, env=None):
         with mock.patch.object(config, 'have_ros', return_value=ros), \
-                mock.patch.object(cli.Session, 'vessel', new=vessel), \
+                mock.patch.object(cli, 'load_robot', return_value=(robot, None)), \
                 mock.patch.object(cli, 'forward', return_value=0) as fwd, \
                 mock.patch.dict(os.environ, env or {}), \
                 mock.patch('sys.stdout', new=io.StringIO()), mock.patch('sys.stderr', new=io.StringIO()) as err:
@@ -79,31 +84,31 @@ class Main(unittest.TestCase):
         return code, fwd, err.getvalue()
 
     def test_forwards_the_same_args(self):
-        code, fwd, _ = self.run_main(['rec', 'start', 'lean', 'lake'], FakeVessel())
+        code, fwd, _ = self.run_main(['rec', 'start', 'lean', 'lake'], FakeRobot())
         self.assertEqual(code, 0)
         fwd.assert_called_once()
         self.assertEqual(fwd.call_args[0][1:], ('computer', ['rec', 'start', 'lean', 'lake']))
 
     def test_here_flag_is_stripped_and_runs_here(self):
         with mock.patch.object(cli, 'cmd_log', return_value=0) as local:
-            code, fwd, _ = self.run_main(['log', '--here', '-n', '3'], FakeVessel())
+            code, fwd, _ = self.run_main(['log', '--here', '-n', '3'], FakeRobot())
         fwd.assert_not_called()
         self.assertEqual(local.call_args[0][1].n, 3)
         self.assertEqual(code, 0)
 
     def test_astro_here_env_runs_here(self):
         with mock.patch.object(cli, 'cmd_log', return_value=0) as local:
-            self.run_main(['log'], FakeVessel(), env={'ASTRO_HERE': '1'})
+            self.run_main(['log'], FakeRobot(), env={'ASTRO_HERE': '1'})
         local.assert_called_once()
 
     def test_with_ros_runs_here(self):
         with mock.patch.object(cli, 'cmd_log', return_value=0) as local:
-            _, fwd, _ = self.run_main(['log'], FakeVessel(), ros=True)
+            _, fwd, _ = self.run_main(['log'], FakeRobot(), ros=True)
         fwd.assert_not_called()
         local.assert_called_once()
 
     def test_home_missing_keeps_the_needs_ros_error(self):
-        code, fwd, err = self.run_main(['rec', 'start'], FakeVessel(home=None))
+        code, fwd, err = self.run_main(['rec', 'start'], FakeRobot(home=None))
         fwd.assert_not_called()
         self.assertEqual(code, 1)
         self.assertIn('needs ROS', err)
@@ -111,14 +116,14 @@ class Main(unittest.TestCase):
 
     def test_local_verb_with_home_does_not_forward(self):
         with mock.patch.object(cli.field, 'show', return_value=0) as show:
-            _, fwd, _ = self.run_main(['show'], FakeVessel())
+            _, fwd, _ = self.run_main(['show'], FakeRobot())
         fwd.assert_not_called()
         show.assert_called_once()
 
 
 class Argv(unittest.TestCase):
     def test_ssh_home_runs_astro_in_its_container(self):
-        host, argv, env = remote.home_words(FakeVessel(), 'computer', ['mark', 'wind', "it's up"], False)
+        host, argv, env = remote.home_words(FakeRobot(), 'computer', ['mark', 'wind', "it's up"], False)
         self.assertEqual(host, 'boat-main')
         self.assertIsNone(env)
         self.assertEqual((argv[:3], argv[-2]), (['ssh', '-o', 'ConnectTimeout=8'], 'crew@10.0.0.2'))
@@ -126,23 +131,23 @@ class Argv(unittest.TestCase):
         inner = shlex.split(argv[-1])
         self.assertEqual(inner[:3], ['docker', 'exec', '-i'])
         self.assertEqual(inner[-3:-1], ['bash', '-c'])
-        self.assertEqual(shlex.split(inner[-1]), ['ASTRO_HERE=1', 'astro', 'mark', 'wind', "it's up"])
+        self.assertEqual(shlex.split(inner[-1]), ['ASTRO_HERE=1', 'ASTRO_ROBOT=boat', 'astro', 'mark', 'wind', "it's up"])
 
     def test_tty_and_host_name(self):
-        host, argv, _ = remote.home_words(FakeVessel(), 'boat-main', ['test', 'still'], True)
+        host, argv, _ = remote.home_words(FakeRobot(), 'boat-main', ['test', 'still'], True)
         self.assertEqual(host, 'boat-main')
         self.assertIn('-t', argv)
         self.assertIn('docker exec -it', argv[-1])
 
     def test_local_home_execs_into_its_container(self):
-        _, argv, _ = remote.home_words(FakeVessel(ssh=False), 'computer', ['status'], False)
+        _, argv, _ = remote.home_words(FakeRobot(ssh=False), 'computer', ['status'], False)
         self.assertEqual(argv[:3], ['docker', 'exec', '-i'])
-        self.assertIn('ASTRO_VESSEL=boat', argv)
-        self.assertEqual(argv[-4:], ['dev1', 'bash', '-c', 'ASTRO_HERE=1 astro status'])
+        self.assertIn('ASTRO_ROBOT=boat', argv)
+        self.assertEqual(argv[-4:], ['dev1', 'bash', '-c', 'ASTRO_HERE=1 ASTRO_ROBOT=boat astro status'])
 
     def test_unknown_home_is_an_error(self):
         with self.assertRaises(config.Error):
-            remote.home_words(FakeVessel(), 'nowhere', ['status'], False)
+            remote.home_words(FakeRobot(), 'nowhere', ['status'], False)
 
 
 class Forward(unittest.TestCase):
@@ -152,7 +157,7 @@ class Forward(unittest.TestCase):
                 mock.patch.object(cli.subprocess, 'call', return_value=code) as call, \
                 mock.patch.object(remote, 'replay_marks', return_value=(0, 0)) as replay, \
                 mock.patch('sys.stdout', new=io.StringIO()) as out, mock.patch('sys.stderr', new=io.StringIO()) as err:
-            result = cli.forward(FakeVessel(), 'computer', args, tty)
+            result = cli.forward(FakeRobot(), 'computer', args, tty)
         self.replay = replay
         return result, words, popen, call, out.getvalue(), err.getvalue()
 
@@ -193,7 +198,7 @@ class PendingMarks(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.env = mock.patch.dict(os.environ, {'XDG_STATE_HOME': self.tmp.name})
         self.env.start()
-        self.vessel = FakeVessel()
+        self.robot = FakeRobot()
 
     def tearDown(self):
         self.env.stop()
@@ -213,14 +218,14 @@ class PendingMarks(unittest.TestCase):
         return result, sent, err.getvalue()
 
     def pending(self):
-        path = remote.pending_path(self.vessel)
+        path = remote.pending_path(self.robot)
         return path.read_text().splitlines() if path.exists() else None
 
     def test_failed_mark_is_kept_with_one_line(self):
         at = '2026-11-24T14:02:03-06:00'
-        code, sent, err = self.run_with([255], remote.deliver_mark, self.vessel, 'computer', at, ['wind', "it's up"])
+        code, sent, err = self.run_with([255], remote.deliver_mark, self.robot, 'computer', at, ['wind', "it's up"])
         self.assertEqual(code, 1)
-        self.assertEqual(sent, [['ASTRO_HERE=1', 'astro', 'mark', '--at', at, 'wind', "it's up"]])
+        self.assertEqual(sent, [['ASTRO_HERE=1', 'ASTRO_ROBOT=boat', 'astro', 'mark', '--at', at, 'wind', "it's up"]])
         self.assertEqual(self.pending(), [f"{at}\twind it's up"])
         self.assertEqual(len(err.strip().splitlines()), 1)
         self.assertIn('not reachable; kept in', err)
@@ -228,27 +233,27 @@ class PendingMarks(unittest.TestCase):
     def test_replay_keeps_order_and_times_and_stops_at_a_failure(self):
         for at, text in (('2026-11-24T14:00:00-06:00', 'one'), ('2026-11-24T14:01:00-06:00', 'two words'),
                          ('2026-11-24T14:02:00-06:00', 'three')):
-            remote.queue_mark(self.vessel, at, text)
-        (sent, left), argvs, err = self.run_with([0, 255], remote.replay_marks, self.vessel, 'computer')
+            remote.queue_mark(self.robot, at, text)
+        (sent, left), argvs, err = self.run_with([0, 255], remote.replay_marks, self.robot, 'computer')
         self.assertEqual((sent, left), (1, 2))
-        self.assertEqual(argvs[0][2:], ['mark', '--at', '2026-11-24T14:00:00-06:00', 'one'])
-        self.assertEqual(argvs[1][2:], ['mark', '--at', '2026-11-24T14:01:00-06:00', 'two', 'words'])
+        self.assertEqual(argvs[0][3:], ['mark', '--at', '2026-11-24T14:00:00-06:00', 'one'])
+        self.assertEqual(argvs[1][3:], ['mark', '--at', '2026-11-24T14:01:00-06:00', 'two', 'words'])
         self.assertEqual(self.pending(), ['2026-11-24T14:01:00-06:00\ttwo words', '2026-11-24T14:02:00-06:00\tthree'])
         self.assertIn('2 still pending', err)
-        (sent, left), _, _ = self.run_with([0, 0], remote.replay_marks, self.vessel, 'computer')
+        (sent, left), _, _ = self.run_with([0, 0], remote.replay_marks, self.robot, 'computer')
         self.assertEqual((sent, left), (2, 0))
         self.assertIsNone(self.pending())
 
     def test_a_delivered_mark_sends_the_pending_ones(self):
-        remote.queue_mark(self.vessel, '2026-11-24T13:00:00-06:00', 'old')
-        code, sent, _ = self.run_with([0, 0], remote.deliver_mark, self.vessel, 'computer',
+        remote.queue_mark(self.robot, '2026-11-24T13:00:00-06:00', 'old')
+        code, sent, _ = self.run_with([0, 0], remote.deliver_mark, self.robot, 'computer',
                                       '2026-11-24T14:00:00-06:00', ['new'])
         self.assertEqual(code, 0)
         self.assertEqual([s[-1] for s in sent], ['new', 'old'])
         self.assertIsNone(self.pending())
 
     def test_nothing_pending_runs_nothing(self):
-        (sent, left), argvs, _ = self.run_with([], remote.replay_marks, self.vessel, 'computer')
+        (sent, left), argvs, _ = self.run_with([], remote.replay_marks, self.robot, 'computer')
         self.assertEqual(((sent, left), argvs), ((0, 0), []))
 
     def test_mark_at_writes_the_original_time_and_day(self):
@@ -264,12 +269,12 @@ class PendingMarks(unittest.TestCase):
 class FieldHome(unittest.TestCase):
     def test_sync_and_show_fetch_only_from_an_ssh_home(self):
         with mock.patch.object(config, 'have_ros', return_value=False):
-            self.assertEqual(cli.field_home(FakeVessel(), False), 'computer')
-            self.assertIsNone(cli.field_home(FakeVessel(ssh=False), False))     # this machine's container
-            self.assertIsNone(cli.field_home(FakeVessel(), True))
-            self.assertIsNone(cli.field_home(FakeVessel(home=None), False))
+            self.assertEqual(cli.field_home(FakeRobot(), False), 'computer')
+            self.assertIsNone(cli.field_home(FakeRobot(ssh=False), False))     # this machine's container
+            self.assertIsNone(cli.field_home(FakeRobot(), True))
+            self.assertIsNone(cli.field_home(FakeRobot(home=None), False))
         with mock.patch.object(config, 'have_ros', return_value=True):
-            self.assertIsNone(cli.field_home(FakeVessel(), False))
+            self.assertIsNone(cli.field_home(FakeRobot(), False))
 
 
 if __name__ == '__main__':
@@ -280,14 +285,14 @@ class HereWords(unittest.TestCase):
     """A host shell on a registry host runs that host's commands in its own container, never ssh to itself."""
 
     def test_this_host_execs_locally_and_another_host_uses_ssh(self):
-        vessel = mock.Mock(astro={}, env=lambda: {'ROS_DOMAIN_ID': '42'})
+        robot = mock.Mock(astro={}, env=lambda: {'ROS_DOMAIN_ID': '42'})
         spec = {'ssh': True, 'container': 'devbox', 'address': '10.0.0.5', 'user': 'crew', 'via': None, 'roles': []}
         with mock.patch.object(config, 'this_host', return_value='computer'), \
                 mock.patch.object(remote, 'in_container', return_value=False):
-            argv, _ = remote.words(vessel, 'computer', spec, 'astro status')
+            argv, _ = remote.words(robot, 'computer', spec, 'astro status')
             self.assertEqual(argv[:2], ['docker', 'exec'])
             self.assertIn('devbox', argv)
             self.assertNotIn('ssh', argv)
             with mock.patch.object(remote, 'ssh_command', return_value=['ssh', 'other']) as ssh:
-                self.assertEqual(remote.words(vessel, 'other', spec, 'astro status')[0], ['ssh', 'other'])
+                self.assertEqual(remote.words(robot, 'other', spec, 'astro status')[0], ['ssh', 'other'])
                 ssh.assert_called_once()

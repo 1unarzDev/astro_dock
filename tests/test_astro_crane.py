@@ -1,4 +1,4 @@
-"""astro and crane: a help.yaml command run through the sim backend gets the sim vessel's env (as astro sim does);
+"""astro and crane: a help.yaml command run through the sim backend gets the sim robot's env (as astro sim does);
 a missing crane is one line naming its install."""
 import contextlib
 import io
@@ -10,28 +10,33 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 
-from astro import cli, config, remote  # noqa: E402
+from astro import cli, remote  # noqa: E402
 
 
-class FakeVessel:
+class FakeRobot:
+    is_sim = False
+
     def __init__(self, name, domain, sim=None):
-        self.name, self.domain, self.astro = name, domain, {'sim': sim} if sim else {}
+        self.name, self._domain, self.astro = name, domain, {'sim': sim} if sim else {}
+
+    def domain(self):
+        return self._domain
 
     def env(self):
-        return {'ASTRO_VESSEL': self.name, 'ROS_DOMAIN_ID': str(self.domain)}
+        return {'ASTRO_ROBOT': self.name, 'ROS_DOMAIN_ID': str(self._domain)}
 
 
 class CraneDispatch(unittest.TestCase):
-    SIM = FakeVessel('sim', 101, '${CRANE_DIR:-~/crane_ml}/bin/crane sim')
-    BOAT = FakeVessel('boat-a', 42)
+    SIM = FakeRobot('sim', 101, '${CRANE_DIR:-~/crane_ml}/bin/crane sim')
+    BOAT = FakeRobot('boat-a', 42)
 
     def env_for(self, run):
-        with mock.patch.object(remote, 'sim_vessel', return_value=self.SIM), \
-                mock.patch.object(config, 'Vessel', return_value=self.BOAT), \
-                mock.patch.dict('os.environ', {'CRANE_DIR': ''}):
+        """The env of RUN in a shell main already set up for this machine's robot (its env applied)."""
+        with mock.patch.object(remote, 'sim_robot', return_value=self.SIM), \
+                mock.patch.dict('os.environ', {'CRANE_DIR': '', **self.BOAT.env()}):
             return cli.dispatch_env({'name': 'x', 'run': run})
 
-    def test_sim_backend_commands_get_the_sim_vessels_env_and_others_this_machines(self):
+    def test_sim_backend_commands_get_the_sim_robots_env_and_others_this_machines(self):
         for run in ('${CRANE_DIR:-$HOME/crane_ml}/bin/crane sim up', '~/crane_ml/bin/crane sim list'):
             self.assertEqual(self.env_for(run)['ROS_DOMAIN_ID'], '101', run)
         for run in ('${CRANE_DIR:-$HOME/crane_ml}/bin/crane doctor', '~/crane_ml/bin/crane simulate', 'ros2 topic list'):
@@ -41,11 +46,11 @@ class CraneDispatch(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(cli, 'help_module') as module, contextlib.redirect_stderr(err):
             module.return_value.discover.return_value = ([], [])
-            self.assertEqual(cli.dispatch(['crane', 'sim', 'up']), 2)
+            self.assertEqual(cli.dispatch(['crane', 'sim', 'up'], cli.Session(self.BOAT)), 2)
         self.assertIn('crane is not installed here', err.getvalue())
         self.assertIn('install.sh', err.getvalue())
         with mock.patch.object(remote, 'sim', side_effect=FileNotFoundError(2, 'No such file', '/x/bin/crane')), \
-                mock.patch.object(config, 'Vessel', return_value=self.BOAT), contextlib.redirect_stderr(err):
+                mock.patch.object(cli, 'load_robot', return_value=(self.BOAT, None)), contextlib.redirect_stderr(err):
             code = cli.main(['sim', 'up'])
         self.assertEqual(code, 2)
         self.assertIn('the sim backend is not installed (/x/bin/crane)', err.getvalue())

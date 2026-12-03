@@ -27,7 +27,7 @@ esac
 '''
 
 
-class Vessel:
+class Robot:
     name = 'testboat'
 
     def __init__(self, tmp):
@@ -73,7 +73,7 @@ class AutoIssues(unittest.TestCase):
         self.env.start()
         self.quiet = contextlib.redirect_stdout(io.StringIO())
         self.quiet.__enter__()
-        self.field = field.Field(Vessel(tmp))
+        self.field = field.Field(Robot(tmp))
 
     def tearDown(self):
         self.quiet.__exit__(None, None, None)
@@ -116,7 +116,7 @@ class AutoIssues(unittest.TestCase):
 
     def test_off_switch_never_calls_gh(self):
         with mock.patch.dict(os.environ, {'ASTRO_FIELD': 'off'}):
-            self.assertIsNone(field.auto(self.field.vessel, 'test', 'still', 'no odometry'))
+            self.assertIsNone(field.auto(self.field.robot, 'test', 'still', 'no odometry'))
         self.assertEqual(self.calls(''), [])
 
 
@@ -124,7 +124,7 @@ class Sync(unittest.TestCase):
     def test_copies_log_results_without_samples_and_a_bag_index(self):
         import datetime
         with tempfile.TemporaryDirectory() as tmp:
-            f = field.Field(Vessel(tmp))
+            f = field.Field(Robot(tmp))
             day = datetime.date(2030, 1, 2)
             src = Path(tmp, 'data', day.isoformat())
             (src / 'results').mkdir(parents=True)
@@ -155,7 +155,7 @@ class HomeFetch(unittest.TestCase):
 
     def test_pack_then_fetch_brings_the_index_not_the_bags(self):
         with tempfile.TemporaryDirectory() as tmp:
-            vessel = Vessel(tmp)
+            robot = Robot(tmp)
             day = datetime.date(2030, 1, 2)
             src = Path(tmp, 'data', day.isoformat())
             (src / 'results').mkdir(parents=True)
@@ -166,13 +166,13 @@ class HomeFetch(unittest.TestCase):
             (src / 'results/speed-surge-120300.yaml').write_text(yaml.safe_dump(
                 {'holds': [{'start': 1.0, 'samples': {'t': [0.0]}}]}))
             packed = io.BytesIO()
-            field.pack(vessel, day.isoformat(), packed)
+            field.pack(robot, day.isoformat(), packed)
             calls = []
 
             def fake_run(argv, **kwargs):
                 calls.append(argv)
                 return mock.Mock(returncode=0, stdout=b'rc noise\n' + packed.getvalue())
-            f = field.Field(vessel)
+            f = field.Field(robot)
             words = ('boat-main', ['ssh', 'crew@10.0.0.2', 'docker exec -i dev1 bash -c X'], None)
             with mock.patch.object(field.remote, 'home_words', return_value=words) as home_words, \
                     mock.patch.object(field.subprocess, 'run', side_effect=fake_run):
@@ -192,7 +192,7 @@ class HomeFetch(unittest.TestCase):
 
     def test_unreachable_home_is_one_line_and_exit_0(self):
         with tempfile.TemporaryDirectory() as tmp:
-            vessel = Vessel(tmp)
+            robot = Robot(tmp)
             with mock.patch.object(field, 'run', return_value=mock.Mock(returncode=0)), \
                     mock.patch.object(field.remote, 'replay_marks', return_value=(0, 0)), \
                     mock.patch.object(field.remote, 'home_words', return_value=('boat-main', ['ssh', 'x'], None)), \
@@ -200,7 +200,7 @@ class HomeFetch(unittest.TestCase):
                     mock.patch.object(field.Field, 'fetch') as fetch, \
                     mock.patch.object(field.Field, 'flush', return_value=(0, 0)), \
                     mock.patch('sys.stdout', new=io.StringIO()) as out:
-                self.assertEqual(field.sync(vessel, 'computer'), 0)
+                self.assertEqual(field.sync(robot, 'computer'), 0)
             fetch.assert_called_once()                  # checklists, plans and handoffs still come down
             self.assertEqual(len(out.getvalue().strip().splitlines()), 1)
             self.assertIn('computer not reachable', out.getvalue())
@@ -214,15 +214,15 @@ class Docs(unittest.TestCase):
     def test_listing_names_the_field_repos_handoff_and_plans(self):
         from astro import docs
         with tempfile.TemporaryDirectory() as tmp:
-            vessel = Vessel(tmp)
-            vessel.state = lambda: Path(tmp) / 'state.yaml'
+            robot = Robot(tmp)
+            robot.state = lambda: Path(tmp) / 'state.yaml'
             for rel in ('handoff/next.md', 'plans/lake.md', 'checklists/lake.md'):
                 Path(tmp, 'field', rel).parent.mkdir(parents=True, exist_ok=True)
                 Path(tmp, 'field', rel).write_text('x\n')
             Path(tmp, 'ws/src/repo/docs').mkdir(parents=True)
             Path(tmp, 'ws/src/repo/.git').mkdir()
             Path(tmp, 'ws/src/repo/docs/CONTROL.md').write_text('x\n')
-            text = '\n'.join(docs.lines(vessel, ws=Path(tmp, 'ws')))
+            text = '\n'.join(docs.lines(robot, ws=Path(tmp, 'ws')))
         self.assertIn('handoff/next.md', text)
         self.assertIn('plans/lake.md', text)
         self.assertIn('lake  (astro check NAME)', text)

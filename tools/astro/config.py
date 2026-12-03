@@ -1,7 +1,9 @@
-"""Where astro reads its facts: the workspace, the vessel profile's `astro:` section and the files it names.
+"""Where astro reads its facts: the workspace, the robot profile's `astro:` section and the files it names.
 
-The vessel comes from the profile set exactly as hw.sh resolves it (devices/profile.py): ASTRO_VESSEL wins,
-else this machine's registry host. Its `astro:` section points at team files and holds no content:
+The robot comes from the profile set exactly as hw.sh resolves it (devices/profile.py): `astro --robot R`
+(which sets ASTRO_ROBOT), else ASTRO_ROBOT, else ASTRO_VESSEL (its old name), else this machine's registry
+host. A process loads it once (cli.main) and passes it down. Its `astro:` section points at team files and
+holds no content:
 
     astro:
       tests: PKG/config/tests.yaml      # procedures (package-relative, or absolute / ~)
@@ -13,10 +15,10 @@ else this machine's registry host. Its `astro:` section points at team files and
                                         # astro forwards them there (`astro on HOME astro ...`); --here stops it
       data: bags/sim                    # optional data root (relative: to the workspace); else $ASTRO_DATA
       state_env: VAR                    # optional: `on`/`sim` export the state path as VAR (and ASTRO_STATE)
-      env: {VAR: value}                 # optional: more variables for `on`/`sim`
+      env: {VAR: value}                 # optional: more variables for astro itself and all it starts
       sim: CMD                          # optional (sim profiles): the world backend, `CMD up|down|status`
       instance_env: VAR                 # optional (sim profiles): the backend's instance variable (see below)
-      sim_time: false                   # optional: test runs follow /clock (use_sim_time)
+      sim_time: false                   # optional: astro's runs follow /clock (use_sim_time; ASTRO_SIM_TIME=1)
       stacks: {NAME: {host, run, ready, needs, default, with}}   # optional: astro up/down/status (stacks.py)
       field: {repo: OWNER/NAME, url: GIT_URL, dir: PATH, auto: true}  # optional: check/issue/sync/show (field.py)
       help: [PATH]                      # optional: more help.yaml files (~, ${VAR:-default}), each its own group
@@ -26,9 +28,12 @@ else this machine's registry host. Its `astro:` section points at team files and
 
 Parallel sims: ASTRO_SIM_INSTANCE=N (default 0) on a sim profile (one with astro.sim) gives every verb its own
 world. Instance N exports ASTRO_SIM_INSTANCE=N (and instance_env's VAR=N) to the backend and the containers,
-uses ROS_DOMAIN_ID = the profile's domain + N, and for N >= 1 the registry containers NAME_N, the data dir
-<data>/iN and the state file NAME.iN.EXT (copied from the base state the first time). Instance 0 is the
-profile as written.
+uses ROS_DOMAIN_ID = the profile's domain - N (counting down keeps a base of 101 inside ROS 2's safe 0-101),
+and for N >= 1 the registry containers NAME_N, the data dir <data>/iN and the state file NAME.iN.EXT (copied
+from the base state the first time). Instance 0 is the profile as written.
+
+Domain guard (guard): a shell whose ROS_DOMAIN_ID is another robot profile's domain never runs a verb for
+this robot; `astro use R` opens a shell with R's domain.
 """
 import datetime
 import importlib.util
@@ -60,23 +65,58 @@ def _profile_module():
 profile = _profile_module()
 
 
-def profiles_root():
-    """ASTRO_PROFILES, else the one profiles.env names, else <ws>/profiles once it holds a profile."""
-    root = os.environ.get('ASTRO_PROFILES')
-    if not root:
-        conf = Path(os.environ.get('ASTRO_PROFILES_CONFIG') or
-                    Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'astro/profiles.env')
+def profiles_root(strict=False):
+    """The profile set as hw.sh finds it (profile.profiles_root: ASTRO_PROFILES, else the one profiles.env
+    names, else <ws>/profiles once it holds a profile), or None; STRICT: an ASTRO_PROFILES that is no
+    directory is an Error, not None."""
+    try:
+        return profile.profiles_root(WS)
+    except profile.Error as error:
+        if strict:
+            raise Error(str(error)) from None
+        return None
+
+
+def robot_names(root=None):
+    """The robot profiles of the set (kind robot, or vessel, its old name), in name order."""
+    root = profiles_root() if root is None else root
+    out = []
+    for directory in sorted(Path(root).iterdir()) if root else []:
         try:
-            for line in conf.read_text().splitlines():
-                key, _, value = line.partition('=')
-                if key.strip() == 'ASTRO_PROFILES' and value.strip():
-                    root = value.strip().strip('"\'')
-        except OSError:
-            pass
-    if root:
-        return Path(root).expanduser()
-    local = WS / 'profiles'
-    return local if any(local.glob('*/profile.yaml')) else None
+            if profile.layer(directory).get('kind') in profile.ROBOT_KINDS:
+                out.append(directory.name)
+        except (profile.Error, OSError):
+            continue
+    return out
+
+
+def domains(root=None):
+    """{ROS_DOMAIN_ID: robot} of every robot profile whose network env names one (the first robot wins)."""
+    root = profiles_root() if root is None else root
+    out = {}
+    for name in robot_names(root):
+        try:
+            _, meta = profile.chain(Path(root) / name)
+            value = profile.network(meta['network_env']).get('ROS_DOMAIN_ID', '') if meta['network_env'] else ''
+        except (profile.Error, OSError):
+            continue
+        if value.isdigit():
+            out.setdefault(int(value), name)
+    return out
+
+
+def guard(robot, environ=None):
+    """Refuse (Error) when the shell's ROS_DOMAIN_ID is another robot profile's domain: a command for ROBOT
+    would otherwise run beside (or reach) that robot. Unset, the robot's own or nobody's domain is fine."""
+    environ = os.environ if environ is None else environ
+    shell = environ.get('ROS_DOMAIN_ID', '').strip()
+    if not shell.isdigit() or str(robot.domain()) == shell:
+        return
+    owner = domains(robot.root).get(int(shell))
+    if owner and owner != robot.name:
+        own = '' if robot.domain() is None else f' (domain {robot.domain()})'
+        raise Error(f'this shell is on ROS domain {shell}, robot {owner}\'s, but the robot is {robot.name}{own}; '
+                    f'open a shell for it with `astro use {robot.name}` (or unset ROS_DOMAIN_ID)')
 
 
 def sim_instance():
@@ -108,28 +148,29 @@ def _assignments(lines):
     return out
 
 
-class Vessel:
-    """One vessel profile: its name, directory chain, network env, registry and astro section."""
+class Robot:
+    """One robot profile: its name, directory chain, network env, registry and astro section. NAME picks a
+    profile of the set; without one, the selected robot (module doc)."""
 
     def __init__(self, name=None):
         if os.environ.get('ASTRO_PROFILE_DIR') and not name:
             directory = Path(os.environ['ASTRO_PROFILE_DIR'])
             self.root = directory.parent
         else:
-            self.root = profiles_root()
+            self.root = profiles_root(strict=True)
             if self.root is None:
-                raise Error('no profile set (ASTRO_PROFILES, or hw.sh profile sync URL): astro needs a vessel profile')
+                raise Error('no profile set (ASTRO_PROFILES, or hw.sh profile sync URL): astro needs a robot profile')
             if name:
                 directory = self.root / name
                 if not (directory / 'profile.yaml').exists():
-                    raise Error(f'no profile {name!r} in {self.root}')
+                    raise Error(f'no profile {name!r} in {self.root} (robots: {", ".join(robot_names(self.root))})')
             else:
                 try:
                     found = _assignments(profile.resolve(self.root))
                 except profile.Error as error:
                     raise Error(str(error)) from None
-                if not found.get('ASTRO_VESSEL'):
-                    raise Error(found.get('HW_SCOPE_ERROR') or 'no vessel for this machine; set ASTRO_VESSEL')
+                if not found.get('ASTRO_ROBOT'):
+                    raise Error(found.get('HW_SCOPE_ERROR') or 'no robot for this machine; pass --robot R')
                 directory = Path(found['HW_PROFILE'])
         try:
             self.dirs, meta = profile.chain(directory)
@@ -148,7 +189,7 @@ class Vessel:
     def need(self, key):
         value = self.astro.get(key)
         if value in (None, ''):
-            raise Error(f'vessel profile {self.name} has no astro.{key} (add it to the astro: section of '
+            raise Error(f'robot profile {self.name} has no astro.{key} (add it to the astro: section of '
                         f'{self.dirs[0].name}/profile.yaml; see `astro help astro`)')
         return value
 
@@ -195,18 +236,34 @@ class Vessel:
             root = Path(os.environ.get('ASTRO_DATA') or WS / 'bags')
         return root / f'i{self.instance}' if self.instance else root
 
+    def domain(self):
+        """The ROS domain: the network env's ROS_DOMAIN_ID, minus the sim instance; None when it names none."""
+        base = str(self.network.get('ROS_DOMAIN_ID', '')).strip()
+        if not base.isdigit():
+            return None
+        if self.instance > int(base):
+            raise Error(f'sim instance {self.instance} is past domain 0 (instances count down from {base})')
+        return int(base) - self.instance
+
     def env(self):
-        """The variables `astro on NAME` / `astro sim` export for this vessel."""
-        out = {'ASTRO_VESSEL': self.name, 'TETHER_MAP': profile.pin_map(self.dirs)}
-        if self.network.get('ROS_DOMAIN_ID'):
-            out['ROS_DOMAIN_ID'] = str(int(self.network['ROS_DOMAIN_ID']) + self.instance)
+        """Every variable this robot sets: astro applies them to itself (cli.main) and to everything it starts;
+        `astro env R` prints them and `astro use R` opens a shell with them."""
+        out = {'ASTRO_ROBOT': self.name,
+               'ASTRO_VESSEL': self.name}        # the old name, for tools that still read it (one release)
+        if self.domain() is not None:
+            out['ROS_DOMAIN_ID'] = str(self.domain())
+        subnet = self.network.get('LAN_SUBNET', '')
+        if subnet:
+            out['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST' if subnet.startswith('127.') else 'SUBNET'
+        if self.network_env:
+            out['ASTRO_NETWORK_ENV'] = self.network_env
+        if self.registry:
+            out['ASTRO_REGISTRY'] = self.registry
+        out['TETHER_MAP'] = profile.pin_map(self.dirs)
         if self.is_sim:
             out['ASTRO_SIM_INSTANCE'] = str(self.instance)
             if self.astro.get('instance_env'):
                 out[str(self.astro['instance_env'])] = str(self.instance)
-        subnet = self.network.get('LAN_SUBNET', '')
-        if subnet.startswith('127.'):
-            out['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
         out['ASTRO_DATA'] = str(self.data_root())
         if self.astro.get('state'):
             out['ASTRO_STATE'] = str(self.state())

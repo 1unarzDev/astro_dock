@@ -1,4 +1,4 @@
-"""`astro check|issue|sync|show` and automatic issues: the field log, a git repo the vessel profile names.
+"""`astro check|issue|sync|show` and automatic issues: the field log, a git repo the robot profile names.
 
     field: {repo: OWNER/NAME, url: GIT_URL, dir: ~/.local/share/astro/field, auto: true}
 
@@ -13,7 +13,7 @@ Automatic issues (auto) are filed only for a test aborted by an error, an `astro
 the check refused. A failure's signature is kind + name + its first error line, normalised (numbers and
 hashes dropped), kept in a hidden marker in the body: an open `auto` issue with it gets a short comment
 instead (at most one per signature per hour), and at most 5 new auto issues are filed per day.
-When the profile's astro.home is reached over ssh (the operator laptop: the day's data lives on the vessel),
+When the profile's astro.home is reached over ssh (the operator laptop: the day's data lives on the robot),
 sync first fetches the home host's day folder as a tar (`astro on HOME astro sync --pack DATE`: log.txt, its
 .tz, results/*.yaml and a bags.txt index of names, spans and sizes, never the bag data) and sends the marks
 kept pending there; show reads the synced copy, else today's `astro log` on home. ASTRO_FIELD_DIR overrides
@@ -126,11 +126,11 @@ def dump(path, data):
 
 
 class Field:
-    def __init__(self, vessel):
-        spec = vessel.astro.get('field') or {}
+    def __init__(self, robot):
+        spec = robot.astro.get('field') or {}
         if not spec.get('repo'):
-            raise config.Error(f'vessel profile {vessel.name} has no astro.field.repo (the field log repo)')
-        self.vessel, self.root = vessel, vessel.data_root()
+            raise config.Error(f'robot profile {robot.name} has no astro.field.repo (the field log repo)')
+        self.robot, self.root = robot, robot.data_root()
         self.repo = str(spec['repo'])
         self.url = str(spec.get('url') or f'https://github.com/{self.repo}.git')
         self.dir = Path(remote.expand(os.environ.get('ASTRO_FIELD_DIR') or spec.get('dir')
@@ -159,7 +159,7 @@ class Field:
     def body(self, text, detail=''):
         found = rec.running(self.root)
         lines = log.read(self.root)[-10:]
-        out = [text, '', f'- time: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}', f'- vessel: {self.vessel.name}',
+        out = [text, '', f'- time: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}', f'- robot: {self.robot.name}',
                f'- bag: {Path(found[1]).name if found else "(not recording)"}']
         if detail:
             out += ['', '```', detail.rstrip(), '```']
@@ -206,7 +206,7 @@ class Field:
         if time.time() - last < QUIET_S:
             print(f'auto issue #{number} is open ({entry["title"]}); commented within the hour')
             return True
-        text = f'Again at {entry["time"]} on {self.vessel.name}: {entry["error"]}'
+        text = f'Again at {entry["time"]} on {self.robot.name}: {entry["error"]}'
         done = run(['gh', 'issue', 'comment', str(number), '-R', self.repo, '--body', text])
         if not done or done.returncode:
             return False
@@ -294,7 +294,7 @@ class Field:
     def fetch_home(self, home, day, dest):
         """Fetch HOME's day folder (see pack) into DEST/<date>/; True when it came."""
         try:
-            _, argv, env = remote.home_words(self.vessel, home, ['sync', '--pack', day.isoformat()], False)
+            _, argv, env = remote.home_words(self.robot, home, ['sync', '--pack', day.isoformat()], False)
             done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         except (OSError, subprocess.TimeoutExpired, config.Error):
             return False
@@ -347,14 +347,14 @@ def bag_rows(source):
     return rows
 
 
-def pack(vessel, date, out):
+def pack(robot, date, out):
     """`astro sync --pack DATE` (run on home): the day's log.txt, .tz, results/*.yaml and bags.txt as a
     tar.gz on OUT. Bag data never goes in."""
     try:
         day = datetime.date.fromisoformat(date)
     except ValueError:
         raise config.Error(f'{date}: expected YYYY-MM-DD') from None
-    source = log.day_dir(vessel.data_root(), day)
+    source = log.day_dir(robot.data_root(), day)
     with tarfile.open(fileobj=out, mode='w|gz') as tar:
         for path in [source / 'log.txt', source / '.tz', *sorted((source / 'results').glob('*.yaml'))]:
             if path.is_file():
@@ -388,8 +388,8 @@ def run_check(command, timeout=60):
     return done.returncode == 0, (lines[-1] if lines else f'exit {done.returncode}')[:160]
 
 
-def check(vessel, name, listing=False):
-    f = Field(vessel)
+def check(robot, name, listing=False):
+    f = Field(robot)
     path = f.dir / 'checklists' / f'{name}.md'
     if not path.exists():
         raise config.Error(f'no checklist {path} (checklists: {checklists(f)})')
@@ -434,8 +434,8 @@ def check(vessel, name, listing=False):
     return 1 if counts.get('FAIL') or counts.get('no') else 0
 
 
-def issue(vessel, text, labels):
-    f = Field(vessel)
+def issue(robot, text, labels):
+    f = Field(robot)
     entry = dict(title=text, body=f.body(text), labels=list(labels), time=f'{datetime.datetime.now():%Y-%m-%d %H:%M:%S}')
     url = f.create(entry)
     if url:
@@ -445,12 +445,12 @@ def issue(vessel, text, labels):
     return 0
 
 
-def auto(vessel, kind, name, error, detail=''):
+def auto(robot, kind, name, error, detail=''):
     """Field.auto for the verbs: never raises, a no-op without astro.field, auto: false or ASTRO_FIELD=off."""
     if not online():
         return None
     try:
-        f = Field(vessel)
+        f = Field(robot)
         return f.auto(kind, name, error, detail) if f.auto_on else None
     except config.Error:
         return None
@@ -459,11 +459,11 @@ def auto(vessel, kind, name, error, detail=''):
         return None
 
 
-def sync(vessel, home=None):
+def sync(robot, home=None):
     """HOME: the astro.home the day's data is fetched from (None: this machine's data root)."""
-    f = Field(vessel)
+    f = Field(robot)
     if home:
-        remote.replay_marks(vessel, home)
+        remote.replay_marks(robot, home)
     probe = run(['git', 'ls-remote', '-q', f.url, 'HEAD'])
     if not probe or probe.returncode:
         print(f'astro sync: offline ({f.url} not reachable); nothing synced')
@@ -508,10 +508,10 @@ def _sync(f, day):
     return 0
 
 
-def home_log(vessel, home):
+def home_log(robot, home):
     """Today's log lines from `astro log` on HOME ([] with one line when it is not reachable)."""
     try:
-        _, argv, env = remote.home_words(vessel, home, ['log'], False)
+        _, argv, env = remote.home_words(robot, home, ['log'], False)
         done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired, config.Error):
@@ -522,9 +522,9 @@ def home_log(vessel, home):
     return done.stdout.splitlines()
 
 
-def show(vessel, date=None, home=None):
+def show(robot, date=None, home=None):
     """HOME: the day's data lives there (read the synced copy, else today's `astro log` on home)."""
-    f = Field(vessel)
+    f = Field(robot)
     try:
         day = datetime.date.fromisoformat(date) if date else datetime.date.today()
     except ValueError:
@@ -546,7 +546,7 @@ def show(vessel, date=None, home=None):
     print('\n== log')
     synced = (session / 'log.txt').read_text().splitlines() if (session / 'log.txt').exists() else []
     if home:
-        lines = synced or (home_log(vessel, home) if day == datetime.date.today() else [])
+        lines = synced or (home_log(robot, home) if day == datetime.date.today() else [])
     else:
         lines = log.read(f.root, day) or synced
     parsed = [p for p in map(log.parse_line, lines) if p]

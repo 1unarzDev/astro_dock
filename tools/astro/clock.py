@@ -1,6 +1,6 @@
 """`astro clock [--fix]`: each registry host's clock against this machine's, with its chrony source.
 
-Each ssh host of the vessel's registry is asked over ssh, in its own shell (a container keeps its host's
+Each ssh host of the robot's registry is asked over ssh, in its own shell (a container keeps its host's
 clock): `date +%s.%N` and `chronyc -n -c sources`. The offset is its time minus this machine's when the
 answer arrives, so it is good to the one-way ssh latency (tens of ms on a LAN), plenty to see a host that
 booted days behind. --fix sets each robot host (every ssh host without the operator role) that is off by
@@ -31,13 +31,13 @@ SET = ('echo astro-ready; read -r e; '
        'sudo -n chronyc makestep >/dev/null 2>&1 || true; echo "astro-fixed $r"; ' + ASK)
 
 
-def hosts(vessel, me=''):
+def hosts(robot, me=''):
     """[(name, spec)] of the registry's ssh hosts with an address, this machine left out."""
-    return [(name, spec) for name, spec in vessel.hosts().items()
+    return [(name, spec) for name, spec in robot.hosts().items()
             if spec['ssh'] and spec['address'] and name != me]
 
 
-def robot(spec):
+def is_robot_host(spec):
     return 'operator' not in spec['roles']
 
 
@@ -151,8 +151,8 @@ def ask(argv, send_epoch=False, timeout=20):
     return lines, received, ('' if proc.returncode == 0 else (err[-1] if err else f'exit {proc.returncode}'))
 
 
-def measure(vessel, name, spec, fix=False):
-    lines, received, error = ask(remote.host_shell(vessel, name, spec, SET if fix else ASK), send_epoch=fix)
+def measure(robot, name, spec, fix=False):
+    lines, received, error = ask(remote.host_shell(robot, name, spec, SET if fix else ASK), send_epoch=fix)
     found = parse(lines, received)
     found['error'] = error if found['offset'] is None else ''
     return found
@@ -174,24 +174,24 @@ def local_sync():
     return source_text(parse_sources(done.stdout.splitlines()))
 
 
-def guard(vessel, hosts, measure_one=None):
-    """Before astro up starts stacks on HOSTS (registry names): True when each is within the vessel's
+def guard(robot, hosts, measure_one=None):
+    """Before astro up starts stacks on HOSTS (registry names): True when each is within the robot's
     astro.clock.max_offset (default MAX_S; 0 = no check) of the home host (astro.home, else this machine), and
     the home host within it of this machine when this machine follows a source. Otherwise one line per host
     (its offset and the fix) and False. A host that follows no source is a warning; one not reached is
     skipped (starting there says so). All hosts asked at once, each in its own shell."""
-    limit = (vessel.astro.get('clock') or {}).get('max_offset', MAX_S)
+    limit = (robot.astro.get('clock') or {}).get('max_offset', MAX_S)
     if not limit:
         return True
-    home = vessel.astro.get('home')
-    ref = remote.place(vessel, home)[0] if home else ''
-    specs = vessel.hosts()
+    home = robot.astro.get('home')
+    ref = remote.place(robot, home)[0] if home else ''
+    specs = robot.hosts()
     names = list(dict.fromkeys([ref, *hosts] if ref else hosts))
 
     def ask_one(name):
         if not name or remote.is_here(name, specs[name]):
             return parse(*ask(['bash', '-c', GUARD])[:2])
-        return parse(*ask(remote.host_shell(vessel, name, specs[name], GUARD))[:2])
+        return parse(*ask(remote.host_shell(robot, name, specs[name], GUARD))[:2])
     measure_one = measure_one or ask_one
     with concurrent.futures.ThreadPoolExecutor(len(names) + 1) as pool:
         found = dict(zip(names + [''], pool.map(measure_one, names + [''])))
@@ -225,20 +225,20 @@ def guard(vessel, hosts, measure_one=None):
     return ok
 
 
-def main(vessel, me, fix=False):
-    targets = hosts(vessel, me)
+def main(robot, me, fix=False):
+    targets = hosts(robot, me)
     if not targets:
-        raise config.Error(f'{vessel.name}: no ssh hosts in {vessel.registry or "its registry (none)"}')
+        raise config.Error(f'{robot.name}: no ssh hosts in {robot.registry or "its registry (none)"}')
     print(f'clocks vs this machine ({me or "unlisted host"}, {local_sync()}); offset = host - here')
     with concurrent.futures.ThreadPoolExecutor(len(targets)) as pool:
-        found = dict(zip([n for n, _ in targets], pool.map(lambda t: measure(vessel, *t), targets)))
+        found = dict(zip([n for n, _ in targets], pool.map(lambda t: measure(robot, *t), targets)))
     bad = 0
     for name, spec in targets:
         print(row(name, spec, found[name]))
         offset = found[name]['offset']
         bad += offset is None or abs(offset) > OK_S
     if not fix:
-        off = [n for n, s in targets if robot(s) and found[n]['offset'] is not None
+        off = [n for n, s in targets if is_robot_host(s) and found[n]['offset'] is not None
                and abs(found[n]['offset']) > FIX_S]
         if off:
             print(f'astro clock --fix sets {", ".join(off)} from this machine')
@@ -247,7 +247,7 @@ def main(vessel, me, fix=False):
     failed = 0
     for name, spec in targets:
         before = found[name]['offset']
-        if not robot(spec):
+        if not is_robot_host(spec):
             continue
         if before is None:
             print(f'  {name}: not reached, left as is')
@@ -256,7 +256,7 @@ def main(vessel, me, fix=False):
         if abs(before) <= FIX_S:
             print(f'  {name}: {offset_text(before)}, left as is')
             continue
-        after = measure(vessel, name, spec, fix=True)
+        after = measure(robot, name, spec, fix=True)
         if after['fixed'] != 'set':
             print(f'  {name}: NOT set ({"sudo -n refused: needs passwordless sudo for date" if after["fixed"] == "no-sudo" else after["error"] or "no answer"})')
             failed += 1
@@ -268,4 +268,4 @@ def main(vessel, me, fix=False):
 
 
 if __name__ == '__main__':
-    sys.exit(main(config.Vessel(), config.this_host()))
+    sys.exit(main(config.Robot(), config.this_host()))

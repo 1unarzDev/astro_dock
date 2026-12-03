@@ -1,9 +1,8 @@
 """astro: the one high-level tool. Every verb only composes plain ROS 2 (see `astro help`); robot facts come
-from the vessel profile's astro: section (config.py) and the files it names."""
+from the robot profile's astro: section (config.py) and the files it names."""
 import argparse
 import concurrent.futures
 import datetime
-import importlib.util
 import os
 from pathlib import Path
 import shlex
@@ -13,35 +12,89 @@ import tarfile
 import time
 
 from . import clock, config, fetch, field, rec, remote, stacks, status
+from . import help as helping
 from .engine import apply as applying
 from .engine import log, procedures, results
 
-VERBS = ('docs', 'start', 'on', 'up', 'down', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle', 'sim',
-         'check', 'issue', 'sync', 'show', 'clock', 'help')
+VERBS = ('docs', 'start', 'on', 'use', 'env', 'up', 'down', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply',
+         'undo', 'bundle', 'sim', 'check', 'issue', 'sync', 'show', 'clock', 'help')
+# Verbs that pick their own robot or none: they run whatever the shell's ROS domain (config.guard).
+UNGUARDED = ('help', 'env', 'use', 'on', 'start', 'sim', '_choices')
 HEADER = ('up', 'down', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
 # Hidden: `_choices KIND` prints a picker's choices (help.yaml choices_from).
-CHOICES = ('test', 'apply', 'on', 'stacks', 'options', 'check', 'bags', 'presets')
-# Verbs that need ROS or the vessel's data dir and state: run outside ROS, they forward to the profile's
+CHOICES = ('test', 'apply', 'on', 'robots', 'stacks', 'options', 'check', 'bags', 'presets')
+# Verbs that need ROS or the robot's data dir and state: run outside ROS, they forward to the profile's
 # astro.home (a registry host or role) unless --here or ASTRO_HERE=1. Every other verb runs where it is typed.
 HOME_VERBS = ('status', 'rec', 'mark', 'log', 'test', 'apply', 'undo', 'bundle')
 MARK_TIMEOUT = remote.MARK_TIMEOUT      # seconds a forwarded mark's ssh may take in the background
 # The background half of a forwarded mark (remote.deliver_mark), run detached by this Python.
 DELIVER = ('import sys; sys.path.insert(0, sys.argv[1]); from astro import config, remote; '
-           'sys.exit(remote.deliver_mark(config.Vessel(), sys.argv[2], sys.argv[3], sys.argv[4:]))')
-HELP = config.WS / 'tools' / 'astro' / 'help.py'
+           'sys.exit(remote.deliver_mark(config.Robot(), sys.argv[2], sys.argv[3], sys.argv[4:]))')
 
 
 def help_module():
-    """help.py, with the vessel profile's astro.help files (~ and ${VAR:-default} expanded) as extra groups."""
+    """help.py, with the robot profile's astro.help files as extra groups (main sets them)."""
+    return helping
+
+
+def select(argv):
+    """ARGV without a leading `--robot R` (or --robot=R), which becomes ASTRO_ROBOT: the robot is `--robot` >
+    ASTRO_ROBOT > ASTRO_VESSEL (its old name: one line says so) > this machine's (config.Robot)."""
+    if argv[:1] == ['--robot'] or argv[:1] and argv[0].startswith('--robot='):
+        name = argv[0].partition('=')[2] if '=' in argv[0] else (argv[1] if argv[1:] else '')
+        if not name:
+            raise config.Error('--robot needs a robot name (astro --robot R VERB ...)')
+        os.environ['ASTRO_ROBOT'] = name
+        argv = argv[1:] if '=' in argv[0] else argv[2:]
+    elif os.environ.get('ASTRO_VESSEL') and not os.environ.get('ASTRO_ROBOT'):
+        print('astro: ASTRO_VESSEL is deprecated; use ASTRO_ROBOT (or astro --robot R)', file=sys.stderr)
+    return argv
+
+
+def load_robot():
+    """(robot, error): the selected robot, loaded once for this process, its environment applied to this
+    process (before any ROS import, so astro's own nodes join its domain); (None, the error) without one."""
     try:
-        extra = config.Vessel().astro.get('help') or []
-    except config.Error:
-        extra = []
-    spec = importlib.util.spec_from_file_location('astro_help', HELP)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.EXTRA = [remote.expand(p) for p in extra]
-    return module
+        robot = config.Robot()
+        env = robot.env()
+    except config.Error as error:
+        return None, error
+    original = os.environ.get('ROS_DOMAIN_ID')
+    os.environ.update(env)
+    robot.shell_domain = original         # the shell's own, for config.guard
+    return robot, None
+
+
+def guard(robot):
+    """config.guard against the shell's ROS_DOMAIN_ID as it was before astro applied the robot's."""
+    shell = getattr(robot, 'shell_domain', None)
+    config.guard(robot, {} if shell is None else {'ROS_DOMAIN_ID': shell})
+
+
+def header(verb, robot):
+    """One context line: astro VERB · robot R · domain D (· instance N) · state … · data …"""
+    parts = [f'astro {verb}', f'robot {robot.name}', f'domain {robot.domain() if robot.domain() is not None else "-"}']
+    if robot.is_sim:
+        parts.append(f'instance {robot.instance}')
+    if robot.astro.get('state'):
+        parts.append(f'state {robot.state()}')
+    parts.append(f'data {robot.data_root()}')
+    return ' \u00b7 '.join(parts)
+
+
+def env_lines(robot):
+    """`astro env R`: one export line per variable of the robot (Robot.env)."""
+    return [f'export {key}={shlex.quote(value)}' for key, value in robot.env().items()]
+
+
+def use(robot):
+    """`astro use R`: a shell here with the robot's environment (its prompt says [R:D]); exit returns."""
+    env = dict(os.environ, **robot.env(), __ASTRO_NET_ROBOT=robot.name)
+    domain = robot.domain()
+    env['PS1'] = f'[{robot.name}:{"-" if domain is None else domain}] ' + os.environ.get('PS1', r'\u@\h:\w\$ ')
+    print(f'astro use: robot {robot.name} \u00b7 domain {"-" if domain is None else domain} (exit to leave)',
+          file=sys.stderr, flush=True)
+    os.execvpe('bash', ['bash', '-i'], env)
 
 
 def verb_help(verb):
@@ -54,8 +107,8 @@ def verb_help(verb):
 
 def test_needs(s, name):
     """The stacks `astro test NAME` needs: each test's own `needs` in the tests file when it names them, else
-    the vessel profile's astro.test_needs (none when unset)."""
-    default = [str(n) for n in s.vessel.astro.get('test_needs') or []]
+    the robot profile's astro.test_needs (none when unset)."""
+    default = [str(n) for n in s.robot.astro.get('test_needs') or []]
     try:
         tests = s.spec.tests
         names = s.spec.expand(name)
@@ -73,11 +126,11 @@ def test_needs(s, name):
 def need_ros(verb):
     if not config.have_ros():
         raise config.Error(f'astro {verb} needs ROS: run it in the dev container (astro on HOST astro {verb} ...), '
-                           'or set astro.home in the vessel profile so astro forwards it there')
+                           'or set astro.home in the robot profile so astro forwards it there')
 
 
 def forwards(verb, here, ros, home):
-    """True when VERB should run on the vessel's home host instead of here."""
+    """True when VERB should run on the robot's home host instead of here."""
     return verb in HOME_VERBS and not here and not ros and bool(home)
 
 
@@ -99,31 +152,31 @@ def choose(title, options, current=None):
     return value
 
 
-def forward(vessel, home, args, tty=None, env=None, capture=False):
+def forward(robot, home, args, tty=None, env=None, capture=False):
     """Run `astro ARGS` on HOME, then send any pending marks. A mark goes in the background with its time
     (ssh killed after MARK_TIMEOUT s; when it fails the mark is kept pending, see remote.deliver_mark).
     CAPTURE: (exit code, its output, the host), with nothing printed (no terminal: a page to print later)."""
     if capture:
-        host, argv, env = remote.home_words(vessel, home, args, False, env)
+        host, argv, env = remote.home_words(robot, home, args, False, env)
         try:
             done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         except KeyboardInterrupt:
             return 130, '', host
         if done.returncode == 0:
-            remote.replay_marks(vessel, home)
+            remote.replay_marks(robot, home)
         return done.returncode, done.stdout, host
     tty = remote._tty() if tty is None else tty
     verb = args[0]
     sys.stdout.flush()                    # what this side printed (the stacks) comes first in a pipe too
     dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
     if verb == 'mark':
-        host, _ = remote.place(vessel, home)
+        host, _ = remote.place(robot, home)
         print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr)
         at = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
         subprocess.Popen([sys.executable, '-c', DELIVER, str(config.WS / 'tools'), home, at, *args[1:]],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
         return 0
-    host, argv, env = remote.home_words(vessel, home, args, tty, env)
+    host, argv, env = remote.home_words(robot, home, args, tty, env)
     print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr)
     if verb == 'test' and args[1:2] not in (['list'], ['status'], []):
         print(f'running on {host}; if the link drops the test continues \u2014 RC is the stop')
@@ -132,53 +185,57 @@ def forward(vessel, home, args, tty=None, env=None, capture=False):
     except KeyboardInterrupt:
         return 130
     if code == 0:
-        remote.replay_marks(vessel, home)
+        remote.replay_marks(robot, home)
     return code
 
 
-def field_home(vessel, here):
+def field_home(robot, here):
     """The profile's astro.home when sync/show must read the day's data there: set, reached over ssh (not this
     machine's own container), and not --here, ASTRO_HERE=1 or inside ROS."""
-    home = vessel.astro.get('home')
+    home = robot.astro.get('home')
     if here or not home or config.have_ros():
         return None
     try:
-        _, spec = remote.place(vessel, str(home))
+        _, spec = remote.place(robot, str(home))
     except config.Error:
         return None
     return str(home) if spec['ssh'] else None
 
 
 class Session:
-    """The vessel, its tests file and state, loaded on first use."""
+    """The robot (loaded once, by main), its tests file and state, loaded on first use. Without a robot, the
+    error that stopped it is raised where one is needed."""
 
-    def __init__(self):
-        self._vessel = self._spec = None
+    def __init__(self, robot=None, error=None):
+        self._robot, self._error, self._spec = robot, error, None
         self.no_autostart = os.environ.get('ASTRO_NO_AUTOSTART') == '1'
 
     @property
-    def vessel(self):
-        if self._vessel is None:
-            self._vessel = config.Vessel()
-        return self._vessel
+    def robot(self):
+        if self._robot is None:
+            if self._error is None:
+                self._robot, self._error = load_robot()
+            if self._robot is None:
+                raise self._error
+        return self._robot
 
     @property
     def spec(self):
         if self._spec is None:
-            self._spec = procedures.Spec(self.vessel.path('tests'), config.find)
+            self._spec = procedures.Spec(self.robot.path('tests'), config.find)
         return self._spec
 
     @property
     def root(self):
-        return self.vessel.data_root()
+        return self.robot.data_root()
 
     @property
     def events(self):
-        return self.vessel.astro.get('events')
+        return self.robot.astro.get('events')
 
     def state(self):
         try:
-            return applying.load_state(self.vessel.state())
+            return applying.load_state(self.robot.state())
         except applying.Broken as error:      # never measured or applied against as if it were empty
             raise config.Error(str(error)) from None
 
@@ -188,7 +245,7 @@ class Session:
     def software(self):
         """{repo directory name: HEAD} of the workspace and the repo holding the tests file."""
         out = {}
-        for where in (config.WS, Path(self.vessel.path('tests')).parent):
+        for where in (config.WS, Path(self.robot.path('tests')).parent):
             run = subprocess.run(['git', '-C', str(where), 'rev-parse', '--show-toplevel', 'HEAD'],
                                  capture_output=True, text=True)
             if run.returncode == 0:
@@ -199,7 +256,7 @@ class Session:
 
 def choices(s, kind):
     """[(value, about)] for a picker: tests in ladder order with their status, unapplied results, ssh hosts
-    and local vessels, stacks, their with options, checklists, the home host's bags, or the bag presets."""
+    and local robots, stacks, their with options, checklists, the home host's bags, or the bag presets."""
     if kind == 'test':
         rows = s.rows()
         out = [(name, f'{state:<8} {s.spec.layer(name)}') for name, state, _ in rows]
@@ -211,25 +268,27 @@ def choices(s, kind):
                 if result and result.get('status') == 'done' and result.get('changes') and not result.get('applied')]
     if kind == 'on':
         try:
-            hosts = s.vessel.hosts()
+            hosts = s.robot.hosts()
         except config.Error:
             hosts = {}
         out = [(name, f'{spec["address"]}  {" ".join(spec["roles"])}') for name, spec in hosts.items() if spec['ssh']]
-        return out + [(name, 'local vessel (here, with its environment)') for name in remote.local_vessels()]
+        return out + [(name, 'local robot (here, with its environment)') for name in remote.local_robots()]
+    if kind == 'robots':
+        return [(name, '') for name in config.robot_names()]
     if kind == 'stacks':     # each with the command it runs (the profile's run:), as the help pages show it
         return [(st.name, f'on {st.host}: {st.run or "started elsewhere (run: null)"}'
                           + ('' if st.default else '  (not default)'))
-                for st in stacks.parse(s.vessel.astro).values()]
+                for st in stacks.parse(s.robot.astro).values()]
     if kind == 'options':
-        return [(o, f'{st.name}: {args}') for st in stacks.parse(s.vessel.astro).values() for o, args in st.options.items()]
+        return [(o, f'{st.name}: {args}') for st in stacks.parse(s.robot.astro).values() for o, args in st.options.items()]
     if kind == 'presets':
         return [(name, 'all topics but the excluded ones' if topics == 'all' else f'{len(topics)} topics')
-                for name, topics in rec.presets(s.vessel).items()]
+                for name, topics in rec.presets(s.robot).items()]
     if kind == 'check':
-        f = field.Field(s.vessel)
+        f = field.Field(s.robot)
         return [(p.stem, '') for p in sorted((f.dir / 'checklists').glob('*.md'))]
     if kind == 'bags':
-        items = fetch.rows(fetch.search(s.vessel, config.this_host(), say=lambda line: None))
+        items = fetch.rows(fetch.search(s.robot, config.this_host(), say=lambda line: None))
         return list({b['id']: (b['id'], f'{b["host"]}  {fetch.size_text(b["size"])}') for b in items}.values())
     raise config.Error(f'no choices {kind!r} ({", ".join(CHOICES)})')
 
@@ -237,9 +296,9 @@ def choices(s, kind):
 def print_choices(s, kind, here):
     """`astro _choices KIND`: one VALUE<TAB>about line each. Tests and results live on astro.home, so outside
     ROS those are asked there."""
-    home = s.vessel.astro.get('home') if kind in ('test', 'apply') else None
+    home = s.robot.astro.get('home') if kind in ('test', 'apply') else None
     if forwards('test', here, config.have_ros(), home):
-        _, argv, env = remote.home_words(s.vessel, str(home), ['_choices', kind], False)
+        _, argv, env = remote.home_words(s.robot, str(home), ['_choices', kind], False)
         done = subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         sys.stdout.write(done.stdout)
         return done.returncode
@@ -249,8 +308,8 @@ def print_choices(s, kind, here):
 
 
 def stacks_shown(s):
-    """True when astro status shows a stacks table (the vessel has stacks, the caller did not show them)."""
-    return os.environ.get('ASTRO_NO_STACKS') != '1' and bool(s.vessel.astro.get('stacks'))
+    """True when astro status shows a stacks table (the robot has stacks, the caller did not show them)."""
+    return os.environ.get('ASTRO_NO_STACKS') != '1' and bool(s.robot.astro.get('stacks'))
 
 
 def stack_lines(s):
@@ -258,7 +317,7 @@ def stack_lines(s):
     if not stacks_shown(s):
         return []
     try:
-        return stacks.table(stacks.rows(s.vessel))
+        return stacks.table(stacks.rows(s.robot))
     except config.Error as error:
         return [f'({error})']
 
@@ -298,11 +357,11 @@ def cmd_test(s, args):
     except KeyError:
         raise config.Error(f'no test or group {args.name!r} (astro test list)') from None
     if not s.no_autostart:
-        code = stacks.ensure(s.vessel, s.root, f'test {args.name}', test_needs(s, args.name))
+        code = stacks.ensure(s.robot, s.root, f'test {args.name}', test_needs(s, args.name))
         if code:
             return code
     from .engine.runner import Runner
-    ctx = procedures.Context(spec, s.vessel.state(), s.root, s.events, s.vessel.sim_time(), Runner)
+    ctx = procedures.Context(spec, s.robot.state(), s.root, s.events, s.robot.sim_time(), Runner)
     ctx.software = s.software()
     group = args.name not in spec.tests
     waiting = []                          # (test, its changes): measured here or before, not yet applied
@@ -326,7 +385,7 @@ def cmd_test(s, args):
         preset = spec.tests[name].get('rec')
         recording = bool(preset) and not rec.running(s.root)
         # the recorder starts while the test's node comes up; the test starts once it records
-        ctx.before_start = rec.start(s.vessel, [str(preset), name], wait=False) if recording else None
+        ctx.before_start = rec.start(s.robot, [str(preset), name], wait=False) if recording else None
         bag = (rec.running(s.root) or (None, None))[1]       # the bag this test lands in, started here or not
         path = None
         try:
@@ -336,14 +395,14 @@ def cmd_test(s, args):
                 waiting.append((name, done['changes']))
         except procedures.Abort as error:
             print(f'{name}: aborted: {error}', file=sys.stderr)
-            field.auto(s.vessel, 'test', name, str(error))
+            field.auto(s.robot, 'test', name, str(error))
             return 1
         except KeyboardInterrupt:
             print(f'\n{name}: stopped, neutral sent', file=sys.stderr)
             return 130
         finally:
             if recording:
-                rec.stop(s.vessel)
+                rec.stop(s.robot)
             if bag and path:                  # the result's quality problems go into the bag's ISSUES.yaml
                 done = config.load_yaml(path) or {}
                 quality = done.get('quality') or {}
@@ -384,7 +443,7 @@ def cmd_apply(s, args):
     if not result.get('changes'):
         print(f'{name}: nothing to apply')
         return 0
-    spec, state_path = s.spec, s.vessel.state()
+    spec, state_path = s.spec, s.robot.state()
     defaults = spec.defaults()
     status_now = results.classify(result, s.state(), defaults)
     if status_now == 'stale':
@@ -393,13 +452,13 @@ def cmd_apply(s, args):
         print(f'note: {name} ({result["time"]}) was applied before; applying it again')
     live = list(result.get('live') or [])
     try:
-        backup, diffs = applying.apply(state_path, result['changes'], defaults, s.vessel.astro.get('check'),
+        backup, diffs = applying.apply(state_path, result['changes'], defaults, s.robot.astro.get('check'),
                                        spec.axes, live, test=name, result=result['path'])
     except applying.Broken as error:
         raise config.Error(str(error)) from None
     except applying.Refused as error:
         log.write(s.root, 'apply', f'{name}  refused by the check, state unchanged', s.events)
-        field.auto(s.vessel, 'apply', name, str(error))
+        field.auto(s.robot, 'apply', name, str(error))
         raise config.Error(str(error)) from None
     layer = result.get('layer') or ''
     if backup is None:
@@ -467,7 +526,7 @@ def ask(question):
 
 
 def cmd_undo(s, args):
-    state_path = s.vessel.state()
+    state_path = s.robot.state()
     entries = applying.history(state_path)
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     if args.listing or not (args.last or tty):
@@ -509,7 +568,7 @@ def cmd_undo(s, args):
         print('nothing changed')
         return 1
     try:
-        done = applying.revert(state_path, entry, defaults, s.vessel.astro.get('check'), skip)
+        done = applying.revert(state_path, entry, defaults, s.robot.astro.get('check'), skip)
     except applying.Broken as error:
         raise config.Error(str(error)) from None
     except applying.Refused as error:
@@ -536,11 +595,11 @@ def cmd_bundle(s, args):
     out = day / f'bundle-{datetime.datetime.now():%H%M%S}.tgz'
     day.mkdir(parents=True, exist_ok=True)
     with tarfile.open(out, 'w:gz') as tar:
-        state = s.vessel.state()
+        state = s.robot.state()
         if state.exists():
             tar.add(state, arcname=f'state/{state.name}')
         try:
-            tar.add(s.vessel.path('tests'), arcname='state/tests.yaml')
+            tar.add(s.robot.path('tests'), arcname='state/tests.yaml')
         except config.Error:
             pass
         for item in ('log.txt', 'results'):
@@ -549,7 +608,7 @@ def cmd_bundle(s, args):
         if args.bags and (day / 'bags').exists():
             tar.add(day / 'bags', arcname=f'{day.name}/bags')
     print(out)
-    nxt = s.vessel.astro.get('bundle_next')
+    nxt = s.robot.astro.get('bundle_next')
     if nxt:
         print(str(nxt).replace('{bundle}', str(out)))
     return 0
@@ -562,7 +621,7 @@ def cmd_status(s, args):
             nxt = results.next_step(s.rows())
         except config.Error as error:
             spec, nxt = None, str(error)
-        text = status.page(s.vessel, spec, nxt, stack_lines=lambda: stack_lines(s))
+        text = status.page(s.robot, spec, nxt, stack_lines=lambda: stack_lines(s))
         if not args.watch:
             print(text)
             return 0
@@ -578,12 +637,12 @@ def cmd_log(s, args):
     return 0
 
 
-def entry_host(vessel, command, here, me, inside):
+def entry_host(robot, command, here, me, inside):
     """(host, spec) a help.yaml command with `host:` is forwarded to, or None to run it here: --here, no host,
     or already inside a container on that host."""
     if here or not command.get('host'):
         return None
-    host, spec = remote.place(vessel, command['host'])
+    host, spec = remote.place(robot, command['host'])
     return None if remote.is_here(host, spec, me) and inside else (host, spec)
 
 
@@ -612,30 +671,28 @@ def shown_default(module, param):
 
 
 def dispatch_env(command=None):
-    """The env a help.yaml command runs with: this machine's vessel's, as for the built-in verbs; but a command run
-    through the sim backend (its run line starts with the sim profile's astro.sim, e.g. crane sim) gets the sim
-    vessel's, as astro sim does, so a sim never sees a boat's ROS_DOMAIN_ID or state."""
+    """The env a help.yaml command runs with: this process's (main applied the robot's); but a command run through
+    the sim backend (its run line starts with the sim profile's astro.sim, e.g. crane sim) gets the sim robot's,
+    as astro sim does, so a sim never sees another robot's ROS_DOMAIN_ID or state."""
     env = dict(os.environ)
     env.setdefault('ROS_WS', str(config.WS))
-    try:
-        vessel = sim_backend_vessel(command) if command else None
-        env.update((vessel or config.Vessel()).env())
-    except config.Error:
-        pass
+    robot = sim_backend_robot(command) if command else None
+    if robot is not None:
+        env.update(robot.env())
     return env
 
 
-def sim_backend_vessel(command):
-    """The sim vessel when COMMAND's run line is its astro.sim backend (or a verb of it), else None."""
+def sim_backend_robot(command):
+    """The sim robot when COMMAND's run line is its astro.sim backend (or a verb of it), else None."""
     try:
-        vessel = remote.sim_vessel()
+        robot = remote.sim_robot()
     except config.Error:
         return None
     def words(text):                      # a default may hold $HOME itself: expand twice, compare real paths
         out = remote.expand(remote.expand(text or '')).split()
         return [os.path.realpath(out[0]), *out[1:]] if out else []
-    backend, run = words(vessel.astro.get('sim')), words(command.get('run'))
-    return vessel if backend and run[:len(backend)] == backend else None
+    backend, run = words(robot.astro.get('sim')), words(command.get('run'))
+    return robot if backend and run[:len(backend)] == backend else None
 
 
 def crane_missing(word):
@@ -655,9 +712,10 @@ def nouns(packages, word):
     return [(p, c) for p in packages for c in p['commands'] if c['name'].startswith(word + ' ')]
 
 
-def dispatch(argv):
+def dispatch(argv, s):
     """`astro NAME [args]`: the help.yaml command whose name is the longest prefix of argv. A noun alone
-    (astro thrusters) lists its subcommands; a command with `host:` runs there, forwarded like the ROS verbs."""
+    (astro thrusters) lists its subcommands; a command with `host:` runs there, forwarded like the ROS verbs.
+    S: the Session (its robot)."""
     module = help_module()
     packages, _ = module.discover()
     best = None
@@ -672,9 +730,8 @@ def dispatch(argv):
             print(crane_missing(argv[0]) or f'astro: no verb or help.yaml command {argv[0]!r} (astro help)',
                   file=sys.stderr)
             return 2
-        width = max(len(c['name']) for _, c in subs)
-        for _, command in subs:
-            print(f'  astro {command["name"]:<{width}}  {command["summary"]}')
+        rows = [(f'astro {c["name"]}', '', c['summary']) for _, c in subs]
+        print('\n'.join(module.columns(rows, module.text_width())))
         return 0
     words, command = best
     rest = argv[len(words):]
@@ -692,15 +749,16 @@ def dispatch(argv):
         rest, here = [a for a in rest if a != '--here'], True
     try:
         rest = fill(module, command, rest)
+        robot = s.robot if stacked or command['host'] else s._robot      # needed, or loaded when there is one
+        if robot is not None and sim_backend_robot(command) is None:     # the sim backend gets the sim's env
+            guard(robot)
         if stacked and not off:           # its stacks first: conflicts stopped, needs started
-            vessel = config.Vessel()
-            code = stacks.ensure(vessel, vessel.data_root(), command['name'], command['needs'], command['conflicts'])
+            code = stacks.ensure(robot, robot.data_root(), command['name'], command['needs'], command['conflicts'])
             if code:
                 return code
         target = None
         if command['host'] and not here:
-            vessel = config.Vessel()
-            target = entry_host(vessel, command, here, config.this_host(), remote.in_container())
+            target = entry_host(robot, command, here, config.this_host(), remote.in_container())
     except NoChoice:
         return 2
     except Cancelled:
@@ -712,26 +770,35 @@ def dispatch(argv):
     line = command['run'] + ''.join(' ' + shlex.quote(a) for a in rest)
     if target:
         host, spec = target
-        # the container's own view of this vessel's (and sim instance's) data dir, e.g. for trial home
-        line = f'export ASTRO_DATA={stacks.vessel_data(vessel)}; {line}'
+        # the container's own view of this robot's (and sim instance's) data dir, e.g. for trial home
+        line = f'export ASTRO_DATA={stacks.robot_data(robot)}; {line}'
         dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
         print(f'\033[2m(on {host})\033[0m' if dim else f'(on {host})', file=sys.stderr)
         tty = remote._tty()
         try:
             if remote.is_here(host, spec):           # this machine, outside its container: exec into it
-                argv_, env = remote.local_words(vessel, spec['container'], line, tty)
+                argv_, env = remote.local_words(robot, spec['container'], line, tty)
             else:
-                argv_, env = remote.ssh_command(vessel, host, spec, [line], tty), None
-            return run_logged(command['name'], argv_, env, plain=command.get('interactive'))
+                argv_, env = remote.ssh_command(robot, host, spec, [line], tty), None
+            return run_logged(s, command['name'], argv_, env, plain=command.get('interactive'))
         except config.Error as error:
             print(f'astro {command["name"]}: {error}', file=sys.stderr)
             return 1
         except KeyboardInterrupt:
             return 130
-    return run_logged(command['name'], ['bash', '-c', line], dispatch_env(command), plain=command.get('interactive'))
+    return run_logged(s, command['name'], ['bash', '-c', line], dispatch_env(command),
+                      plain=command.get('interactive'))
 
 
-def run_logged(name, argv, env=None, plain=False):
+def data_root(s):
+    """The robot's data dir; without a robot (or a stand-in without one), the user's state dir."""
+    try:
+        return Path(s.robot.data_root())
+    except Exception:
+        return Path.home() / '.local' / 'state' / 'astro'
+
+
+def run_logged(s, name, argv, env=None, plain=False):
     """Run a help.yaml command with everything it prints also kept in <data>/<date>/logs/NAME-HHMMSS.log (a
     pty through `script`, so colours, redraws and Ctrl-C behave as before), and say where in the day's log.
     Without `script` or a writable data dir it runs unlogged; PLAIN (an interactive entry: raw keys, full
@@ -739,17 +806,14 @@ def run_logged(name, argv, env=None, plain=False):
     import shutil
     if plain:
         try:
-            log.write(Path(config.Vessel().data_root()), 'cmd', f'{name} (interactive, not logged)', echo=False)
+            log.write(data_root(s), 'cmd', f'{name} (interactive, not logged)', echo=False)
         except Exception:
             pass
         try:
             return subprocess.call(argv, env=env)
         except KeyboardInterrupt:
             return 130
-    try:
-        root = Path(config.Vessel().data_root())
-    except Exception:                     # no vessel (or a stand-in without a data dir): the user's state dir
-        root = Path.home() / '.local' / 'state' / 'astro'
+    root = data_root(s)
     try:
         directory = log.day_dir(root) / 'logs'
         directory.mkdir(parents=True, exist_ok=True)
@@ -816,10 +880,10 @@ def parser():
     return p
 
 
-def rec_fetch(args):
+def rec_fetch(s, args):
     """`astro rec fetch ...` (fetch.main), with astro's one-line failures."""
     try:
-        return fetch.main(config.Vessel(), args, choose)
+        return fetch.main(s.robot, args, choose)
     except NoChoice:
         return 2
     except (Cancelled, fetch.Cancelled):
@@ -834,42 +898,62 @@ def rec_fetch(args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        argv = select(argv)
+    except config.Error as error:
+        print(f'astro: {error}', file=sys.stderr)
+        return 2
     if not argv or argv[0] in ('-h', '--help'):
-        return help_module().main(['--list'])
+        argv = ['help', '--list']
     verb = argv[0]
+    asked = verb in ('use', 'env') and argv[1:2] and not argv[1].startswith('-')
+    if asked:                             # astro use R / astro env R: R as if --robot R
+        os.environ['ASTRO_ROBOT'] = argv[1]
+    robot, error = load_robot()           # once, before anything imports ROS
+    helping.EXTRA = [remote.expand(p) for p in (robot.astro.get('help') or [] if robot else [])]
+    s = Session(robot, error)
     here = os.environ.get('ASTRO_HERE') == '1'
     if verb == '_choices':
         if '--here' in argv:
             argv, here = [a for a in argv if a != '--here'], True
         try:
-            return print_choices(Session(), argv[1] if argv[1:] else '', here)
+            return print_choices(s, argv[1] if argv[1:] else '', here)
         except config.Error as error:
             print(f'astro _choices: {error}', file=sys.stderr)
             return 1
     if verb not in VERBS:
-        return dispatch(argv)
+        return dispatch(argv, s)
     if verb == 'help':
         return help_module().main(argv[1:])
     if any(a in ('-h', '--help') for a in argv[1:]) and (verb != 'on' or argv[1:2] in (['-h'], ['--help'])):
         sub = argv[1] if verb == 'rec' and argv[1] in ('start', 'stop', 'ls', 'fetch') else None
         return verb_help(f'rec {sub}' if sub else verb)
+    if verb in ('use', 'env'):
+        if robot is None:
+            print(f'astro {verb}: {error}', file=sys.stderr)
+            return 1
+        if verb == 'env':
+            print('\n'.join(env_lines(robot)))
+            return 0
+        return use(robot)
     if verb == 'rec' and argv[1:2] == ['fetch']:          # runs here: it searches every computer itself
-        return rec_fetch(argv[2:])
+        return rec_fetch(s, argv[2:])
     flag_here = '--here' in argv
     if verb in HOME_VERBS and flag_here:
         argv, here = [a for a in argv if a != '--here'], True
     args = parser().parse_args(argv)
-    s = Session()
     s.no_autostart = s.no_autostart or flag_here
     try:
+        if verb not in UNGUARDED:
+            guard(s.robot)
         if verb in HOME_VERBS and not here and not config.have_ros():
-            home = s.vessel.astro.get('home')
+            home = s.robot.astro.get('home')
             if forwards(verb, here, False, home):
                 if verb == 'status' and not args.watch and stacks_shown(s):
                     # the stacks from here (as ssh reaches them), measured while home makes the rest of the page
                     with concurrent.futures.ThreadPoolExecutor(1) as pool:
                         shown = pool.submit(stack_lines, s)
-                        code, page, host = forward(s.vessel, str(home), argv, env={'ASTRO_NO_STACKS': '1'},
+                        code, page, host = forward(s.robot, str(home), argv, env={'ASTRO_NO_STACKS': '1'},
                                                    capture=True)
                         print('\n'.join(status.stacks_block(shown.result())), flush=True)
                     dim = sys.stderr.isatty() and 'NO_COLOR' not in os.environ
@@ -877,19 +961,18 @@ def main(argv=None):
                     sys.stdout.write(page)
                     return code
                 if verb == 'test' and args.name not in (None, 'list', 'status') and not s.no_autostart:
-                    code = stacks.ensure(s.vessel, s.root, f'test {args.name}', test_needs(s, args.name))
+                    code = stacks.ensure(s.robot, s.root, f'test {args.name}', test_needs(s, args.name))
                     if code:
                         return code
                     s.no_autostart = True     # resolved here, once: not again on home
-                return forward(s.vessel, str(home), argv,
+                return forward(s.robot, str(home), argv,
                                env={'ASTRO_NO_AUTOSTART': '1'} if s.no_autostart else None)
         if verb in HEADER and not (verb == 'test' and args.name == 'list'):
-            inst = f' · instance {s.vessel.instance}' if getattr(s.vessel, 'is_sim', False) else ''
-            print(f'astro {verb} · vessel {s.vessel.name}{inst} · state {s.vessel.state()} · data {s.root}')
+            print(header(verb, s.robot))
         if verb == 'start':
-            return remote.start()
+            return remote.start(robot=s._robot)
         if verb == 'on':
-            return remote.on(args.host or choose('Pick a host to open a shell on:', choices(s, 'on'),
+            return remote.on(s._robot, args.host or choose('Pick a host to open a shell on:', choices(s, 'on'),
                                                  config.this_host()), args.cmd)
         if verb == 'sim':
             try:
@@ -899,37 +982,37 @@ def main(argv=None):
                       f'{CRANE_INSTALL}', file=sys.stderr)
                 return 2
         if verb == 'up':
-            return stacks.main_up(s.vessel, s.root, args)
+            return stacks.main_up(s.robot, s.root, args)
         if verb == 'down':
-            return stacks.down(s.vessel, s.root, args.names)
+            return stacks.down(s.robot, s.root, args.names)
         if verb == 'logs':
-            return stacks.logs(s.vessel, args.name or choose('Pick a stack to show its log:', choices(s, 'stacks')),
+            return stacks.logs(s.robot, args.name or choose('Pick a stack to show its log:', choices(s, 'stacks')),
                                args.follow)
         if verb == 'check':
-            return field.check(s.vessel, args.name or choose('Pick a checklist to go through:', choices(s, 'check')),
+            return field.check(s.robot, args.name or choose('Pick a checklist to go through:', choices(s, 'check')),
                                args.listing)
         if verb == 'clock':
-            return clock.main(s.vessel, config.this_host(), args.fix)
+            return clock.main(s.robot, config.this_host(), args.fix)
         if verb == 'issue':
-            return field.issue(s.vessel, ' '.join(args.text), args.labels)
+            return field.issue(s.robot, ' '.join(args.text), args.labels)
         if verb == 'sync':
             if args.pack:
-                return field.pack(s.vessel, args.pack, sys.stdout.buffer)
-            return field.sync(s.vessel, field_home(s.vessel, here))
+                return field.pack(s.robot, args.pack, sys.stdout.buffer)
+            return field.sync(s.robot, field_home(s.robot, here))
         if verb == 'show':
-            return field.show(s.vessel, args.date, field_home(s.vessel, here))
+            return field.show(s.robot, args.date, field_home(s.robot, here))
         if verb == 'docs':
             from . import docs
-            return docs.main(s.vessel)
+            return docs.main(s.robot)
         if verb == 'mark':
             log.write(s.root, 'mark', ' '.join(args.text), s.events,
                       when=remote.mark_time(args.at) if args.at else None)
             return 0
         if verb == 'rec':
             if args.action == 'ls':
-                return rec.ls(s.vessel)
+                return rec.ls(s.robot)
             need_ros('rec')
-            return rec.start(s.vessel, args.words) if args.action == 'start' else rec.stop(s.vessel)
+            return rec.start(s.robot, args.words) if args.action == 'start' else rec.stop(s.robot)
         return {'test': cmd_test, 'apply': cmd_apply, 'undo': cmd_undo, 'bundle': cmd_bundle,
                 'status': cmd_status, 'log': cmd_log}[verb](s, args)
     except NoChoice:

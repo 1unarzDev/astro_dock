@@ -1,5 +1,5 @@
 """astro's command surface: help levels, host forwarding of help.yaml entries, pickers (choices_from), status
-with the stacks, rec fetch and clock. No network: subprocess, terminals and the vessel are stubbed."""
+with the stacks, rec fetch and clock. No network: subprocess, terminals and the robot are stubbed."""
 import contextlib
 import io
 import os
@@ -22,7 +22,7 @@ HOSTS = {'boat-main': {'user': 'crew', 'address': '10.0.0.2', 'ssh': True, 'cont
                      'via': '', 'roles': ['operator']}}
 
 
-class Vessel:
+class Robot:
     name, registry, hosts_kind = 'boat', 'devices.yaml', {}
     astro = {'home': 'computer'}
 
@@ -69,21 +69,21 @@ class HostForwarding(unittest.TestCase):
     ENTRY = {'name': 'thrusters free', 'run': 'ros2 run hw free', 'host': 'computer', 'params': []}
 
     def test_decision(self):
-        vessel = Vessel()
-        self.assertEqual(cli.entry_host(vessel, self.ENTRY, False, 'station', False)[0], 'boat-main')
-        self.assertEqual(cli.entry_host(vessel, self.ENTRY, False, 'boat-main', False)[0], 'boat-main')  # its host shell
-        self.assertIsNone(cli.entry_host(vessel, self.ENTRY, False, 'boat-main', True))   # in its container
-        self.assertIsNone(cli.entry_host(vessel, self.ENTRY, True, 'station', False))     # --here
-        self.assertIsNone(cli.entry_host(vessel, dict(self.ENTRY, host=''), False, 'station', False))
+        robot = Robot()
+        self.assertEqual(cli.entry_host(robot, self.ENTRY, False, 'station', False)[0], 'boat-main')
+        self.assertEqual(cli.entry_host(robot, self.ENTRY, False, 'boat-main', False)[0], 'boat-main')  # its host shell
+        self.assertIsNone(cli.entry_host(robot, self.ENTRY, False, 'boat-main', True))   # in its container
+        self.assertIsNone(cli.entry_host(robot, self.ENTRY, True, 'station', False))     # --here
+        self.assertIsNone(cli.entry_host(robot, dict(self.ENTRY, host=''), False, 'station', False))
 
     def test_dispatch_forwards_over_ssh_with_the_args(self):
         pkg = package(dict(self.ENTRY, params=[{'name': '--check', 'type': 'bool'}]))
-        with only(pkg), mock.patch.object(config, 'Vessel', return_value=Vessel()), \
+        with only(pkg), \
                 mock.patch.object(config, 'this_host', return_value='station'), \
                 mock.patch.object(remote, 'in_container', return_value=False), \
                 mock.patch('subprocess.call', return_value=0) as call, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.dispatch(['thrusters', 'free', '--check']), 0)
+            self.assertEqual(cli.dispatch(['thrusters', 'free', '--check'], cli.Session(Robot())), 0)
         argv = call.call_args[0][0]
         if argv[:2] == ['bash', '-c']:            # kept in a log through tee: the forwarded command is inside
             self.assertRegex(argv[2], r'ssh -o ConnectTimeout=8 .*crew@10\.0\.0\.2 ')
@@ -96,7 +96,7 @@ class HostForwarding(unittest.TestCase):
     def test_a_noun_alone_lists_its_subcommands(self):
         pkg = package({'name': 'thrusters test', 'summary': 'pulse'}, {'name': 'thrusters free', 'summary': 'free'})
         with only(pkg), mock.patch('subprocess.call') as call, contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli.dispatch(['thrusters']), 0)
+            self.assertEqual(cli.dispatch(['thrusters'], cli.Session()), 0)
         call.assert_not_called()
         self.assertIn('astro thrusters test', out.getvalue())
         self.assertIn('astro thrusters free', out.getvalue())
@@ -112,7 +112,7 @@ class Choices(unittest.TestCase):
             {'name': 'part', 'choices_from': "printf 'camera\\tthe zed\\nlidar\\n'"}]})
         with only(pkg), mock.patch('subprocess.call') as call, \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(cli.dispatch(['device']), 2)
+            self.assertEqual(cli.dispatch(['device'], cli.Session()), 2)
         call.assert_not_called()
         self.assertIn('camera', out.getvalue())
         self.assertIn('the zed', out.getvalue())
@@ -129,7 +129,7 @@ class Choices(unittest.TestCase):
         with only(pkg), mock.patch.object(HELP, 'pick', pick), mock.patch('subprocess.call') as call, \
                 mock.patch('sys.stdin.isatty', return_value=True), mock.patch('sys.stdout.isatty', return_value=True), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.dispatch(['device']), 1)
+            self.assertEqual(cli.dispatch(['device'], cli.Session()), 1)
         call.assert_not_called()
         self.assertEqual(seen['title'], 'Pick the part for astro device (The part.):')
         self.assertEqual(err.getvalue(), 'astro device: cancelled, nothing run\n')
@@ -155,15 +155,15 @@ class StatusHasTheStacks(unittest.TestCase):
         self.assertIn('next   astro test still', page)
 
     def test_forwarded_status_shows_the_stacks_from_here_first(self):
-        vessel = type('V', (Vessel,), {'astro': {'home': 'computer', 'stacks': {'drive': {}}}})()
+        robot = type('V', (Robot,), {'astro': {'home': 'computer', 'stacks': {'drive': {}}}})()
         with mock.patch.object(config, 'have_ros', return_value=False), \
-                mock.patch.object(cli.Session, 'vessel', new=vessel), \
+                mock.patch.object(cli.Session, 'robot', new=robot), \
                 mock.patch.object(stacks, 'rows', return_value=[('drive', 'up', 'boat-main', '', '', '')]), \
-                mock.patch.object(cli, 'forward', return_value=(0, 'vessel boat\n', 'boat-main')) as fwd, \
+                mock.patch.object(cli, 'forward', return_value=(0, 'robot boat\n', 'boat-main')) as fwd, \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(['status']), 0)
         self.assertTrue(out.getvalue().startswith('stacks drive'))
-        self.assertTrue(out.getvalue().endswith('vessel boat\n'))       # home's page after, asked at the same time
+        self.assertTrue(out.getvalue().endswith('robot boat\n'))       # home's page after, asked at the same time
         self.assertEqual(fwd.call_args[1], {'env': {'ASTRO_NO_STACKS': '1'}, 'capture': True})
 
 
@@ -255,9 +255,9 @@ class RecFetch(unittest.TestCase):
                 mock.patch.object(config, 'this_host', return_value=''), \
                 mock.patch.object(fetch, 'copy') as copy, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(fetch.main(Vessel(), [], pick=None, tty=False), 2)
-            self.assertEqual(fetch.main(Vessel(), ['--list'], pick=None, tty=False), 0)
-            self.assertEqual(fetch.main(Vessel(), ['--list', '--json'], pick=None, tty=False), 0)
+            self.assertEqual(fetch.main(Robot(), [], pick=None, tty=False), 2)
+            self.assertEqual(fetch.main(Robot(), ['--list'], pick=None, tty=False), 0)
+            self.assertEqual(fetch.main(Robot(), ['--list', '--json'], pick=None, tty=False), 0)
         copy.assert_not_called()
         self.assertIn('copy with: astro rec fetch', out.getvalue())
         self.assertIn('"state": "recording"', out.getvalue())
@@ -267,20 +267,20 @@ class RecFetch(unittest.TestCase):
         here = {'host': 'here', 'spec': None, 'root': '/here'}
         station = {'host': 'station', 'spec': HOSTS['station'], 'root': '/s/data'}
         rel = '2026-11-24/bags/101500-lake'
-        pull = fetch.copy_argv(Vessel(), src, here, rel)
+        pull = fetch.copy_argv(Robot(), src, here, rel)
         self.assertEqual(pull[:3], ['rsync', '-a', '--partial'])
         self.assertEqual(pull[-2:], [f'crew@10.0.0.2:/d/{rel}/', f'/here/{rel}/'])
         self.assertTrue(pull[pull.index('-e') + 1].startswith('ssh -o ConnectTimeout=8'))
-        push = fetch.copy_argv(Vessel(), here, station, rel, tty=True)
+        push = fetch.copy_argv(Robot(), here, station, rel, tty=True)
         self.assertIn('--info=progress2', push)
         self.assertEqual(push[push.index('--rsync-path') + 1], 'mkdir -p /s/data/2026-11-24/bags && rsync')
         self.assertEqual(push[-2:], [f'/here/{rel}/', f'op@10.0.0.9:/s/data/{rel}/'])
-        both = fetch.copy_argv(Vessel(), src, station, rel)
+        both = fetch.copy_argv(Robot(), src, station, rel)
         self.assertEqual(both[:2], ['ssh', '-o'])
         self.assertIn('op@10.0.0.9', both)
         self.assertIn(f'crew@10.0.0.2:/d/{rel}/', both[-1])
         with self.assertRaisesRegex(config.Error, 'both this machine'):
-            fetch.copy_argv(Vessel(), here, here, rel)
+            fetch.copy_argv(Robot(), here, here, rel)
 
     def test_a_copy_here_makes_the_parent_and_logs_one_line(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -288,18 +288,18 @@ class RecFetch(unittest.TestCase):
             src = self.found(tmp)
             here = fetch.parse('here', bagscan.lines(tmp + '/dest'))
             lake = next(b for b in src['bags'] if b['label'] == 'lake')
-            vessel = type('V', (Vessel,), {'data_root': lambda self: Path(tmp, 'dest')})()
+            robot = type('V', (Robot,), {'data_root': lambda self: Path(tmp, 'dest')})()
             with mock.patch.object(fetch.subprocess, 'call', return_value=0) as call, \
                     mock.patch.object(config, 'have_ros', return_value=False), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(fetch.copy(vessel, {'boat-main': src, 'here': here}, [lake], 'here', ''), 0)
+                self.assertEqual(fetch.copy(robot, {'boat-main': src, 'here': here}, [lake], 'here', ''), 0)
             self.assertTrue(Path(tmp, 'dest', '2026-11-24', 'bags').is_dir())
             self.assertIn('fetch 1 bag', Path(tmp, 'dest', fetch.datetime.date.today().isoformat(), 'log.txt').read_text())
         self.assertEqual(call.call_args[0][0][-1], f'{tmp}/dest/2026-11-24/bags/101500-lake/')
         self.assertIn('[1/1] boat-main:2026-11-24/101500-lake', out.getvalue())
 
     def test_search_runs_bagscan_in_the_hosts_own_shell(self):
-        argv = fetch.scan_argv(Vessel(), 'boat-main', HOSTS['boat-main'])
+        argv = fetch.scan_argv(Robot(), 'boat-main', HOSTS['boat-main'])
         self.assertEqual(argv[argv.index('crew@10.0.0.2') - 1], 'BatchMode=yes')
         self.assertIn('python3 - ', argv[-1])
         self.assertIn('ROS_WS', argv[-1])
@@ -320,10 +320,10 @@ class Clock(unittest.TestCase):
         self.assertEqual(clock.offset_text(0.012), '+12 ms')
 
     def test_hosts_leave_this_machine_out_and_fix_only_robots(self):
-        names = [n for n, _ in clock.hosts(Vessel(), me='station')]
+        names = [n for n, _ in clock.hosts(Robot(), me='station')]
         self.assertEqual(names, ['boat-main'])
-        self.assertFalse(clock.robot(HOSTS['station']))
-        argv = remote.host_shell(Vessel(), 'boat-main', HOSTS['boat-main'], clock.SET)
+        self.assertFalse(clock.is_robot_host(HOSTS['station']))
+        argv = remote.host_shell(Robot(), 'boat-main', HOSTS['boat-main'], clock.SET)
         self.assertNotIn('docker', ' '.join(argv))
         self.assertIn('sudo -n date -u -s', argv[-1])
 

@@ -13,11 +13,11 @@ from . import config, durable
 from .engine import log
 
 
-def presets(vessel):
-    data = config.load_yaml(vessel.path('bags')) or {}
+def presets(robot):
+    data = config.load_yaml(robot.path('bags')) or {}
     data = data.get('presets', data) if isinstance(data, dict) else {}
     if not isinstance(data, dict) or not data:
-        raise config.Error(f'{vessel.path("bags")}: expected presets, NAME: [topics] or NAME: all')
+        raise config.Error(f'{robot.path("bags")}: expected presets, NAME: [topics] or NAME: all')
     return data
 
 
@@ -33,14 +33,14 @@ def running(root):
     return (int(pid), directory.strip()) if log.pid_alive(pid) else None
 
 
-def start(vessel, words, wait=True):
+def start(robot, words, wait=True):
     """Record a bag. WAIT: return once the recorder runs and has subscribed (its start line is in the bag).
     Otherwise return at once a function that waits for that (and raises config.Error when the recorder
     exited), for a caller with other work meanwhile (astro test: its node and gates)."""
-    root = vessel.data_root()
+    root = robot.data_root()
     if running(root):
         raise config.Error(f'already recording {running(root)[1]} (astro rec stop)')
-    table = presets(vessel)
+    table = presets(robot)
     preset = words[0] if words and words[0] in table else next(iter(table))
     label = '-'.join(words[1:] if words and words[0] in table else words)
     topics = table[preset]
@@ -52,12 +52,12 @@ def start(vessel, words, wait=True):
     command = ['ros2', 'bag', 'record', '-s', 'mcap', '-d', '300', '-o', str(out)]
     if topics == 'all':
         command.append('--all-topics')
-        exclude = (config.load_yaml(vessel.path('bags')) or {}).get('exclude')
+        exclude = (config.load_yaml(robot.path('bags')) or {}).get('exclude')
         if exclude:
             command += ['--exclude-regex', str(exclude)]
     else:
         topics = list(topics)
-        events = vessel.astro.get('events')
+        events = robot.astro.get('events')
         if events and events not in topics:
             topics.append(events)
         command += topics
@@ -68,7 +68,7 @@ def start(vessel, words, wait=True):
     # The name was fixed before the recorder started (-o), so the line names the bag; its publisher waits
     # until the recorder has subscribed, so the line is in the bag too.
     line = log.write(root, 'rec', f'start {out.relative_to(log.day_dir(root))} ({preset})',
-                     vessel.astro.get('events'), echo=False, publisher=True)
+                     robot.astro.get('events'), echo=False, publisher=True)
 
     def ready():
         if line[1]:
@@ -88,15 +88,15 @@ def start(vessel, words, wait=True):
     return 0
 
 
-def stop(vessel):
-    root = vessel.data_root()
+def stop(robot):
+    root = robot.data_root()
     found = running(root)
     if not found:
         print('not recording')
         pid_file(root).unlink(missing_ok=True)
         return 0
     pid, directory = found
-    log.write(root, 'rec', f'stop  bags/{Path(directory).name}', vessel.astro.get('events'), wait=True)
+    log.write(root, 'rec', f'stop  bags/{Path(directory).name}', robot.astro.get('events'), wait=True)
     os.killpg(pid, signal.SIGINT)
     # the recorder writes its cache and the bag's index after SIGINT: killed sooner, the last file is cut off
     for _ in range(600):
@@ -142,9 +142,9 @@ def span(directory):
     return start, start + info['duration']['nanoseconds'] / 1e9
 
 
-def ls(vessel, day=None):
+def ls(robot, day=None):
     """Each bag with the log lines inside it, compared on epoch seconds (the log's clock is its .tz)."""
-    root = vessel.data_root()
+    root = robot.data_root()
     day = day or datetime.date.today()
     lines = [line for line in map(log.parse_line, log.read(root, day)) if line]
     stamped = [(log.epoch(root, day, stamp), stamp, kind, message) for stamp, kind, message in lines]

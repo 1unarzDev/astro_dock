@@ -57,10 +57,11 @@ command_usage() {
 
 usage() {
     local kind
-    printf 'Usage: %s [--vessel V] [--host H] KIND VERB [ARGS]   (KIND VERB --help for details)\n' "$HW_PROGRAM"
+    printf 'Usage: %s [--robot R] [--host H] KIND VERB [ARGS]   (KIND VERB --help for details)\n' "$HW_PROGRAM"
     command_usage
     printf '\n'
-    printf 'Without a match, --vessel V (or ASTRO_VESSEL) picks the vessel; --host H (or ASTRO_HOST) the host.\n'
+    printf 'Without a match, --robot R (or ASTRO_ROBOT; --vessel, ASTRO_VESSEL: its old name) picks the robot;\n'
+    printf 'and --host H (or ASTRO_HOST) the host.\n'
     printf 'An operator laptop is a control station: a registry host with the operator role, --host NAME\n'
     printf 'of no registry, or an address on one vessel'"'"'s LAN_SUBNET (never a boat computer).\n'
     if [[ -z $HW_PROFILES_ROOT ]]; then

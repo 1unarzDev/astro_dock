@@ -81,14 +81,14 @@ def sample(topics):
 
 
 def stacks_block(lines):
-    """The stacks part of the page (stacks.table lines), or nothing when the vessel has no stacks."""
+    """The stacks part of the page (stacks.table lines), or nothing when the robot has no stacks."""
     return ['stacks ' + lines[0]] + ['       ' + line for line in lines[1:]] if lines else []
 
 
-def page(vessel, spec, rows_next, lines=6, stack_lines=()):
+def page(robot, spec, rows_next, lines=6, stack_lines=()):
     """The page; STACK_LINES (lines, or a function giving them) is measured while the topics are sampled."""
-    inst = f'  instance {vessel.instance}' if getattr(vessel, 'is_sim', False) else ''
-    out = [f'vessel {vessel.name}{inst}  data {vessel.data_root()}  {time.strftime("%H:%M:%S")}']
+    inst = f'  instance {robot.instance}' if getattr(robot, 'is_sim', False) else ''
+    out = [f'robot {robot.name}{inst}  data {robot.data_root()}  {time.strftime("%H:%M:%S")}']
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         stacks = pool.submit(stack_lines) if callable(stack_lines) else None
         live = []
@@ -107,9 +107,9 @@ def page(vessel, spec, rows_next, lines=6, stack_lines=()):
             out.append(f'  {name:<{width}}  {topic}  {seen.get(topic, "")}')
     elif not config.have_ros():
         out.append('(no ROS here: run astro status in the dev container for the live part)')
-    found = rec.running(vessel.data_root())
+    found = rec.running(robot.data_root())
     out.append(f'rec    {found[1] if found else "off"}')
-    tail = log.read(vessel.data_root())[-lines:]
+    tail = log.read(robot.data_root())[-lines:]
     out.append('log    ' + ('\n       '.join(tail) if tail else '(empty today)'))
     out.append(f'next   {rows_next}')
     return '\n'.join(out)

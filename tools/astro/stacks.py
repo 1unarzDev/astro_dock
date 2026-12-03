@@ -1,5 +1,5 @@
-"""`astro up|down|logs` and the stacks part of `astro status`: the vessel's long-running stacks, each started on its own host, so an ssh drop never
-stops one. The vessel profile's `astro.stacks` is an ordered map:
+"""`astro up|down|logs` and the stacks part of `astro status`: the robot's long-running stacks, each started on its own host, so an ssh drop never
+stops one. The robot profile's `astro.stacks` is an ordered map:
 
     stacks:
       NAME: {host: HOST|ROLE, run: 'COMMAND', ready: [topics], needs: [NAMES], default: true,
@@ -107,7 +107,7 @@ def command(stack, options=()):
 def data_expr(section, instance=0):
     """The data root as the host's shell sees it: astro.data (workspace-relative: under $ROS_WS), else
     $ASTRO_DATA, else ~/.local/state/astro. A sim instance N >= 1 has its own <astro.data>/iN (as
-    config.Vessel.data_root), so its stacks' pid and state files never mix with another world's."""
+    config.Robot.data_root), so its stacks' pid and state files never mix with another world's."""
     data = section.get('data')
     if not data:
         return '"${ASTRO_DATA:-$HOME/.local/state/astro}"'
@@ -117,9 +117,9 @@ def data_expr(section, instance=0):
     return shlex.quote(data) if data.startswith('/') else '"${ROS_WS:-$PWD}"/' + shlex.quote(data)
 
 
-def vessel_data(vessel):
+def robot_data(robot):
     """data_expr of VESSEL's astro section and sim instance."""
-    return data_expr(vessel.astro, getattr(vessel, 'instance', 0))
+    return data_expr(robot.astro, getattr(robot, 'instance', 0))
 
 
 def prelude(data):
@@ -235,18 +235,18 @@ exec tail -n 40 {"-F " if follow else ""}"$l"
 
 # ---- verbs --------------------------------------------------------------------------------------------
 
-def run_on(vessel, stack, script, stdin=None, tag='astro-', quiet=False, light=False):
+def run_on(robot, stack, script, stdin=None, tag='astro-', quiet=False, light=False):
     """(returncode, stdout lines) of SCRIPT on the stack's host: right here when this is a dev container on
     that host (or a container without docker), else ssh + docker exec. Its stderr is shown only when no line
     carries TAG (the host was not reached, or the script broke), unless QUIET. LIGHT: a script that needs no
     ROS (pid files, signals, logs) skips the container's shell setup (remote.ssh_command)."""
-    host, spec = remote.place(vessel, stack.host)
+    host, spec = remote.place(robot, stack.host)
     if remote.in_container() and (remote.is_here(host, spec) or not spec['ssh'] and not shutil.which('docker')):
-        argv, env = ['bash', '-c', script], dict(os.environ, **remote.local_env(vessel, True))
+        argv, env = ['bash', '-c', script], dict(os.environ, **remote.local_env(robot, True))
         if light:
             env.pop('BASH_ENV', None)
     else:
-        argv, env = remote.words(vessel, host, spec, script, light=light)
+        argv, env = remote.words(robot, host, spec, script, light=light)
     try:
         done = subprocess.run(argv, env=env, input=stdin or '', capture_output=True, text=True)
     except OSError as error:              # no ssh or docker here
@@ -294,10 +294,10 @@ def duplicates(pubs):
     return out
 
 
-def outside(vessel, stack):
+def outside(robot, stack):
     """(classify(...) or 'unreachable', {topic: [node]}, [name, up|down, pid, epoch, log]) of the stack on
     its host, in one call."""
-    _, lines = run_on(vessel, stack, outside_script(stack.name, stack.ready, vessel_data(vessel), DISCOVER_S),
+    _, lines = run_on(robot, stack, outside_script(stack.name, stack.ready, robot_data(robot), DISCOVER_S),
                       PROBE.read_text())
     row = tagged(lines, 'astro-ps')
     if not row:
@@ -308,7 +308,7 @@ def outside(vessel, stack):
     return classify(fields[1] == 'up', pubs), pubs, fields
 
 
-def clean_shm(vessel, stack):
+def clean_shm(robot, stack):
     """Remove the host's stale Fast DDS shared-memory files (in its container); one line with the count.
     Off unless ASTRO_CLEAN_SHM=1: containers share /dev/shm with the host and each other (host IPC), so a file
     held outside this container looks unheld from here and removing it kills that process's DDS."""
@@ -316,70 +316,70 @@ def clean_shm(vessel, stack):
     # and a check inside one container cannot see files held by the host or by other containers.
     if not os.environ.get('ASTRO_CLEAN_SHM'):
         return
-    _, lines = run_on(vessel, stack, SHM_SCRIPT, tag='astro-shm')
+    _, lines = run_on(robot, stack, SHM_SCRIPT, tag='astro-shm')
     found = tagged(lines, 'astro-shm')
     if found and found[-1].isdigit():
         n = int(found[-1])
-        print(f'{host_of(vessel, stack)}: removed {n} stale Fast DDS shared-memory file{"" if n == 1 else "s"}')
+        print(f'{host_of(robot, stack)}: removed {n} stale Fast DDS shared-memory file{"" if n == 1 else "s"}')
 
 
-def probe(vessel, stack, timeout, window=WINDOW_S):
+def probe(robot, stack, timeout, window=WINDOW_S):
     """{topic: hz, '_dead': bool} measured on the stack's host."""
     if not stack.ready:
         return {}
-    _, lines = run_on(vessel, stack, probe_script(stack.name, stack.ready, vessel_data(vessel), timeout, window),
+    _, lines = run_on(robot, stack, probe_script(stack.name, stack.ready, robot_data(robot), timeout, window),
                       PROBE.read_text())
     found = tagged(lines, 'astro-rates')
     return json.loads(found[-1]) if found else {}
 
 
-def host_of(vessel, stack):
-    return remote.place(vessel, stack.host)[0]
+def host_of(robot, stack):
+    return remote.place(robot, stack.host)[0]
 
 
-def up(vessel, root, names, options, force=False):
+def up(robot, root, names, options, force=False):
     """Start NAMES (none: the default stacks) and their needs; a stack already running outside astro is used,
     not started again, unless FORCE. A stack starts once its needs are up, so stacks with nothing between
     them (other hosts, or no needs) start together; each prints its lines when it is done. A failed stack
     that others need stops the rest (those under way finish)."""
-    stacks = parse(vessel.astro)
+    stacks = parse(robot.astro)
     chosen = select(stacks, names)
     unknown = [o for o in options if not any(o in s.options for s in chosen)]
     if unknown:
         raise config.Error(f'--with {", ".join(unknown)}: no chosen stack has that option '
                            f'({", ".join(sorted({o for s in stacks.values() for o in s.options})) or "none"})')
-    if not clock.guard(vessel, list(dict.fromkeys(host_of(vessel, s) for s in chosen if s.run))):
+    if not clock.guard(robot, list(dict.fromkeys(host_of(robot, s) for s in chosen if s.run))):
         return 1
     width, cleaned, lock = max(len(s.name) for s in chosen), set(), threading.Lock()
 
     def one(stack):
         """True when STACK is up (or used as it runs outside astro); prints its lines in one block."""
-        host = host_of(vessel, stack)
+        host = host_of(robot, stack)
         how, tail, out = 'external', [], []
-        if stack.run and not force and outside(vessel, stack)[0] == 'external':
+        if stack.run and not force and outside(robot, stack)[0] == 'external':
             with lock:
                 print(USING.format(stack.name))
-            log.write(root, 'stack', f'outside {stack.name}  {host}', vessel.astro.get('events'), echo=False)
+            log.write(root, 'stack', f'outside {stack.name}  {host}', robot.astro.get('events'), echo=False)
             return True
         with lock:                  # a host's stale files go once, before its first start
             clean = bool(stack.run) and host not in cleaned
             if clean:
                 cleaned.add(host)
         if clean:
-            clean_shm(vessel, stack)
+            clean_shm(robot, stack)
         if stack.run:
             line = command(stack, options)
-            code, lines = run_on(vessel, stack, start_script(stack.name, line, vessel_data(vessel)))
+            code, lines = run_on(robot, stack, start_script(stack.name, line, robot_data(robot)))
             state = (tagged(lines, 'astro-stack') or ['failed'])[-1].split()[0]
             tail = tagged(lines, 'astro-log')
             how = state
         if how in ('failed', 'exited'):
             rates, ok = {}, False
         else:
-            rates = probe(vessel, stack, READY_S)
+            rates = probe(robot, stack, READY_S)
             ok = not rates.get('_dead') and all(rates.get(t) for t in stack.ready)
             if not ok and stack.run:
-                _, lines = run_on(vessel, stack, prelude(vessel_data(vessel))
+                _, lines = run_on(robot, stack, prelude(robot_data(robot))
                                   + f'alive {shlex.quote(stack.name)}; [ -n "$l" ] && tail -n 5 "$l" | sed "s/^/astro-log /"',
                                   light=True)
                 tail = tagged(lines, 'astro-log')
@@ -387,14 +387,14 @@ def up(vessel, root, names, options, force=False):
         if ok:
             note = '  (already running; astro down first to change it)' if how == 'running' else ''
             out.append(f'{stack.name:<{width}}  up      {host}  {text}{note}'.rstrip())
-            log.write(root, 'stack', f'up    {stack.name}  {host}  {text}', vessel.astro.get('events'), echo=False)
+            log.write(root, 'stack', f'up    {stack.name}  {host}  {text}', robot.astro.get('events'), echo=False)
         else:
             why = 'not running' if how in ('failed', 'exited') or rates.get('_dead') else f'not ready in {READY_S:.0f} s'
             out.append(f'{stack.name:<{width}}  FAILED  {host}  {why}  {text}'.rstrip())
             out += [f'    {line}' for line in tail]
-            log.write(root, 'stack', f'fail  {stack.name}  {host}  {why}  {text}', vessel.astro.get('events'),
+            log.write(root, 'stack', f'fail  {stack.name}  {host}  {why}  {text}', robot.astro.get('events'),
                       echo=False)
-            fieldlog.auto(vessel, 'stack', stack.name, why, '\n'.join([f'{host}: {command(stack, options)}'] + tail))
+            fieldlog.auto(robot, 'stack', stack.name, why, '\n'.join([f'{host}: {command(stack, options)}'] + tail))
         with lock:
             print('\n'.join(out))
         return ok
@@ -423,27 +423,27 @@ def up(vessel, root, names, options, force=False):
     return 1 if failed else 0
 
 
-def down(vessel, root, names):
-    stacks = parse(vessel.astro)
+def down(robot, root, names):
+    stacks = parse(robot.astro)
     chosen = [s for s in (select(stacks, names) if names else stacks.values()) if s.run]
     if names:          # what needs a stopped stack goes first
         chosen += [s for s in stacks.values() if s.run and s not in chosen and any(n in names for n in s.needs)]
         chosen = [s for s in stacks.values() if s in chosen]
     for stack in reversed(chosen):
-        host = host_of(vessel, stack)
-        _, lines = run_on(vessel, stack, stop_script(stack.name, vessel_data(vessel)), light=True)
+        host = host_of(robot, stack)
+        _, lines = run_on(robot, stack, stop_script(stack.name, robot_data(robot)), light=True)
         how = (tagged(lines, 'astro-stack') or ['unreachable'])[-1].split()[0]
         print(f'{stack.name}  {how}  {host}')
         if how != 'down':
-            log.write(root, 'stack', f'{how:<5} {stack.name}  {host}', vessel.astro.get('events'), echo=False)
+            log.write(root, 'stack', f'{how:<5} {stack.name}  {host}', robot.astro.get('events'), echo=False)
     return 0
 
 
-def by_host(vessel, stacks):
+def by_host(robot, stacks):
     """{host: [stack, ...]} in profile order."""
     out = {}
     for stack in stacks:
-        out.setdefault(host_of(vessel, stack), []).append(stack)
+        out.setdefault(host_of(robot, stack), []).append(stack)
     return out
 
 
@@ -456,10 +456,10 @@ def fan_out(job, items):
         return list(pool.map(job, items))
 
 
-def survey(vessel, group):
+def survey(robot, group):
     """{name: (reached, [name, up|down, pid, epoch, log] or None, {topic: hz, '_pubs': ...})} of one host's
     stacks, in one call."""
-    _, lines = run_on(vessel, group[0], survey_script(group, vessel_data(vessel), STATUS_TIMEOUT_S, WINDOW_S),
+    _, lines = run_on(robot, group[0], survey_script(group, robot_data(robot), STATUS_TIMEOUT_S, WINDOW_S),
                       PROBE.read_text(), tag='astro-reached')
     reached = 'astro-reached' in lines
     ps = {f.split()[0]: (f.split() + ['-'] * 5)[:5] for f in tagged(lines, 'astro-ps')}
@@ -494,17 +494,17 @@ def row(stack, host, reached, fields, measured):
             duplicates(pubs) if rates else [])
 
 
-def rows(vessel):
+def rows(robot):
     """[(name, state, host, uptime, rates text, log path, DUPLICATE lines)] of every stack, measured on its
     host: state is up, up (external) (its ready topics publish but its own process does not run), down or
     unreachable, with * when the stack is started outside astro (run: null: its ready topics only). One call
     per host (survey), the hosts at once."""
-    stacks = list(parse(vessel.astro).values())
-    groups = by_host(vessel, stacks)
+    stacks = list(parse(robot.astro).values())
+    groups = by_host(robot, stacks)
     found = {}
-    for answer in fan_out(lambda group: survey(vessel, group), groups.values()):
+    for answer in fan_out(lambda group: survey(robot, group), groups.values()):
         found.update(answer)
-    return [row(stack, host_of(vessel, stack), *found[stack.name]) for stack in stacks]
+    return [row(stack, host_of(robot, stack), *found[stack.name]) for stack in stacks]
 
 
 def table(found):
@@ -519,13 +519,13 @@ def table(found):
     return lines
 
 
-def logs(vessel, name, follow):
-    stacks = parse(vessel.astro)
+def logs(robot, name, follow):
+    stacks = parse(robot.astro)
     if name not in stacks:
         raise config.Error(f'no stack {name!r} (stacks: {", ".join(stacks)})')
     stack = stacks[name]
-    host, spec = remote.place(vessel, stack.host)
-    argv, env = remote.words(vessel, host, spec, logs_script(name, vessel_data(vessel), follow), light=True)
+    host, spec = remote.place(robot, stack.host)
+    argv, env = remote.words(robot, host, spec, logs_script(name, robot_data(robot), follow), light=True)
     try:
         return subprocess.call(argv, env=env)
     except KeyboardInterrupt:
@@ -535,7 +535,7 @@ def logs(vessel, name, follow):
 # ---- a command's stacks: help.yaml needs/conflicts ------------------------------------------------------
 # A help.yaml entry may name stacks: `needs: [nav, drive+controller]` (NAME+OPTION: started with that `with`
 # option) start first when down; `conflicts: [drive]` or `[{drive: why}]` stop first when up. Stacks the
-# vessel does not have are skipped. --here or ASTRO_NO_AUTOSTART=1 skips it all.
+# robot does not have are skipped. --here or ASTRO_NO_AUTOSTART=1 skips it all.
 
 def split_need(word):
     """('drive', ['controller']) from 'drive+controller'."""
@@ -573,9 +573,9 @@ def plan(stacks, needs, conflicts, states):
     return stop, start, restart, options
 
 
-def states_of(vessel, stacks, options):
+def states_of(robot, stacks, options):
     """{name: (up, {option: in its running command})} for STACKS, one ssh per host."""
-    data, out = vessel_data(vessel), {}
+    data, out = robot_data(robot), {}
     groups = {}
     for stack in stacks:
         if stack.run:
@@ -590,10 +590,10 @@ def states_of(vessel, stacks, options):
                 if o in stack.options:
                     body += (f'grep -qF -- {shlex.quote(stack.options[o])} "$s/"{n}.sh 2>/dev/null '
                              f'&& echo "astro-opt {stack.name} {o}"\n')
-        return run_on(vessel, group[0], prelude(data) + body, quiet=True, light=True)[1]
+        return run_on(robot, group[0], prelude(data) + body, quiet=True, light=True)[1]
     for group, lines in zip(groups.values(), fan_out(ask, groups.values())):
         if not tagged(lines, 'astro-ps'):     # not reached: neither started nor stopped
-            print(f'{host_of(vessel, group[0])} not reached: skipping {", ".join(s.name for s in group)}')
+            print(f'{host_of(robot, group[0])} not reached: skipping {", ".join(s.name for s in group)}')
             out.update({s.name: None for s in group})
             continue
         found = {s.name: (False, {}) for s in group}
@@ -608,12 +608,12 @@ def states_of(vessel, stacks, options):
     return out
 
 
-def ensure(vessel, root, by, needs=(), conflicts=()):
+def ensure(robot, root, by, needs=(), conflicts=()):
     """Before command BY runs: stop its conflicts that are up, start its needs that are down (one line each
     saying why). Returns 0, or up's exit code when a needed stack failed."""
     if not needs and not conflicts:
         return 0
-    stacks = parse(vessel.astro)
+    stacks = parse(robot.astro)
     names = {split_need(w)[0] for w in needs} | {split_conflict(c)[0] for c in conflicts}
     if not names & set(stacks):
         return 0
@@ -621,14 +621,14 @@ def ensure(vessel, root, by, needs=(), conflicts=()):
     needed = {s.name for s in select(stacks, [n for n in {split_need(w)[0] for w in needs} if n in stacks])} \
         if any(split_need(w)[0] in stacks for w in needs) else set()
     involved = [s for s in stacks.values() if s.name in names or s.name in needed]
-    stop, start, restart, options = plan(stacks, needs, conflicts, states_of(vessel, involved, asked))
+    stop, start, restart, options = plan(stacks, needs, conflicts, states_of(robot, involved, asked))
     for name, why in stop:
         print(f'stopping {name} ({why or by + " conflicts with it"})')
-        down(vessel, root, [name])
+        down(robot, root, [name])
     for name in restart:
         print(f'restarting {name} with {", ".join(o for o in options if o in stacks[name].options)} (needed by {by})')
-        down(vessel, root, [name])
-    where = fan_out(lambda name: outside(vessel, stacks[name])[0], start)
+        down(robot, root, [name])
+    where = fan_out(lambda name: outside(robot, stacks[name])[0], start)
     for name, how in zip(list(start), where):    # one started outside astro is used, never started a second time
         if how == 'external':
             print(USING.format(name))
@@ -637,12 +637,12 @@ def ensure(vessel, root, by, needs=(), conflicts=()):
         print(f'starting {name} (needed by {by})')
     if not start and not restart:
         return 0
-    return up(vessel, root, start + restart, options, force=True)     # start: just checked
+    return up(robot, root, start + restart, options, force=True)     # start: just checked
 
 
-def main_up(vessel, root, args):
+def main_up(robot, root, args):
     try:
-        return up(vessel, root, args.names, [o for words in args.options for o in words.split(',') if o],
+        return up(robot, root, args.names, [o for words in args.options for o in words.split(',') if o],
                   args.force)
     except KeyboardInterrupt:
         print('\ninterrupted: started stacks keep running (astro status, astro down)', file=sys.stderr)

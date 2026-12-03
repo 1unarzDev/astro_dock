@@ -39,12 +39,12 @@ def repo_docs(repo, skip=()):
     return out
 
 
-def lines(vessel, ws=config.WS, day=None):
-    out = [f'vessel {vessel.name}  state {vessel.state()}']
-    spec = vessel.astro.get('field') or {}
+def lines(robot, ws=config.WS, day=None):
+    out = [f'robot {robot.name}  state {robot.state()}']
+    spec = robot.astro.get('field') or {}
     if spec.get('repo'):
         from .field import Field
-        f = Field(vessel)
+        f = Field(robot)
         session = f.session(day)
         out += ['', f'field repo  {f.url}', f'  clone     {f.dir}' + ('' if f.dir.exists() else '  (not cloned: astro sync)'),
                 f'  session   {session}' + ('' if session.exists() else '  (not created yet)')]
@@ -58,8 +58,8 @@ def lines(vessel, ws=config.WS, day=None):
             out += [f'            {p.relative_to(f.dir)}' for p in found]
         out.append(f'  issues    https://github.com/{f.repo}/issues  (astro show: the open ones)')
     else:
-        out += ['', 'field repo  none (no astro.field.repo in the vessel profile)']
-    root = vessel.data_root()
+        out += ['', 'field repo  none (no astro.field.repo in the robot profile)']
+    root = robot.data_root()
     out += ['', f'day log     {log.day_dir(root, day) / "log.txt"}  (astro log)',
             f'bags        {log.day_dir(root, day) / "bags"}  (astro rec ls)', '', 'docs']
     ws = Path(ws)
@@ -75,6 +75,6 @@ def lines(vessel, ws=config.WS, day=None):
     return out
 
 
-def main(vessel):
-    print('\n'.join(lines(vessel)))
+def main(robot):
+    print('\n'.join(lines(robot)))
     return 0

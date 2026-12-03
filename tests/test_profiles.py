@@ -63,7 +63,7 @@ class Profiles(unittest.TestCase):
         self.assertNotIn('station', self.whoami(hostname='a-pc'))           # no operator role
         self.assertNotIn('station', self.whoami(hostname='op', HW_DT_MODEL='/proc/self/status'))  # a board
 
-    def test_a_named_unlisted_laptop_is_a_generic_station_without_a_vessel(self):
+    def test_a_named_unlisted_laptop_is_a_generic_station_without_a_robot(self):
         me = self.whoami('--host', 'somelaptop')
         self.assertEqual(me['host'], 'somelaptop (--host/ASTRO_HOST; no registry lists it: a generic control station)')
         self.assertEqual(me['station'], 's')
@@ -113,7 +113,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(me['host'], 'a-pc (--host/ASTRO_HOST)')
         self.assertNotIn('station', me)
 
-    def test_two_vessels_on_one_subnet_need_vessel(self):
+    def test_two_vessels_on_one_subnet_need_robot(self):
         env = self.root / 'b/network.env'
         env.write_text(env.read_text().replace('10.0.2.0/24', '10.0.1.0/24'))
         me = self.whoami(HW_ADDRS='10.0.1.57/24')
@@ -152,7 +152,7 @@ class Profiles(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn(error, run.stderr)
 
-    def test_no_match_leaves_scope_free_commands_working_and_device_verbs_ask_for_a_vessel(self):
+    def test_no_match_leaves_scope_free_commands_working_and_device_verbs_ask_for_a_robot(self):
         me = self.whoami()
         self.assertIn('no match: hostname innovation; MACs checked: 02:00:00:00:00:99', me['host'])
         self.assertTrue(me['vessel'].startswith('none'))

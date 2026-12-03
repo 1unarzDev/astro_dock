@@ -289,8 +289,8 @@ class Apply(unittest.TestCase):
         from types import SimpleNamespace
         apply.apply(self.state, [dict(key='x', value=1)], {}, None, test='first')
         apply.apply(self.state, [dict(key='y', value=5)], {}, None, test='second')
-        vessel = SimpleNamespace(state=lambda: self.state, astro={})
-        session = SimpleNamespace(vessel=vessel, spec=SimpleNamespace(defaults=lambda: {}), root=self.dir / 'data',
+        robot = SimpleNamespace(state=lambda: self.state, astro={})
+        session = SimpleNamespace(robot=robot, spec=SimpleNamespace(defaults=lambda: {}), root=self.dir / 'data',
                                   events=None)
         args = SimpleNamespace(last=True, listing=False)
         out = io.StringIO()
@@ -754,19 +754,19 @@ class Stacks(unittest.TestCase):
         import io
         from unittest import mock
         from astro import stacks
-        vessel = mock.Mock(astro=self.SECTION)
+        robot = mock.Mock(astro=self.SECTION)
         states = {'sensors': (False, {}), 'camera': (True, {}), 'drive': (False, {})}
         out = io.StringIO()
         with mock.patch.object(stacks, 'states_of', return_value=states), \
                 mock.patch.object(stacks, 'outside', return_value=('down', {}, [])), \
                 mock.patch.object(stacks, 'down') as down, mock.patch.object(stacks, 'up', return_value=0) as up, \
                 contextlib.redirect_stdout(out):
-            self.assertEqual(stacks.ensure(vessel, '/d', 'trial', ['drive+controller'], [{'camera': 'it holds X'}]), 0)
+            self.assertEqual(stacks.ensure(robot, '/d', 'trial', ['drive+controller'], [{'camera': 'it holds X'}]), 0)
         self.assertEqual(out.getvalue().splitlines(), ['stopping camera (it holds X)',
                                                        'starting sensors (needed by trial)',
                                                        'starting drive (needed by trial)'])
-        down.assert_called_once_with(vessel, '/d', ['camera'])
-        up.assert_called_once_with(vessel, '/d', ['sensors', 'drive'], ['controller'], force=True)
+        down.assert_called_once_with(robot, '/d', ['camera'])
+        up.assert_called_once_with(robot, '/d', ['sensors', 'drive'], ['controller'], force=True)
 
     def test_inside_a_container_on_the_stacks_host_it_runs_here_and_unreached_hosts_are_skipped(self):
         import contextlib
@@ -774,8 +774,8 @@ class Stacks(unittest.TestCase):
         import subprocess as sp
         from unittest import mock
         from astro import config, remote, stacks
-        vessel = mock.Mock(astro=self.SECTION)
-        vessel.env.return_value = {}
+        robot = mock.Mock(astro=self.SECTION)
+        robot.env.return_value = {}
         specs = {'computer': ('boat', {'ssh': True, 'container': ''}), 'camera': ('cam', {'ssh': True, 'container': ''})}
         calls = []
 
@@ -791,7 +791,7 @@ class Stacks(unittest.TestCase):
                 mock.patch.object(remote, 'words', return_value=(['ssh', 'cam', 'docker', 'exec'], None)), \
                 mock.patch.object(stacks.subprocess, 'run', side_effect=run), contextlib.redirect_stdout(out):
             found = stacks.parse(self.SECTION)
-            states = stacks.states_of(vessel, [found['sensors'], found['camera'], found['drive']], [])
+            states = stacks.states_of(robot, [found['sensors'], found['camera'], found['drive']], [])
         self.assertEqual(calls[0][:2], ['bash', '-c'])                  # this host: no docker exec
         self.assertEqual(states, {'sensors': (False, {}), 'drive': (True, {}), 'camera': None})
         self.assertEqual(out.getvalue(), 'cam not reached: skipping camera\n')
@@ -809,23 +809,23 @@ class Stacks(unittest.TestCase):
         self.assertEqual(stacks.duplicates(hand), [])
         self.assertEqual(stacks.duplicates({'/odom': ['/ekf_local', '/ekf_local'], '/x': ['/a', '/b']}),
                          ['DUPLICATE: /odom has 2 publishers (ekf_local x2)', 'DUPLICATE: /x has 2 publishers (a, b)'])
-        vessel = mock.Mock(astro=self.SECTION)
+        robot = mock.Mock(astro=self.SECTION)
         states = {'sensors': (False, {}), 'camera': (False, {}), 'drive': (False, {})}
         where = {'sensors': ('external', hand, []), 'drive': ('down', {}, [])}
         out = io.StringIO()
         with mock.patch.object(stacks, 'states_of', return_value=states), \
                 mock.patch.object(stacks, 'outside', side_effect=lambda v, s: where[s.name]), \
                 mock.patch.object(stacks, 'up', return_value=0) as up, contextlib.redirect_stdout(out):
-            self.assertEqual(stacks.ensure(vessel, '/d', 'trial', ['drive']), 0)
+            self.assertEqual(stacks.ensure(robot, '/d', 'trial', ['drive']), 0)
         self.assertEqual(out.getvalue().splitlines(), ['sensors already running (started outside astro); using it',
                                                        'starting drive (needed by trial)'])
-        up.assert_called_once_with(vessel, '/d', ['drive'], [], force=True)
+        up.assert_called_once_with(robot, '/d', ['drive'], [], force=True)
         out = io.StringIO()                                 # astro up refuses it unless --force
         with mock.patch.object(stacks, 'outside', return_value=('external', hand, [])), \
                 mock.patch.object(stacks, 'run_on') as run_on, mock.patch.object(stacks, 'host_of', return_value='h'), \
                 mock.patch.object(stacks.clock, 'guard', return_value=True), \
                 mock.patch.object(stacks.log, 'write'), contextlib.redirect_stdout(out):
-            self.assertEqual(stacks.up(vessel, '/d', ['sensors'], []), 0)
+            self.assertEqual(stacks.up(robot, '/d', ['sensors'], []), 0)
         self.assertEqual(out.getvalue(), 'sensors already running (started outside astro); using it\n')
         run_on.assert_not_called()
 
@@ -836,7 +836,7 @@ class Stacks(unittest.TestCase):
         from astro import stacks
         section = {'stacks': dict(self.SECTION['stacks'], loc={'host': 'computer', 'run': None, 'ready': ['/odom']},
                                   lidar={'host': 'lidar', 'run': 'x', 'ready': ['/scan']})}
-        vessel = mock.Mock(astro=section)
+        robot = mock.Mock(astro=section)
         answers = {   # per host: what its one survey call prints
             'computer': 'astro-reached\nastro-ps sensors down - - -\nastro-ps drive up 41 1000 /d/drive.log\n'
                         'astro-rates {"/odom": 211.0, "_dead": false, "_pubs": {"/odom": ["/ekf_local", "/ekf_local"]}}',
@@ -854,9 +854,9 @@ class Stacks(unittest.TestCase):
                 mock.patch.object(stacks, 'run_on', side_effect=run_on), \
                 mock.patch.object(stacks.time, 'time', return_value=1000 + 3725):
             begin = time.monotonic()
-            found = {r[0]: r for r in stacks.rows(vessel)}
+            found = {r[0]: r for r in stacks.rows(robot)}
             took = time.monotonic() - begin
-            script = stacks.survey_script(stacks.by_host(vessel, stacks.parse(section).values())['computer'], 'D', 3, 2)
+            script = stacks.survey_script(stacks.by_host(robot, stacks.parse(section).values())['computer'], 'D', 3, 2)
         self.assertEqual(sorted(calls), ['camera', 'computer', 'lidar'])  # one call per host, not per stack
         self.assertLess(took, 0.5)                                     # together, not one after the other
         self.assertEqual({n: r[1] for n, r in found.items()},
@@ -920,7 +920,7 @@ class Stacks(unittest.TestCase):
         import time
         from unittest import mock
         from astro import stacks
-        vessel = mock.Mock(astro=self.SECTION)
+        robot = mock.Mock(astro=self.SECTION)
         began, lock = {}, threading.Lock()
 
         def start(v, stack, script, *a, **kw):
@@ -937,7 +937,7 @@ class Stacks(unittest.TestCase):
                     mock.patch.object(stacks, 'host_of', side_effect=lambda v, st: st.host), \
                     mock.patch.object(stacks.log, 'write'), mock.patch.object(stacks.fieldlog, 'auto'), \
                     mock.patch.object(stacks.clock, 'guard', return_value=True), contextlib.redirect_stdout(out):
-                code = stacks.up(vessel, '/d', [], [])
+                code = stacks.up(robot, '/d', [], [])
             lines = out.getvalue().splitlines()
             if not fail:
                 self.assertEqual(code, 0)
@@ -957,8 +957,8 @@ class Stacks(unittest.TestCase):
         from astro import clock, stacks
         hosts = {h: {'ssh': True, 'address': f'10.0.0.{i}', 'roles': [r], 'user': '', 'via': '', 'container': ''}
                  for i, (h, r) in enumerate((('main', 'computer'), ('cam', 'camera')))}
-        vessel = mock.Mock(astro=dict(self.SECTION, home='computer'))
-        vessel.hosts.return_value = hosts
+        robot = mock.Mock(astro=dict(self.SECTION, home='computer'))
+        robot.hosts.return_value = hosts
         synced = ['astro-chrony', 'astro-src ^,*,10.0.0.1,2,6,377']
 
         def answer(at, sources=synced, sudo=True):
@@ -984,11 +984,11 @@ class Stacks(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(clock, 'ask', side_effect=AssertionError('no ssh in tests')), \
                     contextlib.redirect_stdout(out):
-                ok = clock.guard(vessel, ['main', 'cam'], measure_one=lambda h: found[h])
+                ok = clock.guard(robot, ['main', 'cam'], measure_one=lambda h: found[h])
             self.assertEqual((ok, out.getvalue().splitlines()), (code == 0, lines), name)
         with mock.patch.object(clock, 'guard', return_value=False), mock.patch.object(stacks, 'run_on') as run_on, \
                 mock.patch.object(stacks, 'host_of', side_effect=lambda v, st: st.host):
-            self.assertEqual(stacks.up(vessel, '/d', [], []), 1)         # refused: nothing started
+            self.assertEqual(stacks.up(robot, '/d', [], []), 1)         # refused: nothing started
         run_on.assert_not_called()
         self.assertTrue(clock.guard(mock.Mock(astro={'clock': {'max_offset': 0}}), ['x']))   # 0: no check
 
@@ -1006,25 +1006,25 @@ class Stacks(unittest.TestCase):
                             '*) sleep 0.5;; esac\n')      # waits for the recorder to subscribe
             ros2.chmod(0o755)
             Path(tmp, 'bags.yaml').write_text('lean: [/odom]\n')
-            vessel = mock.Mock(astro={'events': '/events'})
-            vessel.data_root.return_value = Path(tmp, 'data')
-            vessel.path.return_value = Path(tmp, 'bags.yaml')
+            robot = mock.Mock(astro={'events': '/events'})
+            robot.data_root.return_value = Path(tmp, 'data')
+            robot.path.return_value = Path(tmp, 'bags.yaml')
             for die in ('1', ''):          # a recorder that exits, then one that runs
                 env = {'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'FAKE_DIE': die}
                 with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as out:
                     begin = time.monotonic()
-                    ready = rec.start(vessel, ['lean', 'still'], wait=False)
+                    ready = rec.start(robot, ['lean', 'still'], wait=False)
                     returned = time.monotonic() - begin
                     if die:
                         with self.assertRaisesRegex(config.Error, 'ros2 bag record exited'):
                             ready()
-                        self.assertIsNone(rec.running(vessel.data_root()))
+                        self.assertIsNone(rec.running(robot.data_root()))
                         continue
                     self.assertEqual(out.getvalue(), '')     # the start line once it is in the bag
                     ready()
                     waited = time.monotonic() - begin
                     self.assertIn('rec     start', out.getvalue())
-                    pid, _ = rec.running(vessel.data_root())
+                    pid, _ = rec.running(robot.data_root())
                     os.killpg(pid, 15)
                 self.assertLess(returned, 0.3)               # no fixed second: the node comes up meanwhile
                 self.assertGreaterEqual(waited, 0.5)         # the test waits for the recorder's subscription
@@ -1108,14 +1108,14 @@ class Stacks(unittest.TestCase):
     def test_a_stack_starts_detached_in_its_hosts_container_over_ssh(self):
         import shlex
         from astro import remote, stacks
-        vessel = type('V', (), {'name': 'boat', 'hosts_kind': {'container': {'name': 'dev'}},
+        robot = type('V', (), {'name': 'boat', 'hosts_kind': {'container': {'name': 'dev'}},
                                 'hosts': lambda self: HOSTS})()
         HOSTS = {'boat-computer': {'user': 'u', 'address': '10.0.0.5', 'ssh': True, 'container': '', 'via': '',
                                    'workspace': '', 'roles': ['computer']}}
-        host, spec = remote.place(vessel, 'computer')                   # by role
+        host, spec = remote.place(robot, 'computer')                   # by role
         script = stacks.start_script('drive', 'ros2 launch p d.launch.py', stacks.data_expr({}))
         with tempfile.TemporaryDirectory() as run, unittest.mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': run}):
-            argv, env = remote.words(vessel, host, spec, script)
+            argv, env = remote.words(robot, host, spec, script)
             self.assertEqual(oct(os.stat(Path(run, 'astro-ssh')).st_mode & 0o777), '0o700')
             with unittest.mock.patch.dict(os.environ, {'ASTRO_SSH_MUX': '0'}):
                 self.assertEqual(remote.mux_options(), [])
@@ -1129,7 +1129,7 @@ class Stacks(unittest.TestCase):
         self.assertIn('setsid -f bash', inner[-1])
         self.assertIn('${ASTRO_DATA:-', inner[-1])
         self.assertNotIn('BASH_ENV', argv[-1])                  # a stack's start gets the container's ROS setup
-        light, _ = remote.words(vessel, host, spec, stacks.ps_script(['drive'], 'D'), light=True)
+        light, _ = remote.words(robot, host, spec, stacks.ps_script(['drive'], 'D'), light=True)
         self.assertIn('docker exec -i -e TZ="$(tail -n1 /etc/localtime 2>/dev/null)" -e BASH_ENV= ', light[-1])
         self.assertEqual(stacks.data_expr({'data': 'bags/sim'}), '"${ROS_WS:-$PWD}"/bags/sim')
 
