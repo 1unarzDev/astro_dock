@@ -1,6 +1,6 @@
-# Commands astro_dock itself provides, read first by astro help (.devcontainer/astro-help.py): astro's own
+# Commands astro_dock itself provides, read first by astro help (tools/astro/help.py): astro's own
 # verbs (run: astro VERB; ros: the plain ROS 2 they compose), then the workspace helpers. Packages in the
-# workspace ship their own help.yaml (package root or share/<package>/); the schema is in astro-help.py.
+# workspace ship their own help.yaml (package root or share/<package>/); the schema is in tools/astro/help.py.
 # Voice: summary and notes in everyday words for a new teammate ("the robot", "its computers"); config keys,
 # topics, paths and code words go in details.
 package: astro

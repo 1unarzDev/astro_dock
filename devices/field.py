@@ -122,11 +122,11 @@ def plan(lines, repo):
 
 
 def pick(title, path):
-    """The value picked with astro help's picker (.devcontainer/astro-help.py) from PATH's choices; exits 1
+    """The value picked with astro help's picker (tools/astro/help.py) from PATH's choices; exits 1
     when cancelled."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        'astro_help', Path(__file__).resolve().parents[1] / '.devcontainer/astro-help.py')
+        'astro_help', Path(__file__).resolve().parents[1] / 'tools/astro/help.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     value = module.pick(title, module.parse_choices(Path(path).read_text()))

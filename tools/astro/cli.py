@@ -28,11 +28,11 @@ MARK_TIMEOUT = remote.MARK_TIMEOUT      # seconds a forwarded mark's ssh may tak
 # The background half of a forwarded mark (remote.deliver_mark), run detached by this Python.
 DELIVER = ('import sys; sys.path.insert(0, sys.argv[1]); from astro import config, remote; '
            'sys.exit(remote.deliver_mark(config.Vessel(), sys.argv[2], sys.argv[3], sys.argv[4:]))')
-HELP = config.WS / '.devcontainer' / 'astro-help.py'
+HELP = config.WS / 'tools' / 'astro' / 'help.py'
 
 
 def help_module():
-    """astro-help.py, with the vessel profile's astro.help files (~ and ${VAR:-default} expanded) as extra groups."""
+    """help.py, with the vessel profile's astro.help files (~ and ${VAR:-default} expanded) as extra groups."""
     try:
         extra = config.Vessel().astro.get('help') or []
     except config.Error:

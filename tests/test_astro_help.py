@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import itertools
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('astro_help', ROOT / '.devcontainer' / 'astro-help.py')
+spec = importlib.util.spec_from_file_location('astro_help', ROOT / 'tools' / 'astro' / 'help.py')
 astro_help = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(astro_help)
 
@@ -307,7 +309,7 @@ class EntryQualityTest(unittest.TestCase):
         cmd = command(name='x', needs=['nav', 'drive+controller'], conflicts=[{'drive': 'it holds the pins'}])
         self.assertEqual(cmd['needs'], ['nav', 'drive+controller'])
         self.assertIn('starts first if down: nav, drive+controller; stops first if up: drive (--here skips this)',
-                      '\n'.join(astro_help.details(cmd)))
+                      '\n'.join(astro_help.details(cmd, width=200)))
 
     def test_a_listed_param_shows_its_choices_on_the_details_page(self):
         lister = "printf 'alpha\\tthe first part\\nbeta\\tthe second part\\n'"
@@ -340,10 +342,34 @@ class EntryQualityTest(unittest.TestCase):
         found = {'stacks': {'loc': 'on boat: ros2 launch pkg loc.launch.py', 'drive': 'on boat: ros2 launch hw '
                             'drive.launch.py  (not default)'}, 'options': {'controller': 'drive: controller:=true'}}
         with mock.patch.dict(astro_help.STACK_RUNS, found, clear=True):
-            page = '\n'.join(astro_help.details(cmd))
+            page = '\n'.join(astro_help.details(cmd, width=200))
             self.assertIn('loc: on boat: ros2 launch pkg loc.launch.py', page)
             self.assertIn('drive+controller: on boat: ros2 launch hw drive.launch.py controller:=true', page)
             self.assertNotIn('ros2 launch', astro_help.stacks_note(cmd))    # the browser's form never looks them up
+
+
+class HelpWidth(unittest.TestCase):
+    """No help line is wider than the width: the terminal's columns, 80 when piped."""
+
+    def test_every_line_fits(self):
+        packages = astro_help.discover([astro_help.OWN])[0]
+        for columns in ('40', '60', '100', '200', None):
+            with self.subTest(columns=columns), mock.patch.dict(os.environ, {'COLUMNS': columns or ''}), \
+                    contextlib.redirect_stdout(io.StringIO()):          # piped: no terminal
+                width = astro_help.text_width()
+                self.assertEqual(width, int(columns or 80))
+                page = astro_help.text(packages, levels=astro_help.LEVELS) + astro_help.text(packages, 'rec')
+                page += '\n'.join(astro_help.columns([('astro thrusters free', '', 'x ' * 90)], width))
+                widest = max(len(re.sub(r'\033\[[0-9;]*m', '', line)) for line in page.splitlines())
+                self.assertLessEqual(widest, width)
+
+    def test_search_is_by_word_and_a_miss_exits_1(self):
+        packages = astro_help.discover([astro_help.OWN])[0]
+        self.assertIn('rec start', astro_help.text(packages, 'rec'))
+        self.assertNotIn('rec start', astro_help.text(packages, 're'))             # a part of a word is no match
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(astro_help.main(['nomatch']), 1)
+        self.assertIn('No command matches', out.getvalue())
 
 
 if __name__ == '__main__':

@@ -707,7 +707,7 @@ class Verbs(unittest.TestCase):
         self.assertIn('astro', run.stdout)
 
     def test_every_verb_has_a_help_entry_and_every_astro_entry_is_a_verb(self):
-        packages, errors = cli.help_module().discover([cli.HELP.with_name('astro-help.yaml')])
+        packages, errors = cli.help_module().discover([cli.help_module().OWN])
         self.assertEqual(errors, [])
         runs = [c['run'] for c in packages[0]['commands'] if c['run'].startswith('astro ')]
         named = {re.match(r'astro (\S+)', run).group(1) for run in runs}
