@@ -407,8 +407,8 @@ def choice_rows(choices, current=None):
 
 
 def pick(title, choices, stream=None, current=None, free=False):
-    """The chosen value from [(value, about)]: an arrow-key list on a terminal that typing filters (a numbered
-    one without curses, where a word filters), the CURRENT value marked (current); FREE: a typed value that is
+    """The chosen value from [(value, about)]: a list on a terminal that typing filters, Esc then moving it with
+    neovim keys (menu; a numbered one without curses, where a word filters), the CURRENT value marked (current); FREE: a typed value that is
     no choice is taken too; None when cancelled. Without a terminal it prints the choices and returns None."""
     stream = stream or sys.stderr
     if not choices and not free:
@@ -465,8 +465,50 @@ def pick_lines(title, choices, rows, stream, free=False):
         shown_ = narrowed
 
 
-MENU_KEYS = {True: 'type to filter · ↑↓ move · Enter choose · Esc cancel',
-             False: 'type to filter - up/down move - Enter choose - Esc cancel'}
+# Neovim keys, one table for the help browser's lists and the pickers. MOTIONS: normal mode (the browser's
+# list and form, a picker after Esc), a count first (5j, 3G) repeats or names the row; INSERT: a picker
+# while typing to filter (telescope's insert mode), where letters are the filter.
+MOTIONS = {'j': 'down', curses.KEY_DOWN: 'down', 'k': 'up', curses.KEY_UP: 'up',
+           'gg': 'top', curses.KEY_HOME: 'top', 'G': 'bottom', curses.KEY_END: 'bottom',
+           '\x04': 'half_down', '\x15': 'half_up',                                    # Ctrl-d Ctrl-u
+           '\x06': 'page_down', curses.KEY_NPAGE: 'page_down', '\x02': 'page_up', curses.KEY_PPAGE: 'page_up',
+           'H': 'screen_top', 'M': 'screen_middle', 'L': 'screen_bottom'}
+INSERT = {curses.KEY_DOWN: 'down', '\x0e': 'down', '\n': 'down',                     # Ctrl-n Ctrl-j
+          curses.KEY_UP: 'up', '\x10': 'up', '\x0b': 'up',                            # Ctrl-p Ctrl-k
+          curses.KEY_NPAGE: 'page_down', curses.KEY_PPAGE: 'page_up'}
+PENDING = 'pending'                     # Chords.feed: more keys to come (a count, the g of gg)
+MENU_KEYS = {'insert': [('type', 'to filter'), ('move', 'move'), ('Enter', 'choose'), ('Esc', 'normal')],
+             'normal': [('j k gg G ^d ^u', 'move'), ('i /', 'type'), ('Enter', 'choose'), ('Esc q', 'cancel')]}
+
+
+class Chords:
+    """Reads normal-mode keys: feed one, get (motion, count or None) for a MOTIONS key, PENDING while a count
+    or the g of gg is still being typed, or None for a key MOTIONS does not have (the caller's own)."""
+    def __init__(self):
+        self.count = self.prefix = ''
+
+    def feed(self, key):
+        if isinstance(key, str) and key.isdigit() and (key != '0' or self.count):
+            self.count += key
+            return PENDING
+        seq = self.prefix + key if isinstance(key, str) else key
+        if isinstance(seq, str) and any(isinstance(k, str) and k != seq and k.startswith(seq) for k in MOTIONS):
+            self.prefix = seq
+            return PENDING
+        count = int(self.count) if self.count else None
+        self.count = self.prefix = ''
+        return (MOTIONS[seq], count) if seq in MOTIONS else None
+
+
+def moved(motion, row, count, total, room, top=0):
+    """The row MOTION lands on from ROW in a list of TOTAL rows, ROOM of them shown from TOP: COUNT times
+    (j, k, the pages) or row COUNT (gg, G); H M L the top, middle and bottom row shown."""
+    n, half, seen = count or 1, max(room // 2, 1), max(min(room, total - top), 1)
+    target = {'down': row + n, 'up': row - n, 'top': n - 1, 'bottom': count - 1 if count else total - 1,
+              'half_down': row + half * n, 'half_up': row - half * n,
+              'page_down': row + room * n, 'page_up': row - room * n,
+              'screen_top': top, 'screen_middle': top + (seen - 1) // 2, 'screen_bottom': top + seen - 1}[motion]
+    return max(0, min(target, total - 1))
 
 
 def colours():
@@ -486,14 +528,17 @@ def colours():
 
 
 def menu(screen, y, x, h, w, title, choices, row=0, attr=0, current=None, utf=True, rule=False, free=False):
-    """Draw and run an arrow-key list in the box (y, x, h, w): the title, one row per choice with its
-    dim description (the CURRENT index marked (current); the cursor row marked › and bold, its value in
-    the accent ATTR), the keys (and, with RULE, a line closing the box). Typing filters the rows (filtered;
-    Backspace edits, Esc clears, n of m shown); FREE adds the typed text as a last row. The chosen index, the
-    typed text when its row is chosen, or None (Esc with no filter, Left)."""
+    """Draw and run a picker list in the box (y, x, h, w): the title, one row per choice with its dim
+    description (the CURRENT index marked (current); the cursor row marked › and bold, its value in the
+    accent ATTR), the mode and keys (and, with RULE, a line closing the box). It starts typing to filter
+    (filtered; Backspace edits, Ctrl-u clears, n of m shown; INSERT keys move); Esc is normal mode (MOTIONS,
+    i or / types again); FREE adds the typed text as a last row. The chosen index, the typed text when its
+    row is chosen, or None (Esc or q in normal mode, Left)."""
+    curses.nonl()                                   # Enter reads as \r, so Ctrl-j (\n) can move
     values = [v for v, _ in choices]
     rows = choice_rows(choices, values[current] if current is not None else None) if choices else []
-    top, text = None, ''
+    top, text, mode, chords = None, '', 'insert', Chords()
+    sep = ' · ' if utf else ' - '
     while True:
         view = filtered(choices, text) if text else list(range(len(choices)))
         typed = free and text.strip() and text.strip() not in values
@@ -517,34 +562,37 @@ def menu(screen, y, x, h, w, title, choices, row=0, attr=0, current=None, utf=Tr
                 screen.addstr(y + i, x + 3, head[:max(w - 4, 0)], (curses.A_BOLD | attr) if chosen else 0)
                 if about and x + 5 + len(head) < x + w - 1:
                     screen.addstr(y + i, x + 5 + len(head), about[:w - 6 - len(head)], curses.A_DIM)
-            if text:
-                keys = f' /{text}  {len(view)} of {len(choices)}{" · " if utf else " - "}Enter choose' \
-                       f'{" · " if utf else " - "}Esc clear'
-            else:
-                keys = f' {MENU_KEYS[utf]}' + (f'  ({row + 1}/{count})' if count > room else '')
+            hints = [f'{k if k != "move" else ("↑↓ ^n ^p" if utf else "up/down ^n ^p")} {label}'
+                     for k, label in MENU_KEYS[mode] if not (text and k == 'type')]
+            keys = f' -- {mode.upper()} --  ' + (f'/{text}  {len(view)} of {len(choices)}{sep}' if text else '') \
+                + sep.join(hints) + (f'  ({row + 1}/{count})' if count > room else '')
             screen.addstr(y + h - 1 - rule, x, keys[:w - 1], curses.A_DIM)
             if rule:
                 screen.addstr(y + h - 1, x, ('─' if utf else '-') * (w - 1), curses.A_DIM)
         except curses.error:
             pass
         key = screen.get_wch()
-        if key == curses.KEY_UP:
-            row = max(0, row - 1)
-        elif key == curses.KEY_DOWN:
-            row = min(count - 1, row + 1)
-        elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
-            row = max(0, min(count - 1, row + (room if key == curses.KEY_NPAGE else -room)))
-        elif key in ('\n', '\r', curses.KEY_ENTER) or key == ' ' and not text:
+        got = chords.feed(key) if mode == 'normal' else ((INSERT[key], None) if key in INSERT else None)
+        if got == PENDING:
+            continue
+        if got:
+            row = moved(got[0], row, got[1], count, room, top)
+        elif key in ('\r', curses.KEY_ENTER) or key == ' ' and not text or mode == 'normal' and key == 'l':
             if row < len(view):
                 return view[row]
             if typed:
                 return text.strip()
+        elif key == curses.KEY_LEFT or mode == 'normal' and key in ('\x1b', 'q', 'h'):
+            return None
+        elif mode == 'normal':
+            if key in ('i', '/', 'a'):
+                mode = 'insert'
+        elif key == '\x1b':
+            mode = 'normal'
         elif key in (curses.KEY_BACKSPACE, '\x7f', '\b'):
             text, row = text[:-1], 0
-        elif key == '\x1b' and text:
+        elif key == '\x15':                                     # Ctrl-u: clear the filter (readline)
             text, row = '', 0
-        elif key in ('\x1b', curses.KEY_LEFT):
-            return None
         elif isinstance(key, str) and key.isprintable():
             text, row = text + key, 0
 
@@ -775,17 +823,20 @@ def text(packages, word=None, color=False, exact=None, levels=('core',), width=N
 # ---- browser ----------------------------------------------------------------------------
 
 UNICODE = dict(tl='╭', tr='╮', bl='╰', br='╯', h='─', v='│', lt='├', rt='┤', bt='┴', tt='┬',
-               sep=' · ', move='↑↓', enter='Enter', more='…', dash='—')
+               sep=' · ', move='↑↓ gg G', enter='Enter', more='…', dash='—')
 ASCII = dict(tl='+', tr='+', bl='+', br='+', h='-', v='|', lt='+', rt='+', bt='+', tt='+',
-             sep=' - ', move='up/down', enter='Enter', more='~', dash='-')
+             sep=' - ', move='up/down gg G', enter='Enter', more='~', dash='-')
 # The key line under the screen: groups of (key, what it does), split by meaning (moving, acting).
 HINTS = {'list': [[('move', 'move'), ('enter', 'open'), ('Tab', 'group'), ('/', 'filter'), ('x', 'examples')],
                   [('r', 'run'), ('q', 'quit'), ('?', 'keys')]],
          'params': [[('move', 'move'), ('enter', 'change'), ('Tab', 'next'), ('Del', 'default')],
                     [('r', 'run'), ('q', 'back'), ('?', 'keys')]]}
 # Every key, shown by ? in the right pane.
-KEYS = [('↑↓ / j k', 'move in the list or the form'),
-        ('Enter / →', 'open the command: its form; on a group: go to it, or fold and unfold it'),
+KEYS = [('↑↓ / j k', 'move in the list or the form; a count first moves that many (5j)'),
+        ('gg / G', 'first / last row (a count first: that row, 3G)'),
+        ('^d ^u / ^f ^b', 'half a page / a page down and up'),
+        ('H M L', 'top, middle, bottom row on the screen'),
+        ('Enter / → / l', 'open the command: its form; on a group: go to it, or fold and unfold it'),
         ('Tab / Shift-Tab', 'in the list: next / previous group; in the form: next / previous field'),
         ('Enter / Space', 'in the form: change the field (pick, type, or switch on/off)'),
         ('Del / d', 'back to its default'),
@@ -795,6 +846,8 @@ KEYS = [('↑↓ / j k', 'move in the list or the form'),
         ('PgUp / PgDn', 'scroll a long command line'),
         ('r', 'run the line shown at the bottom'),
         ('q / Esc', 'back, then quit'),
+        ('in a picker', 'type to filter, ^n ^p or ^j ^k move, ^u clears; Esc: normal mode (j k gg G ^d ^u, '
+                        'i or / types again); Esc or q there cancels'),
         ('?', 'this list (any key closes it)')]
 
 
@@ -879,6 +932,7 @@ class Browser:
         self.pending = set()                  # those keys still being detected, in the background
         self.g = UNICODE if utf8() else ASCII
         self.color = colours()
+        self.chords, self.height = Chords(), 1    # the keys of a count or gg so far; the list's rows shown
         curses.curs_set(0)
 
     def style(self, name):
@@ -953,6 +1007,24 @@ class Browser:
         after = [i for i in headers if (i > row if step > 0 else i < row)]
         target = (after[0] if step > 0 else after[-1]) if after else headers[0 if step > 0 else -1]
         self.go_group(items[target][0])
+
+    def go(self, motion, count):
+        """Move by a MOTIONS name: the field cursor in the form; in the list, j k gg G by command or group
+        row, the pages and H M L by screen line, to the nearest row the cursor stops on."""
+        rows = self.rows()
+        package, command = self.selected(rows)
+        if self.focus == 'params' and command:
+            n = len(command['params'])
+            self.param = moved(motion, self.param, count, n, n)
+            return
+        lines = [i for i, r in enumerate(rows) if r[1] or r[2] in (-3, -1)]     # selectable(rows), by line
+        if not lines:
+            return
+        if motion in ('down', 'up', 'top', 'bottom'):
+            self.row = moved(motion, self.row, count, len(lines), self.height)
+            return
+        now, line = lines[self.row], moved(motion, lines[self.row], count, len(rows), self.height, self.top)
+        self.row = min(range(len(lines)), key=lambda i: (abs(lines[i] - line), (lines[i] - line) * (now - line) < 0))
 
     def values_for(self, package, command):
         return self.values.setdefault((package['package'], command['name']), {})
@@ -1054,6 +1126,7 @@ class Browser:
             # pane too) and terminals that get those sequences wrong keep stale text.
             self.screen.clearok(True)
         self.top = top
+        self.height = height
         here = curses.A_BOLD | (self.style('accent') if self.focus == 'list' else 0)
         for y, row in enumerate(rows[self.top:self.top + height], 1):
             package, cmd, depth, label = row
@@ -1272,6 +1345,9 @@ class Browser:
             finally:
                 self.screen.timeout(-1)
             self.status = ''
+            got = None if self.keys else self.chords.feed(key)
+            if got == PENDING:
+                continue
             if self.keys or key == '?':       # ? shows every key; any key closes the list
                 self.keys = not self.keys
                 continue
@@ -1283,10 +1359,14 @@ class Browser:
                     self.focus = 'list'
                     continue
                 return None
+            if key in (curses.KEY_PPAGE, curses.KEY_NPAGE):   # PgUp/PgDn scroll the command line
+                self.cmd_top += 1 if key == curses.KEY_NPAGE else -1  # draw() clamps it
+                continue
+            if got:
+                self.go(*got)
+                continue
             if command is None:                # a group row (or nothing listed)
-                if key in (curses.KEY_UP, 'k', curses.KEY_DOWN, 'j'):
-                    self.row += -1 if key in (curses.KEY_UP, 'k') else 1
-                elif key in ('\t', curses.KEY_BTAB):
+                if key in ('\t', curses.KEY_BTAB):
                     self.next_group(1 if key == '\t' else -1)
                 elif package and key in (curses.KEY_RIGHT, 'l', '\n', '\r', curses.KEY_ENTER, ' '):
                     if self.here[2] == -3:       # an index row: go to its group
@@ -1299,19 +1379,7 @@ class Browser:
                         self.word, self.row = entered, None
                 continue
             params = ask_order(command['params'])     # the form asks a param after those its choices name
-            if key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
-                self.cmd_top += 1 if key == curses.KEY_NPAGE else -1  # draw() clamps it
-            elif key in (curses.KEY_UP, 'k'):
-                if self.focus == 'list':
-                    self.row -= 1
-                else:
-                    self.param = max(0, self.param - 1)
-            elif key in (curses.KEY_DOWN, 'j'):
-                if self.focus == 'list':
-                    self.row += 1
-                else:
-                    self.param = min(len(params) - 1, self.param + 1)
-            elif self.focus == 'list' and key in ('\t', curses.KEY_BTAB):
+            if self.focus == 'list' and key in ('\t', curses.KEY_BTAB):
                 self.next_group(1 if key == '\t' else -1)
             elif self.focus == 'list' and key in (curses.KEY_RIGHT, 'l', '\n', '\r', curses.KEY_ENTER):
                 if params:

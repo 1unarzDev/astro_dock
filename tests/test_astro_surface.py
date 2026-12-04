@@ -1,11 +1,18 @@
 """astro's command surface: help levels, host forwarding of help.yaml entries, pickers (choices_from), status
 with the stacks, rec fetch and clock. No network: subprocess, terminals and the robot are stubbed."""
 import contextlib
+import fcntl
 import io
 import os
 from pathlib import Path
+import pty
+import select
+import struct
+import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 from unittest import mock
 
@@ -175,6 +182,47 @@ class Choices(unittest.TestCase):
                                  ('at', [('an esc/1', '')], False)])
         self.assertEqual(cli.fill(HELP, entry, [], pick=pick)[0], 'gun')
         self.assertEqual(asked[2][2], True)                    # name: pick one or type a new one
+
+    def test_neovim_keys_in_the_curses_picker(self):
+        """The real curses picker on a pty (12 rows: 10 shown, half a page is 5) over c00..c29, free: it
+        starts typing to filter, Esc is normal mode, i or / types again, Esc or q there cancels."""
+        esc, enter = '\x1b', '\r'
+        for keys, want in (([esc, 'G', enter], 'c29'), ([esc, 'G', 'g', 'g', enter], 'c00'),
+                           ([esc, '\x04', '\x04', '\x15', enter], 'c05'), ([esc, '3', 'j', enter], 'c03'),
+                           ([esc, '1', '2', 'G', 'k', enter], 'c10'),
+                           (['\x0e', '\x0e', '\n', '\x0b', '\x0e', enter], 'c03'),          # ^n ^n ^j ^k ^n
+                           (['1', esc, 'G', '/', '9', enter], 'c19'), (['gj', enter], 'gj'),
+                           (['horn', esc, enter], 'horn'), ([esc, esc], None), (['c0', esc, 'q'], None)):
+            with self.subTest(keys=keys):
+                self.assertEqual(self.picked(keys), want)
+
+    def picked(self, keys):
+        out = Path(tempfile.mkdtemp(), 'picked')
+        child = (f'import sys; sys.path.insert(0, {str(ROOT / "tools")!r}); from astro import cli; '
+                 f'open({str(out)!r}, "w").write(repr(cli.help_module().pick("Pick:", '
+                 f'[(f"c{{i:02}}", "") for i in range(30)], free=True)))')
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 12, 60, 0, 0))
+        proc = subprocess.Popen([sys.executable, '-c', child], stdin=slave, stdout=slave, stderr=slave,
+                                env=dict(os.environ, TERM='xterm-256color'), start_new_session=True)
+        os.close(slave)
+        try:
+            for key in [None] + keys + [None] * 30:    # then up to 3 s for it to end
+                if key:
+                    os.write(master, key.encode())
+                end = time.time() + 0.1                   # apart, so Esc is not read as Alt with the next key
+                while time.time() < end and proc.poll() is None:
+                    if select.select([master], [], [], 0.02)[0]:
+                        os.read(master, 65536)            # drain the screen so curses never blocks writing
+                if proc.poll() is not None:
+                    break
+        except OSError:                                   # the child closed the terminal
+            pass
+        finally:
+            proc.kill() if proc.poll() is None else None
+            os.close(master)
+        return eval(out.read_text()) if out.exists() else 'still open'
+
 
 class StatusHasTheStacks(unittest.TestCase):
     def test_table_and_page(self):

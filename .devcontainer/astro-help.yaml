@@ -10,7 +10,7 @@ commands:
     run: astro help
     place: host
     summary: Look up any command, fill in its options and run it from one screen; use it whenever you forget how something works.
-    notes: Arrow keys move, Enter opens a command, r runs it. For one command in plain text, type astro COMMAND --help.
+    notes: Arrow keys or neovim keys move (j k, gg G, Ctrl-d Ctrl-u), Enter opens a command, r runs it, ? lists every key. A picker types to filter; Esc there gives j k gg G, i types again. For one command in plain text, type astro COMMAND --help.
     details: >-
       Reads every help.yaml of the workspace packages, plus the extra files the robot profile lists under astro.help.
       Where a command runs on a computer without ROS is its entry's place: host runs it on this computer
