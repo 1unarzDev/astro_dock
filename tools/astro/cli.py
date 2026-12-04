@@ -722,9 +722,10 @@ def dispatch_env(command=None):
 def choices_run(command, line):
     """(argv, env) a picker's choices_from LINE runs with: bash here in the env COMMAND runs with (dispatch_env);
     on a computer without ROS (help.MOVED), in the dev container for the robot of that env, unless COMMAND runs
-    on this computer (place host); with no running container, nothing (no choices; the command says why)."""
+    on this computer (place host; one with host: is forwarded to a robot computer with ROS, so its choices need
+    the workspace too); with no running container, nothing (no choices; the command says why)."""
     env = dispatch_env(command)
-    if not helping.MOVED or helping.place_of(command) == 'host':
+    if not helping.MOVED or command['place'] == 'host':
         return ['bash', '-c', line], env
     container = config.dev_container()
     if not container:

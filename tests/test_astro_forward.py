@@ -99,9 +99,10 @@ class Placement(unittest.TestCase):
 
     def test_a_pickers_choices_run_where_the_command_runs(self):
         line = 'ros2 node list'
-        for moved, place, inside in ((False, '', False), (True, 'host', False), (True, '', True)):
-            command = {'host': '', 'place': place, 'run': 'tool'}
-            with self.subTest(moved=moved, place=place), mock.patch.object(cli.helping, 'MOVED', moved), \
+        for moved, place, host, inside in ((False, '', '', False), (True, 'host', '', False), (True, '', '', True),
+                                           (True, '', 'computer', True)):    # forwarded: it needs ROS too
+            command = {'host': host, 'place': place, 'run': 'tool'}
+            with self.subTest(moved=moved, place=place, host=host), mock.patch.object(cli.helping, 'MOVED', moved), \
                     mock.patch.object(config, 'dev_container', return_value='abc123'), \
                     mock.patch.object(remote, 'container_cwd', return_value=''), \
                     mock.patch.object(cli, 'dispatch_env', return_value={'ASTRO_ROBOT': 'sim'}):
@@ -109,6 +110,21 @@ class Placement(unittest.TestCase):
                 self.assertEqual(argv[-3:], ['bash', '-c', line])
                 self.assertEqual(argv[:2] == ['docker', 'exec'], inside)
                 self.assertEqual('ASTRO_ROBOT=sim' in argv, inside)
+
+    def test_the_help_text_lists_a_forwarded_commands_choices_from_the_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = Path(tmp, 'help.yaml')
+            team.write_text('package: team\ncommands:\n  - {name: bringup, host: computer, params: '
+                            '[{name: layers, choices_from: lister --list, list: true}]}\n')
+            command = cli.helping.parse(team)['commands'][0]
+        inside = lambda container, argv, env, tty=None: ['printf', 'drive\\tthe thrusters\\n']   # the container's answer
+        with mock.patch.object(cli.helping, 'MOVED', True), mock.patch.object(cli.helping, 'CHOICES_RUN', cli.choices_run), \
+                mock.patch.object(config, 'dev_container', return_value='abc123'), \
+                mock.patch.object(remote, 'container_words', side_effect=inside), \
+                mock.patch.object(cli, 'dispatch_env', return_value={}):
+            page = '\n'.join(cli.helping.details(command, width=100))
+        self.assertRegex(page, r'drive +the thrusters')
+        self.assertNotIn('no choices here', page)
 
 
 class Main(unittest.TestCase):
