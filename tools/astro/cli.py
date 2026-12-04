@@ -17,9 +17,9 @@ from .engine import apply as applying
 from .engine import log, procedures, results
 
 VERBS = ('docs', 'start', 'on', 'use', 'env', 'up', 'down', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply',
-         'undo', 'bundle', 'sim', 'check', 'issue', 'sync', 'show', 'clock', 'help')
+         'undo', 'bundle', 'sim', 'check', 'issue', 'sync', 'show', 'clock', 'update', 'help')
 # Verbs that pick their own robot or none: they run whatever the shell's ROS domain (config.guard).
-UNGUARDED = ('help', 'env', 'use', 'on', 'start', 'sim', '_choices')
+UNGUARDED = ('help', 'env', 'use', 'on', 'start', 'sim', 'update', '_choices')
 HEADER = ('up', 'down', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
 # Hidden: `_choices KIND` prints a picker's choices (help.yaml choices_from).
 CHOICES = ('test', 'apply', 'on', 'robots', 'stacks', 'options', 'check', 'bags', 'presets')
@@ -928,6 +928,9 @@ def parser():
     sub.add_parser('show', add_help=False).add_argument('date', nargs='?')
     sub.add_parser('docs', add_help=False)
     sub.add_parser('clock', add_help=False).add_argument('--fix', action='store_true')
+    up = sub.add_parser('update', add_help=False)
+    up.add_argument('--dry-run', action='store_true')
+    up.add_argument('--no-build', action='store_true')
     return p
 
 
@@ -1064,6 +1067,9 @@ def main(argv=None):
                                args.listing)
         if verb == 'clock':
             return clock.main(s.robot, config.this_host(), args.fix)
+        if verb == 'update':
+            from . import update
+            return update.main(s._robot, args.dry_run, args.no_build)
         if verb == 'issue':
             return field.issue(s.robot, ' '.join(args.text), args.labels)
         if verb == 'sync':

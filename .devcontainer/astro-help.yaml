@@ -436,6 +436,28 @@ commands:
       - astro clock
       - astro clock --fix
 
+  - name: update
+    run: astro update
+    place: host
+    summary: Get the latest code and robot settings onto this computer, rebuild what changed, and update the team's tools.
+    notes: >-
+      One line per project says what happened. A project with your own changes or commits, or on another
+      branch, is left exactly as it is and the line says why. To put code on the robot itself, use astro hot.
+    ros: git fetch; git merge --ff-only (each checkout); hw.sh build -- --packages-above PKGS
+    details: >-
+      The checkouts are astro_dock, the profile set (when a git checkout; one pinned by ASTRO_PROFILES_REF to a
+      commit or tag stays there) and every src/ repository but the workspace's submodules, fetched in
+      parallel. Each on its default branch (sources.NAME.branch of the profile, else its remote's HEAD) with no
+      changes to tracked files fast-forwards; never a stash, reset, merge or rebase. The changed packages and
+      their dependents build with hw.sh build (in the dev container), then each command of the robot
+      profile's astro.update runs. Exits 1 when anything was skipped or failed.
+    params:
+      - {name: --dry-run, type: bool, description: 'Fetch and show what would update and rebuild; change nothing.'}
+      - {name: --no-build, type: bool, description: 'Update the code but do not rebuild.'}
+    examples:
+      - astro update --dry-run
+      - astro update
+
   - name: astro-ros-install
     run: astro-ros-install
     level: setup
