@@ -320,6 +320,9 @@ class EntryQualityTest(unittest.TestCase):
         self.assertNotIn('the first part', '\n'.join(astro_help.details(picked)))
         broken = command(name='x', params=[{'name': 'only', 'choices_from': 'false', 'list': True}])
         self.assertIn('(false: no choices here)', '\n'.join(astro_help.details(broken)))
+        where = lambda cmd, line: (['printf', 'zeta\\tlisted where x runs\\n'], None)   # astro: its container
+        with mock.patch.object(astro_help, 'CHOICES_RUN', where):
+            self.assertIn('zeta', '\n'.join(astro_help.details(listed)))
 
     def test_auto_detection_runs_in_the_background_and_fills_the_form_when_done(self):
         browser = object.__new__(astro_help.Browser)

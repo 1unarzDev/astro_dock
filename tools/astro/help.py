@@ -721,7 +721,7 @@ def details(command, paint=plain, width=None):
         out.append(first[:4] + paint('1', first[4:cut]) + first[cut:])
         out += [paint('2', line) for line in kind_line[1:]]
         out += dim_lines(param.get('description', ''), width, at, at, paint)
-        out += listed(param, name_w, width, paint)
+        out += listed(command, param, name_w, width, paint)
     if command['examples']:
         out.append('')
     for example in command['examples']:
@@ -732,12 +732,12 @@ def details(command, paint=plain, width=None):
     return out
 
 
-def listed(param, name_w, width, paint=plain):
-    """The lines of a `list: true` param's choices on the details page: each value, its about wrapped beside it
-    (under it when the width leaves too little room)."""
+def listed(command, param, name_w, width, paint=plain):
+    """The lines of a `list: true` param's choices on the details page, listed where COMMAND runs
+    (param_choices): each value, its about wrapped beside it (under it when the width leaves too little room)."""
     if not (param.get('list') and param.get('choices_from')):
         return []
-    choices = run_choices(param['choices_from'], timeout=15)
+    choices = param_choices(command, param, timeout=15)
     indent = name_w + 8
     if not choices:
         return dim_lines(f'({param["choices_from"]}: no choices here)', width, ' ' * (name_w + 6), paint=paint)

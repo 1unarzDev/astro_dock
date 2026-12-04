@@ -453,7 +453,7 @@ commands:
       profile's astro.update runs. Exits 1 when anything was skipped or failed.
     params:
       - {name: --dry-run, type: bool, description: 'Fetch and show what would update and rebuild; change nothing.'}
-      - {name: --no-build, type: bool, description: 'Update the code but do not rebuild.'}
+      - {name: --no-build, type: bool, description: 'Update the code but skip rebuilding what changed, e.g. to build it later yourself.'}
     examples:
       - astro update --dry-run
       - astro update
