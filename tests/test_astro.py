@@ -24,53 +24,6 @@ IDENTITY = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]
 
 
 class Fit(unittest.TestCase):
-    def test_speed_curve_recovers_d1_d2(self):
-        d1, d2 = 0.4, 0.25
-        points = [(v, math.sqrt(d1 * v + d2 * v * v)) for v in (0.3, 0.7, 1.1)]
-        curve = fit.speed_curve(points)
-        self.assertAlmostEqual(curve['d1'], d1, places=6)
-        self.assertAlmostEqual(curve['d2'], d2, places=6)
-        self.assertAlmostEqual(fit.speed_at(curve['d1'], curve['d2'], points[1][1]), 0.7, places=6)
-
-    def test_negative_term_is_dropped_and_the_other_refit(self):
-        # Pure quadratic drag plus a concave bend: lstsq gives d1 < 0, so d1 drops and d2 alone is refit.
-        points = [(v, math.sqrt(0.5 * v * v - 0.05 * v)) for v in (0.5, 1.0, 1.5)]
-        curve = fit.speed_curve(points)
-        self.assertEqual(curve['d1'], 0.0)
-        self.assertGreater(curve['d2'], 0.0)
-        single = fit.speed_curve([(0.8, 0.6)])            # one level: linear only
-        self.assertEqual(single['d2'], 0.0)
-        self.assertAlmostEqual(single['d1'], 0.36 / 0.8)
-
-    def test_search_converges_when_cross_velocity_goes_as_sqrt_force(self):
-        # quadratic drag: the cross velocity is sgn(F) sqrt|F| of a force linear in the column (sim couple-surge)
-        f0, jac = numpy.array([0.0035, -0.0074]), numpy.array([[0.96, -0.70], [-0.25, 1.09]])
-        measure = lambda c: tuple(math.copysign(math.sqrt(abs(f)), f) for f in f0 + jac @ numpy.array(c))  # noqa
-        search = fit.Search((0.05, 0.05), max_holds=4, square=True)
-        while not search.done:
-            search.add(measure(search.column))
-        self.assertTrue(search.result()['converged'])
-        self.assertLessEqual(search.result()['holds'], 4)
-
-    def test_refine_converges_on_linear_coupling(self):
-        y0, jac = numpy.array([0.12, -0.08]), numpy.array([[0.9, 0.2], [-0.1, 1.1]])
-        measure = lambda c: tuple(y0 + jac @ numpy.array(c))       # noqa: E731
-        out = fit.refine(measure, (0.0, 0.0), (0.01, 0.01), max_holds=5)
-        self.assertTrue(out['converged'])
-        numpy.testing.assert_allclose(out['column'], -numpy.linalg.solve(jac, y0), atol=1e-6)
-        search = fit.Search((0.01, 0.01), max_holds=5)              # the stepwise form agrees
-        while not search.done:
-            search.add(measure(search.column))
-        numpy.testing.assert_allclose(search.result()['column'], out['column'], atol=1e-9)
-
-    def test_t95_of_a_first_order_rise(self):
-        tau, t_on = 0.6, 2.0
-        t = numpy.arange(0, 12, 0.01)
-        y = numpy.where(t < t_on, 0.0, 1.3 * (1 - numpy.exp(-(t - t_on) / tau)))
-        self.assertAlmostEqual(fit.t95(t, y, t_on, 12.0), 3 * tau, delta=0.02)
-        y[(t > 2.3) & (t < 2.32)] = 1.3                       # one noisy sample over the line early on
-        self.assertAlmostEqual(fit.t95(t, y, t_on, 12.0), 3 * tau, delta=0.02)
-
     def test_nav2_caps(self):
         rules = {'delay_s': 0.15, 'stop_distance_m': 1.0, 'ramp_lags': 3.0, 'yaw_tolerance': 0.25}
         t95 = {'surge': 1.5, 'sway': 1.8, 'yaw': 0.45}
@@ -124,30 +77,6 @@ class Fit(unittest.TestCase):
         lag = 1.5 / math.log(9) + 0.15                                      # a slow loop: yaw tolerance rules
         self.assertAlmostEqual(out['velocity'][2], round(0.25 / (2 * lag), 4))
         self.assertIn('closed-loop lag', why['yaw']['velocity'])
-
-
-class Response(unittest.TestCase):
-    def test_drift_removed_at_each_heading(self):
-        current = (0.2, -0.1)                       # world-frame drift
-        def rows(body, yaw, t0):
-            c, s = math.cos(yaw), math.sin(yaw)
-            # body velocity seen = boat's own + the current rotated into the body
-            vx = body[0] + c * current[0] + s * current[1]
-            vy = body[1] - s * current[0] + c * current[1]
-            return [(t0 + i * 0.1, vx, vy, 0.0, yaw) for i in range(20)]
-        baseline = rows((0.0, 0.0), 0.3, 0)
-        hold = rows((0.5, 0.02), 1.4, 5)            # the boat turned between baseline and hold
-        out = fit.response(baseline, hold)
-        numpy.testing.assert_allclose(out, [0.5, 0.02, 0.0], atol=1e-9)
-        main, cross = fit.cross_response(out, 0, 1)
-        self.assertAlmostEqual(cross[0], 0.04)
-
-    def test_coasted_allows_a_steady_current(self):
-        from astro.engine.procedures import coasted
-        steady = [(i * 0.1, 0.2, -0.1, 0.0, 0.0) for i in range(20)]               # drifting, not coasting
-        slowing = [(i * 0.1, 1.0 - 0.05 * i, 0.0, 0.0, 0.0) for i in range(20)]
-        self.assertTrue(coasted(steady))
-        self.assertFalse(coasted(slowing))
 
 
 class Apply(unittest.TestCase):
@@ -241,10 +170,10 @@ class Apply(unittest.TestCase):
         now = datetime.datetime(2026, 11, 24, 13, 7, 2)
         backup, _ = apply.apply(self.state, [dict(key='decoupling', column=0, value=[1.0, 0.04, -0.07]),
                                              dict(key='other', value=3)], self.defaults, None, AXES,
-                                live=[{'node': '/n', 'param': 'decoupling'}], now=now, test='couple-surge',
+                                live=[{'node': '/n', 'param': 'decoupling'}], now=now, test='hydroid-standard',
                                 result='/r/couple-surge-130700.yaml')
         [entry] = apply.history(self.state)
-        self.assertEqual((entry['id'], entry['time'], entry['test']), (backup.name, '2026-11-24 13:07:02', 'couple-surge'))
+        self.assertEqual((entry['id'], entry['time'], entry['test']), (backup.name, '2026-11-24 13:07:02', 'hydroid-standard'))
         self.assertEqual(entry['live'], [{'node': '/n', 'param': 'decoupling'}])
         self.assertEqual([(k['label'], k['old'], k['new']) for k in entry['keys']],
                          [('decoupling[:,surge]', [1.0, 0, 0], [1.0, 0.04, -0.07]), ('other', 1, 3)])
@@ -344,21 +273,21 @@ class Status(unittest.TestCase):
             day = Path(tmp, '2026-11-24')
             def save(test, at, **fields):
                 results.save(day, dict(test=test, **fields), datetime.datetime(2026, 11, 24, *at))
-            save('still', (13, 0, 0), status='done', summary='')
-            save('couple-surge', (13, 2, 0), status='done', changes=[{'key': 'decoupling'}], applied='x')
-            save('couple-sway', (13, 4, 0), status='done', changes=[{'key': 'decoupling'}])
-            save('couple-sway', (13, 5, 0), status='aborted')
-            save('speed-surge', (13, 6, 0), status='done', changes=[{'key': 'c'}],
-                 upstream={'decoupling': IDENTITY})                    # ran before couple-surge's apply
-            save('speed-sway', (13, 8, 0), status='done', changes=[{'key': 'c'}],
+            save('hydroid-quick', (13, 0, 0), status='done', summary='')
+            save('hydroid-standard', (13, 2, 0), status='done', changes=[{'key': 'decoupling'}], applied='x')
+            save('hydroid-optimized', (13, 4, 0), status='done', changes=[{'key': 'decoupling'}])
+            save('hydroid-optimized', (13, 5, 0), status='aborted')
+            save('steps-surge', (13, 6, 0), status='done', changes=[{'key': 'c'}],
+                 upstream={'decoupling': IDENTITY})                    # ran before hydroid-standard's apply
+            save('steps-sway', (13, 8, 0), status='done', changes=[{'key': 'c'}],
                  upstream={'decoupling': state['decoupling']})
-            order = ['still', 'couple-surge', 'couple-sway', 'speed-surge', 'speed-sway', 'nav2']
+            order = ['hydroid-quick', 'hydroid-standard', 'hydroid-optimized', 'steps-surge', 'steps-sway', 'nav2']
             rows = results.statuses(order, tmp, state, defaults)
             self.assertEqual([r[1] for r in rows],
                              ['measured', 'applied', 'aborted', 'stale', 'measured', 'pending'])
-            self.assertEqual(results.next_step(rows), 'astro test couple-sway')
-            self.assertEqual(results.next_step(rows[3:]), 'astro test speed-surge')
-            self.assertEqual(results.next_step(rows[4:]), 'astro apply speed-sway')
+            self.assertEqual(results.next_step(rows), 'astro test hydroid-optimized')
+            self.assertEqual(results.next_step(rows[3:]), 'astro test steps-surge')
+            self.assertEqual(results.next_step(rows[4:]), 'astro apply steps-sway')
 
 
 class FakeRunner:
@@ -395,35 +324,47 @@ class FakeRunner:
         pass
 
 
+def steps_spec(tmp, **topics):
+    """A tests file with one steps test on surge, its target from motion_limits (written by a characterization)."""
+    tests = Path(tmp, 'tests.yaml')
+    tests.write_text(yaml.safe_dump(dict({
+        'topics': {'velocity': '/v', 'odom': '/o'}, 'axes': AXES, 'spaces': {'large': {'amp': 0.5}},
+        'tests': {'steps-surge': {'type': 'steps', 'axis': 'surge', 'fraction': 0.5,
+                                  'limits': 'characterization.motion_limits.velocity',
+                                  'baseline_s': 1, 'step_s': 3, 'coast_s': 1}}}, **topics)))
+    state = Path(tmp, 'state.yaml')
+    state.write_text(yaml.safe_dump({'characterization': {'motion_limits': {'velocity': {'surge': 0.8}}}}))
+    return tests, state
+
+
 class Results(unittest.TestCase):
-    def test_speed_result_has_software_and_holds(self):
+    def test_steps_result_has_software_and_holds(self):
         from astro.engine import procedures
         with tempfile.TemporaryDirectory() as tmp:
-            tests = Path(tmp, 'tests.yaml')
-            tests.write_text(yaml.safe_dump({
-                'topics': {'effort': '/e', 'odom': '/o'}, 'axes': AXES,
-                'spaces': {'large': {'amp': 0.5, 'levels': [0.3, 0.6]}},
-                'tests': {'speed-surge': {'type': 'speed', 'axis': 'surge', 'baseline_s': 1, 'settle_s': 2,
-                                          'measure_s': 1, 'coast_s': 1, 'apply': {'key': 'c'}}}}))
-            ctx = procedures.Context(procedures.Spec(tests), Path(tmp, 'state.yaml'), tmp, make_runner=FakeRunner,
-                                     out=lambda *a: None)
+            tests, state = steps_spec(tmp)
+            ctx = procedures.Context(procedures.Spec(tests), state, tmp, make_runner=FakeRunner, out=lambda *a: None)
             ctx.software = {'repo': 'abc123', 'workspace': 'def456'}
-            data = yaml.safe_load(procedures.run(ctx, 'speed-surge').read_text())
+            data = yaml.safe_load(procedures.run(ctx, 'steps-surge').read_text())
         self.assertEqual(data['software'], {'repo': 'abc123', 'workspace': 'def456'})
         self.assertEqual([data[k] is not None for k in ('test', 'date', 'time')], [True] * 3)
         self.assertEqual(list(data)[-1], 'holds')
-        self.assertEqual(len(data['holds']), 4)
+        self.assertEqual(len(data['holds']), 2)
         hold = data['holds'][0]
-        self.assertEqual(hold['command'], {'axis': 'surge', 'sign': 1, 'level': 0.3, 'efforts': [0.3, 0.0, 0.0]})
-        lengths = {len(v) for v in hold['samples'].values()}
-        self.assertEqual(len(lengths), 1)
-        self.assertNotIn('settle', hold)
+        self.assertEqual(hold['command'], {'axis': 'surge', 'sign': 1, 'level': 0.4, 'efforts': [0.4, 0.0, 0.0]})
+        self.assertEqual(len({len(v) for v in hold['samples'].values()}), 1)
         # the samples start with the neutral baseline; the fake stamps are 1000 s off the node clock: no t_sensor
         self.assertEqual(set(hold['samples']), {'t', 'vx', 'vy', 'wz', 'yaw'})
         self.assertAlmostEqual(hold['samples']['t'][0], hold['baseline'][0], delta=0.05)
-        self.assertEqual((hold['baseline'][1] <= hold['start'] <= hold['measure'][0], hold['measure'][1]),
-                         (True, hold['end']))
         self.assertAlmostEqual(len(hold['samples']['t']) / (hold['end'] - hold['baseline'][0]), 30, delta=6)
+        self.assertEqual(data['measured']['surge+']['verdict'], 'SETTLED')      # tau 0.5 s settles in 3 s
+
+    def test_old_characterization_types_are_refused(self):
+        from astro.engine import procedures
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp, 'tests.yaml')
+            tests.write_text(yaml.safe_dump({'axes': AXES, 'tests': {'still': {'type': 'still'}}}))
+            with self.assertRaisesRegex(ValueError, 'must be one of steps, nav2'):
+                procedures.Spec(tests)
 
     def test_t_sensor_only_on_the_node_clock(self):
         from astro.engine import procedures
@@ -431,238 +372,6 @@ class Results(unittest.TestCase):
         rows = [(t / 30, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, t / 30 + 0.01) for t in range(30)]
         procedures.record(ctx, None, [0.1, 0, 0], 0.0, 1.0, rows)
         self.assertIn('t_sensor', ctx.holds[0]['samples'])
-
-    def test_still_conditions(self):
-        from astro.engine import procedures
-        calm = [(t * 0.05, 0.1, 0.0, 0.001 * (-1) ** t, 0.0) for t in range(400)]   # a steady 0.1 m/s current
-        found = procedures.conditions(calm, [0.004, 0.003, 0.001], fit.drift(calm), {}, 'abc123')
-        self.assertEqual(found, {'verdict': 'ok', 'ceiling': 'L7', 'drift_trust': True, 'state': 'abc123'})
-        gusty = [(t * 0.05, 0.05 if t < 200 else 0.25, 0.0, 0.0, 0.0) for t in range(400)]   # current picks up
-        found = procedures.conditions(gusty, [0.1, 0.01, 0.01], fit.drift(gusty), {}, 'abc123')
-        self.assertEqual((found['verdict'], found['ceiling'], found['drift_trust']), ('rough', 'L4', False))
-
-
-class DriverRunner(FakeRunner):
-    """FakeRunner a person drives: the script's (efforts, seconds) are what the mux applies, at 25 Hz."""
-    SCRIPT = [([0, 0, 0], 12)] + [step for j in (0, 1, 2) for sign in (1, -1) for level in (0.2, 0.35, 0.5)
-                                  for step in (([sign * level if k == j else 0 for k in range(3)], 4.5),
-                                               ([0, 0, 0], 3))]
-
-    def __init__(self, *args):
-        super().__init__(*args)
-        self.efforts, self.script = [], list(self.SCRIPT)
-
-    def listen(self, topic):
-        pass
-
-    def hold(self, command, seconds):
-        t0 = self.t
-        while self.t - t0 < seconds:
-            effort, left = self.script[0] if self.script else ([0, 0, 0], 1)
-            self.efforts.append((self.t, *effort))     # the mux applies it, then the boat responds
-            super().hold(effort, 0.04)
-            if self.script:
-                self.script[0] = (effort, left - 0.04)
-                if self.script[0][1] <= 1e-9:
-                    self.script.pop(0)
-        return t0, self.t
-
-
-class Watch(unittest.TestCase):
-    def spec(self, tmp, axes):
-        tests = Path(tmp, 'tests.yaml')
-        tests.write_text(yaml.safe_dump({
-            'topics': {'applied': '/a', 'odom': '/o'}, 'axes': axes,
-            'tests': {'watch': {'type': 'watch', 'max_s': 300, 'apply': {'key': 'c', 'version': 1}}}}))
-        return procedures_module().Spec(tests)
-
-    def test_driving_covers_and_fits_the_speed_curves(self):
-        procedures = procedures_module()
-        with tempfile.TemporaryDirectory() as tmp:
-            spec = self.spec(tmp, AXES)
-            seen = []
-            ctx = procedures.Context(spec, Path(tmp, 'state.yaml'), tmp, make_runner=DriverRunner, out=seen.append)
-            data = yaml.safe_load(procedures.run(ctx, 'watch').read_text())
-        self.assertEqual(data['measured']['coverage'], 1.0, seen)
-        self.assertEqual(data['measured']['ended'], 'complete')
-        changes = {c['key']: c['value'] for c in data['changes']}
-        # the fake boat's steady speed equals its effort: e^2 = v^2, so d1 ~ 0 and d2 ~ 1
-        self.assertAlmostEqual(changes['c.speed_curves.surge+']['d2'], 1.0, delta=0.05)
-        self.assertLess(changes['c.speed_curves.surge+']['d1'], 0.05)
-        self.assertAlmostEqual(changes['c.t95.surge'], 1.5, delta=0.15)     # the fake's tau 0.5 s: t95 = 3 tau
-        self.assertEqual(len(data['holds']), 18)
-
-    def test_cross_term_probes_against_a_turn_then_takes_the_secant(self):
-        procedures = procedures_module()
-
-        class Turning(DriverRunner):
-            """Surging turns the boat: yaw rate -0.2 per unit surge effort, less 50 per unit of the decoupling's
-            yaw-from-surge entry (what that entry does through the mixer), so the entry that zeroes it is 0.004."""
-            entry = 0.0
-
-            def hold(self, command, seconds):
-                t0 = self.t
-                while self.t - t0 < seconds:
-                    effort, left = self.script[0] if self.script else ([0, 0, 0], 1)
-                    self.efforts.append((self.t, *effort))
-                    plant = list(effort)
-                    plant[2] += effort[0] * (-0.2 + 50 * self.entry)
-                    FakeRunner.hold(self, plant, 0.04)
-                    if self.script:
-                        self.script[0] = (effort, left - 0.04)
-                        if self.script[0][1] <= 1e-9:
-                            self.script.pop(0)
-                return t0, self.t
-        with tempfile.TemporaryDirectory() as tmp:
-            tests = Path(tmp, 'tests.yaml')
-            tests.write_text(yaml.safe_dump({
-                'topics': {'applied': '/a', 'odom': '/o'}, 'axes': AXES, 'rotational': 'yaw',
-                'tests': {'watch': {'type': 'watch', 'max_s': 300, 'max_turn': 1.0, 'upstream': ['decoupling'],
-                                    'cross': {'key': 'decoupling', 'rows': ['yaw'], 'probe': 0.004, 'min_quality': 0},
-                                    'apply': {'key': 'c'}}}}))
-            state = Path(tmp, 'state.yaml')
-            state.write_text(yaml.safe_dump({'decoupling': [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]}))
-            ctx = procedures.Context(procedures.Spec(tests), state, tmp, make_runner=Turning, out=lambda *a: None)
-            first = yaml.safe_load(procedures.run(ctx, 'watch').read_text())
-            self.assertEqual(first['measured']['cross_terms']['yaw<-surge']['how'], 'probe')
-            self.assertEqual([c['value'] for c in first['changes'] if c['key'] == 'decoupling'], [[1.0, 0.0, 0.004]])
-            self.assertIn('score', first['quality'])
-            state.write_text(yaml.safe_dump({'decoupling': [1.0, 0, 0, 0, 1.0, 0, 0.002, 0, 1.0]}))
-            Turning.entry = 0.002                # a different entry in force: two points, so a secant
-            second = yaml.safe_load(procedures.run(ctx, 'watch').read_text())
-        term = second['measured']['cross_terms']['yaw<-surge']
-        self.assertTrue(term['how'].startswith('secant'), term)
-        self.assertAlmostEqual(term['next'], 0.004, delta=0.0005)
-
-    def test_cross_term_builds_on_each_signs_column_in_force(self):
-        procedures = procedures_module()
-        with tempfile.TemporaryDirectory() as tmp:
-            tests = Path(tmp, 'tests.yaml')
-            tests.write_text(yaml.safe_dump({
-                'topics': {'applied': '/a', 'odom': '/o'}, 'axes': AXES, 'rotational': 'yaw',
-                'tests': {'watch': {'type': 'watch', 'max_s': 300, 'max_turn': 1.0,
-                                    'cross': {'key': 'decoupling', 'signed': 'decoupling_negative', 'rows': ['yaw'],
-                                              'probe': 0.004, 'tolerance': 0.0, 'min_pushes': 2},
-                                    'apply': {'key': 'c'}}}}))
-            state = Path(tmp, 'state.yaml')       # reverse has its own surge column (entry 0.01) and sway entry
-            state.write_text(yaml.safe_dump({'decoupling': [1.0, 0, 0, 0.02, 1.0, 0, 0, 0, 1.0],
-                                             'decoupling_negative': [1.0, 0, 0, 0.02, 1.0, 0, 0.01, 0, 1.0]}))
-            ctx = procedures.Context(procedures.Spec(tests), state, tmp, make_runner=DriverRunner, out=lambda *a: None)
-            data = yaml.safe_load(procedures.run(ctx, 'watch').read_text())
-        terms = data['measured']['cross_terms']
-        self.assertEqual(terms['yaw<-surge+']['entry'], 0.0)
-        self.assertEqual(terms['yaw<-surge-']['entry'], 0.01)
-        for change in data['changes']:      # the other entries of each column stay as they were in force
-            if change['key'] == 'decoupling_negative':
-                self.assertEqual((change['column'], change['value'][:2], change['fallback']), (0, [1.0, 0.02], 'decoupling'))
-
-    def test_coast_fit_recovers_drag_over_mass(self):
-        a, b, v, t, rows = 0.4, 1.2, 0.8, 0.0, []
-        while t < 5:                              # v' = -a v - b v^2, integrated finely
-            rows.append((t, v))
-            for _ in range(10):
-                v += (-a * v - b * v * v) * 0.002
-            t += 0.02
-        found = fit.coast([r[0] for r in rows], [r[1] for r in rows])
-        self.assertAlmostEqual(found[0], a, delta=0.05)
-        self.assertAlmostEqual(found[1], b, delta=0.15)
-
-    def test_one_thruster_pushes_and_the_weak_late_one(self):
-        procedures = procedures_module()
-        o = procedures.watch_options({})
-        singles = [(t * 0.04, 1, 0.3) for t in range(60)] + [(2.6 + t * 0.04, 1, 0.0) for t in range(10)]
-        self.assertEqual(procedures.single_runs(singles + [(9.0, 2, 0.3)], o), [(1, 1, 0.3, 0.0, 2.36)])
-        def push(i, yaw, speed, delay):
-            return dict(thruster=i, sign=1, level=0.3, yaw_own=yaw, speed=speed, delay=delay)
-        names = ['FL', 'FR', 'RR', 'RL']
-        weak = [push(0, 0.40, 0.20, 0.20), push(1, 0.25, 0.13, 0.45), push(2, 0.41, 0.21, 0.2), push(3, 0.40, 0.20, 0.2)]
-        text = ' '.join(procedures.thruster_report(weak, names)['verdicts'])
-        self.assertIn('FR fwd 0.3: weak', text)
-        self.assertIn('FR fwd 0.3: starts late', text)
-        self.assertNotIn('FL', text)
-        mounted = [push(0, 0.40, 0.20, 0.2), push(1, 0.40, 0.20, 0.2), push(2, 0.41, 0.20, 0.2), push(3, 0.30, 0.20, 0.2)]
-        text = ' '.join(procedures.thruster_report(mounted, names)['verdicts'])
-        self.assertIn('RL fwd 0.3: same push, different turn', text)      # speed matches, yaw off: mounting
-
-    def test_mixed_commands_are_not_holds(self):
-        procedures = procedures_module()
-        o = procedures.watch_options({})
-        steady = [(t * 0.04, 0.3, 0.0, 0.0) for t in range(120)]
-        mixed = [(t * 0.04, 0.3, 0.2, 0.0) for t in range(120)]
-        self.assertEqual([r[0] for r in procedures.runs(steady, o)[0]], [])     # still running: not closed
-        self.assertEqual(procedures.runs(steady + [(4.9, 0, 0, 0)], o)[0][0][:4], ('hold', 0, 1, 0.3))
-        self.assertEqual(procedures.runs(mixed + [(4.9, 0, 0, 0)], o)[0], [])
-
-
-def procedures_module():
-    from astro.engine import procedures
-    return procedures
-
-
-def mixed_wrench(command, plus, minus):
-    """The body wrench a command makes through a thruster stack's law: each axis decoupled alone through its
-    signed column, mixed per thruster, thrust e|e| summed per thruster, desaturated; wrench = M^T T / 4."""
-    mixer = ((-1.0, 1.0, 1.0), (-1.0, -1.0, -1.0), (1.0, -1.0, 1.0), (1.0, 1.0, -1.0))
-    thrust = [0.0] * 4
-    for k, value in enumerate(command):
-        matrix = plus if value >= 0 else minus
-        part = [matrix[3 * row + k] * value for row in range(3)]
-        for i, row in enumerate(mixer):
-            e = sum(g * p for g, p in zip(row, part))
-            thrust[i] += e * abs(e)
-    peak = max(1.0, *(math.sqrt(abs(f)) for f in thrust))      # uniform desaturation of the efforts
-    efforts = [math.copysign(math.sqrt(abs(f)), f) / peak for f in thrust]
-    thrust = [e * abs(e) for e in efforts]
-    return [sum(mixer[i][k] * thrust[i] for i in range(4)) / 4 for k in range(3)]
-
-
-class PlantRunner(FakeRunner):
-    """FakeRunner whose steady velocity is a hull's response to the mixed wrench of the live matrices."""
-    HULL = numpy.array([[1.0, 0.0, 0.0], [0.15, 1.0, 0.0], [-0.12, 0.0, 1.0]])   # cross coupling to fix
-
-    def __init__(self, *args):
-        super().__init__()
-        self.live, self.calls = {'decoupling': list(IDENTITY), 'decoupling_negative': list(IDENTITY)}, []
-
-    def set_params(self, node, values):
-        self.calls.append(dict(values))
-        self.live.update({k: list(v) for k, v in values.items()})
-
-    def hold(self, command, seconds):
-        wrench = mixed_wrench(command, self.live['decoupling'], self.live['decoupling_negative'])
-        return super().hold(list(self.HULL @ numpy.array(wrench)), seconds)
-
-
-class Couple(unittest.TestCase):
-    def test_the_measured_column_applied_zeroes_the_cross_response(self):
-        from astro.engine import procedures
-        live = [{'node': '/driver', 'param': 'decoupling', 'key': 'decoupling'},
-                {'node': '/driver', 'param': 'decoupling_negative', 'key': 'decoupling_negative'}]
-        with tempfile.TemporaryDirectory() as tmp:
-            tests = Path(tmp, 'tests.yaml')
-            tests.write_text(yaml.safe_dump({
-                'topics': {'effort': '/e', 'odom': '/o'}, 'axes': AXES, 'spaces': {'large': {'amp': 0.5}},
-                'tests': {'couple-surge': {'type': 'couple', 'axis': 'surge', 'holds': 8, 'tolerance': [0.01, 0.01],
-                                           'baseline_s': 1, 'settle_s': 4, 'measure_s': 2, 'min_response': 0.01, 'drag': 'linear',
-                                           'apply': {'key': 'decoupling', 'signed': 'decoupling_negative',
-                                                     'live': live}}}}))
-            state = Path(tmp, 'state.yaml')
-            state.write_text(yaml.safe_dump({'decoupling': IDENTITY, 'decoupling_negative': IDENTITY}))
-            runner = PlantRunner()
-            ctx = procedures.Context(procedures.Spec(tests), state, tmp, make_runner=lambda *a: runner,
-                                     out=lambda *a: None)
-            data = yaml.safe_load(procedures.run(ctx, 'couple-surge').read_text())
-        self.assertEqual(runner.live, {'decoupling': IDENTITY, 'decoupling_negative': IDENTITY})   # restored
-        self.assertEqual(set(runner.calls[0]), {'decoupling', 'decoupling_negative'})               # one request
-        plus, minus = list(IDENTITY), list(IDENTITY)
-        for change in data['changes']:
-            matrix = plus if change['key'] == 'decoupling' else minus
-            for row, value in enumerate(change['value']):
-                matrix[3 * row] = value
-        for sign in (1, -1):
-            v = PlantRunner.HULL @ numpy.array(mixed_wrench([0.5 * sign, 0, 0], plus, minus))
-            self.assertLess(abs(v[1] / v[0]), 0.012)
-            self.assertLess(abs(v[2] / v[0]), 0.012)
 
 
 class Lane(unittest.TestCase):
@@ -681,12 +390,68 @@ class Lane(unittest.TestCase):
                 if any(command):
                     self.lane_log.append((self.t - seconds, 'rc', 'switch MANUAL'))
                 return out
-        runner = Taken()
-        runner.lane_log = []
-        ctx = type('C', (), {'spec': type('S', (), {'lane': {'state': '/m', 'want': 'auto', 'fix': 'GUIDED'}})()})()
-        runner.hold([0.3, 0, 0], 2)
-        with self.assertRaisesRegex(procedures.Abort, 'input is rc .switch MANUAL.*GUIDED'):
-            procedures.check_lane(ctx, runner, 0.0, 2.0)
+
+
+            def watch(self, lane):
+                self.lane_log = []
+        with tempfile.TemporaryDirectory() as tmp:      # a steps hold the RC took over aborts the test
+            tests, state = steps_spec(tmp, lane={'state': '/m', 'want': 'auto', 'fix': 'GUIDED'})
+            runner = Taken()
+            ctx = procedures.Context(procedures.Spec(tests), state, tmp, make_runner=lambda *a: runner,
+                                     out=lambda *a: None)
+            with self.assertRaisesRegex(procedures.Abort, 'input is rc .switch MANUAL.*GUIDED'):
+                procedures.run(ctx, 'steps-surge')
+            aborted = results.latest(tmp, 'steps-surge')
+        self.assertEqual((aborted['status'], aborted['at']), ('aborted', 'step 1/2'))
+
+
+# What a characterization tool writes for `astro apply` (hydroid export astro, an omni boat; its result file's
+# changes as hydroid.export.astro.result writes them): nav2 and steps read these keys.
+HYDROID_RESULT = dict(test='hydroid-quick', type='hydroid', layer='L3+L4 hydroid characterization', status='done',
+                      changes=[dict(key=f'characterization.speed_curves.{a}{s}', value=dict(d1=0.0, d2=1.2))
+                               for a in AXES for s in '+-']
+                      + [dict(key=f'characterization.{k}.{a}', value=v[a])
+                         for a in AXES for k, v in (('motion_limits.velocity', {'surge': 0.9, 'sway': 0.45, 'yaw': 1.2}),
+                                                     ('motion_limits.acceleration', {'surge': 0.6, 'sway': 0.5, 'yaw': 0.8}),
+                                                     ('t95', {'surge': 2.0, 'sway': 2.2, 'yaw': 1.5}))]
+                      + [dict(key='characterization.mechanical_bias', value={'surge': 0.0, 'sway': 0.0, 'yaw': 0.0})])
+
+
+class Nav2(unittest.TestCase):
+    NAV2 = {'type': 'nav2', 'from': {'velocity': 'characterization.motion_limits.velocity',
+                                     'acceleration': 'characterization.motion_limits.acceleration',
+                                     'deceleration': 'characterization.motion_limits.deceleration',
+                                     't95': 'characterization.t95',
+                                     'steps': {'surge': 'steps-surge', 'sway': 'steps-sway', 'yaw': 'steps-yaw'}},
+            'rules': {'delay_s': 0.15, 'stop_distance_m': 1.0, 'ramp_lags': 3.0, 'yaw_tolerance': 0.25,
+                      'accel_margin': 0.5, 'velocity_margin': 0.5},
+            'apply': {'key': 'characterization.nav2_limits'}}
+
+    def run_nav2(self, changes):
+        from astro.engine import procedures
+        with tempfile.TemporaryDirectory() as tmp:
+            tests, state = Path(tmp, 'tests.yaml'), Path(tmp, 'state.yaml')
+            tests.write_text(yaml.safe_dump({'axes': AXES, 'rotational': 'yaw', 'tests': {'nav2': self.NAV2}}))
+            state.write_text(yaml.safe_dump({'other': 1}))
+            apply.apply(state, changes, {}, None, AXES, test='hydroid-quick')
+            ctx = procedures.Context(procedures.Spec(tests), state, tmp, out=lambda *a: None)
+            return yaml.safe_load(procedures.run(ctx, 'nav2').read_text())
+
+    def test_nav2_runs_on_a_hydroid_result(self):
+        data = self.run_nav2(HYDROID_RESULT['changes'])
+        velocity = {'surge': 0.9, 'sway': 0.45, 'yaw': 1.2}
+        acceleration = {'surge': 0.6, 'sway': 0.5, 'yaw': 0.8}
+        want, _ = fit.nav2_limits(velocity, acceleration, {'surge': 2.0, 'sway': 2.2, 'yaw': 1.5},
+                                  self.NAV2['rules'], AXES, 'yaw')
+        self.assertEqual(data['status'], 'done')
+        self.assertEqual(data['changes'], [{'key': 'characterization.nav2_limits', 'value': want}])
+        self.assertEqual(want['acceleration'], [0.3, 0.25, 0.4])           # accel_margin x the measured
+
+    def test_nav2_without_an_axis_names_the_characterization(self):
+        from astro.engine import procedures
+        no_sway = [c for c in HYDROID_RESULT['changes'] if not c['key'].endswith('.sway')]   # a diff-thrust boat
+        with self.assertRaisesRegex(procedures.Abort, r'motion_limits.velocity.sway .*hydroid export astro'):
+            self.run_nav2(no_sway)
 
 
 class Verbs(unittest.TestCase):
@@ -1044,7 +809,7 @@ class Stacks(unittest.TestCase):
                 env = {'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'FAKE_DIE': die}
                 with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as out:
                     begin = time.monotonic()
-                    ready = rec.start(robot, ['lean', 'still'], wait=False)
+                    ready = rec.start(robot, ['lean', 'hydroid-quick'], wait=False)
                     returned = time.monotonic() - begin
                     if die:
                         with self.assertRaisesRegex(config.Error, 'ros2 bag record exited'):

@@ -25,9 +25,7 @@ class Runner:
         self.began = time.monotonic()
         self.node = rclpy.create_node('astro_test', parameter_overrides=[
             Parameter('use_sim_time', Parameter.Type.BOOL, bool(sim_time))])
-        # no command topic: passive (`watch`), nothing is ever published
-        self.pub = self.node.create_publisher(Twist, command_topic, 10) if command_topic else None
-        self.efforts = []                 # (t, x, y, wz) of the listened command (listen)
+        self.pub = self.node.create_publisher(Twist, command_topic, 10)
         self.rows = []                    # (t, vx, vy, wz, yaw, x, y, header stamp)
         self.battery = None
         self.node.create_subscription(Odometry, odom_topic, self._odom, 20)
@@ -52,8 +50,6 @@ class Runner:
         self.battery = msg.voltage
 
     def _send(self, command):
-        if self.pub is None:
-            return
         msg = self.Twist()
         msg.linear.x, msg.linear.y, msg.angular.z = (float(v) for v in command)
         self.pub.publish(msg)
@@ -137,73 +133,6 @@ class Runner:
                 self.lane_log.append((self.now(), data.get(lane.get('field', 'input')), data.get(lane.get('cause', 'cause'))))
         self.node.create_subscription(String, lane['state'], state, qos)
 
-    def listen(self, topic):
-        """Record a Twist command someone else sends (the mux output): self.efforts gets (t, x, y, wz)."""
-        def effort(msg):
-            self.efforts.append((self.now(), msg.linear.x, msg.linear.y, msg.angular.z))
-        self.node.create_subscription(self.Twist, topic, effort, 20)
-
-    def listen_single(self, topic):
-        """Record the one-thruster test command (std_msgs/Float32MultiArray [index, effort]): self.singles
-        gets (t, index, effort)."""
-        from std_msgs.msg import Float32MultiArray
-        self.singles = []
-
-        def single(msg):
-            if len(msg.data) == 2:
-                self.singles.append((self.now(), int(msg.data[0]), float(msg.data[1])))
-        self.node.create_subscription(Float32MultiArray, topic, single, 20)
-
-    def listen_gps(self, topic):
-        """Record the GPS fix type (mavros_msgs/GPSRAW, MAVLink GPS_RAW_INT: 4 DGPS, 5 RTK float, 6 RTK fixed):
-        self.gps gets (t, fix_type). Without mavros_msgs nothing is recorded."""
-        self.gps = []
-        try:
-            from mavros_msgs.msg import GPSRAW
-        except ImportError:
-            return
-        self.node.create_subscription(GPSRAW, topic, lambda msg: self.gps.append((self.now(), int(msg.fix_type))), 5)
-
-    def get_params(self, node, names, timeout=3.0):
-        """{name: list of floats or None} from ``node`` (GetParameters); {} when it does not answer."""
-        from rcl_interfaces.srv import GetParameters
-        client = self.node.create_client(GetParameters, f'{node.rstrip("/")}/get_parameters')
-        try:
-            if not client.wait_for_service(timeout_sec=timeout):
-                return {}
-            future = client.call_async(GetParameters.Request(names=list(names)))
-            end = time.monotonic() + timeout
-            while not future.done() and time.monotonic() < end:
-                self.rclpy.spin_once(self.node, timeout_sec=0.05)
-            if not future.done():
-                return {}
-            return {name: (list(value.double_array_value) or None) for name, value in zip(names, future.result().values)}
-        finally:
-            self.node.destroy_client(client)
-
-    def set_params(self, node, values, timeout=3.0):
-        """Set {name: list of floats} on ``node`` in one SetParameters request; raises when refused."""
-        from rcl_interfaces.srv import SetParameters
-        from rclpy.parameter import Parameter
-        clients = self.__dict__.setdefault('_param_clients', {})
-        if node not in clients:
-            clients[node] = self.node.create_client(SetParameters, f'{node.rstrip("/")}/set_parameters')
-        client = clients[node]
-        if not client.wait_for_service(timeout_sec=timeout):
-            raise RuntimeError(f'{node} has no set_parameters service (is the driver up?)')
-        request = SetParameters.Request(parameters=[
-            Parameter(name, Parameter.Type.DOUBLE_ARRAY, [float(v) for v in value]).to_parameter_msg()
-            for name, value in values.items()])
-        future = client.call_async(request)
-        end = time.monotonic() + timeout
-        while not future.done() and time.monotonic() < end:
-            self.rclpy.spin_once(self.node, timeout_sec=0.05)
-        if not future.done():
-            raise RuntimeError(f'{node} did not answer set_parameters')
-        refused = [r.reason for r in future.result().results if not r.successful]
-        if refused:
-            raise RuntimeError(f'{node} refused {", ".join(values)}: {"; ".join(refused)}')
-
     def wait_ready(self, timeout=10.0):
         """Until the clock runs and odometry arrives; False after ``timeout`` wall seconds."""
         end = time.monotonic() + timeout
@@ -214,7 +143,7 @@ class Runner:
         return False
 
     def hold(self, command, seconds):
-        """Publish ``command`` for ``seconds`` of node time (passive: just listen); returns (t0, t1)."""
+        """Publish ``command`` for ``seconds`` of node time; returns (t0, t1)."""
         self.command = list(command) if command is not None else [0.0, 0.0, 0.0]
         t0 = self.now()
         next_send, period = t0, 1.0 / RATE_HZ

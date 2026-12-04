@@ -240,22 +240,24 @@ commands:
     run: astro test
     place: home
     summary: Run a guided test that measures how the robot really moves, so its settings can be tuned. Ctrl-C stops the robot.
-    notes: Start with astro test list, and astro test status for what to do next; a passive "watch" test just watches while you drive by hand, for small spaces. Each test ends with the astro apply line that saves its result.
-    ros: ros2 topic pub /EFFORT geometry_msgs/msg/Twist ... (20 Hz) while ros2 topic echo /ODOM
+    notes: Start with astro test list, and astro test status for what to do next. Characterize the robot first with astro hydroid run (or astro hydroid drive by hand), then astro apply its result.
+    ros: ros2 topic pub /VELOCITY geometry_msgs/msg/Twist ... (20 Hz) while ros2 topic echo /ODOM
     details: >-
       Tests and groups come from the robot profile's astro.tests file; Ctrl-C sends neutral. The software it
       needs (the profile's astro.test_needs, or a test's own needs) starts first. Each test prints its control
-      layer and old -> new values; a test with rec: records a bag while it runs. A watch test publishes nothing:
-      it fits from the operator's steady single-axis holds until its levels are covered. Outside ROS it runs on the profile's astro.home host, and keeps running if
+      layer and old -> new values; a test with rec: records a bag while it runs. Test types: steps (closed-loop
+      velocity steps, a report) and nav2 (Nav2 limits from the state, no motion); the open-loop characterization
+      (decoupling, speed curves, motion limits, t95, drift) is hydroid's: astro hydroid run, then astro hydroid
+      export astro and astro apply. Outside ROS it runs on the profile's astro.home host, and keeps running if
       the link drops; --here runs it here.
     params:
-      - {name: name, choices_from: 'astro _choices test', description: 'The test or group of tests to run, e.g. still; or list or status; leave empty to pick.'}
+      - {name: name, choices_from: 'astro _choices test', description: 'The test or group of tests to run, e.g. steps; or list or status; leave empty to pick.'}
       - {name: --space, choices: [large, small], default: large, description: 'How much room the robot has: small is a pool or tank (a few metres), large is open space.'}
       - {name: --amp, type: float, description: 'How hard to push, from 0 to 1, instead of the room''s usual strength, e.g. 0.3.'}
     examples:
       - astro test list
       - astro test status
-      - astro test still
+      - astro test steps
 
   - name: apply
     run: astro apply
@@ -265,7 +267,7 @@ commands:
     ros: ros2 param set NODE PARAM VALUE
     details: Writes the profile's astro.state file (backup first), runs astro.check on it, rolls back on refusal, then sets the live parameters. Outside ROS it runs on astro.home; --here runs it here.
     params:
-      - {name: result, choices_from: 'astro _choices apply', description: 'The test whose latest result to save, or a result file, e.g. couple-surge; leave empty to pick.'}
+      - {name: result, choices_from: 'astro _choices apply', description: 'The test whose latest result to save, or a result file, e.g. steps-surge or the file hydroid export astro wrote; leave empty to pick.'}
 
   - name: undo
     run: astro undo
