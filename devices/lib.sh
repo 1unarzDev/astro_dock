@@ -66,9 +66,10 @@ hw_secrets() {
 
 # The profile set is the user's, never astro_dock's. HW_PROFILES_CONFIG (ASTRO_PROFILES_CONFIG, default
 # ~/.config/astro/profiles.env; set variables win) names it: ASTRO_PROFILES, a directory you keep up to
-# date, or ASTRO_PROFILES_URL, a git repository hw.sh checks out at HW_ROOT/profiles (gitignored) at
-# ASTRO_PROFILES_REF (a commit, tag or branch; default main). Neither: generic mode. Only those three keys
-# load: the file is not private, unlike the secrets file. One reader for hw.sh and astro: profile.py source.
+# date, or ASTRO_PROFILES_URL, a git repository hw.sh checks out at HW_ROOT/profiles (gitignored) where
+# ASTRO_PROFILES_REF puts it (unset: the remote's default branch, followed; a branch: followed; a commit or
+# tag: pinned). Neither: generic mode. Only those three keys load: the file is not private, unlike the
+# secrets file. One reader for hw.sh and astro: profile.py source.
 hw_profiles_config() {
     local out
     out=$(python3 -I "$HW_ROOT/devices/profile.py" source) || exit 1
@@ -93,17 +94,31 @@ hw_profiles_use() {
     ASTRO_PROFILES_URL=$1 ASTRO_PROFILES_REF=${2:-}
 }
 
-# hw_profiles_commit: the commit ASTRO_PROFILES_REF names in HW_ROOT/profiles (a branch as last fetched).
-hw_profiles_commit() {
-    local ref=${ASTRO_PROFILES_REF:-main}
-    git -C "$HW_ROOT/profiles" rev-parse -q --verify "refs/remotes/origin/$ref^{commit}" 2>/dev/null \
-        || git -C "$HW_ROOT/profiles" rev-parse -q --verify "$ref^{commit}" 2>/dev/null
+# hw_profiles_follow [fresh]: how HW_ROOT/profiles follows ASTRO_PROFILES_REF (profile.py follow, the one
+# rule): HW_PROFILES_BRANCH (the origin branch it follows) or HW_PROFILES_PIN (the commit it stays at),
+# HW_PROFILES_TARGET (the commit it belongs at, a branch as last fetched) and HW_PROFILES_STALE (a stale
+# pin's note). fresh: a pin holds as given.
+hw_profiles_follow() {
+    local out
+    out=$(python3 -I "$HW_ROOT/devices/profile.py" follow "$HW_ROOT/profiles" "${ASTRO_PROFILES_REF:-}" "${1:-}") \
+        || exit 1
+    eval "$out"
 }
 
-# hw_profiles_sync: HW_ROOT/profiles cloned (or fetched) from ASTRO_PROFILES_URL and checked out at
-# ASTRO_PROFILES_REF; refused over local changes, which belong in the profile repository.
+# hw_profiles_at: "following BRANCH" or "pinned to REF" (a commit shortened), after hw_profiles_follow.
+hw_profiles_at() {
+    if [[ -n $HW_PROFILES_BRANCH ]]; then printf 'following %s' "$HW_PROFILES_BRANCH"
+    elif [[ -z ${ASTRO_PROFILES_REF:-} ]]; then printf 'following its default branch (origin/HEAD unknown)'
+    elif [[ $ASTRO_PROFILES_REF =~ ^[0-9a-f]{40}$ ]]; then printf 'pinned to %s' "${ASTRO_PROFILES_REF:0:7}"
+    else printf 'pinned to %s' "$ASTRO_PROFILES_REF"; fi
+}
+
+# hw_profiles_sync [fresh]: HW_ROOT/profiles cloned (or fetched) from ASTRO_PROFILES_URL and checked out where
+# ASTRO_PROFILES_REF puts it: no REF, the remote's latest default branch; a branch, its latest; a commit or
+# tag, there (fresh: REF was just given). A stale pin (profile.py follow) is replaced by the branch it
+# follows in HW_PROFILES_CONFIG. Refused over local changes, which belong in the profile repository.
 hw_profiles_sync() {
-    local dir=$HW_ROOT/profiles commit
+    local dir=$HW_ROOT/profiles fresh=${1:-} default
     [[ -z ${ASTRO_PROFILES:-} ]] || die "ASTRO_PROFILES=$ASTRO_PROFILES is your own directory: update it there"
     [[ -n ${ASTRO_PROFILES_URL:-} ]] \
         || die "No profile source: $HW_PROGRAM profile sync URL [REF] records one in $HW_PROFILES_CONFIG"
@@ -115,10 +130,22 @@ hw_profiles_sync() {
     else
         [[ ! -e $dir ]] || rmdir -- "$dir" 2>/dev/null || die "$dir is not a git checkout; move it away to sync"
         git clone -q --no-checkout -- "$ASTRO_PROFILES_URL" "$dir" || die "Cannot clone $(hw_url_shown "$ASTRO_PROFILES_URL")"
+        fresh=fresh
     fi
-    commit=$(hw_profiles_commit) || die "$(hw_url_shown "$ASTRO_PROFILES_URL") has no ${ASTRO_PROFILES_REF:-main}"
-    git -C "$dir" checkout -q --detach "$commit" || die "Cannot check out $commit in $dir"
-    info "profiles $dir: $(hw_url_shown "$ASTRO_PROFILES_URL") at ${ASTRO_PROFILES_REF:-main} (${commit:0:7})" >&2
+    # The remote's default branch as it is now, not as first cloned (never assumed to be main).
+    [[ -n ${ASTRO_PROFILES_REF:-} ]] || git -C "$dir" remote set-head origin --auto >/dev/null 2>&1 || :
+    hw_profiles_follow "$fresh"
+    [[ -n $HW_PROFILES_TARGET ]] \
+        || die "$(hw_url_shown "$ASTRO_PROFILES_URL") has no ${ASTRO_PROFILES_REF:-default branch (origin/HEAD)}"
+    if [[ -n $HW_PROFILES_STALE ]]; then                    # recorded: no REF when it is the default branch
+        default=$(git -C "$dir" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null) || :
+        [[ origin/$HW_PROFILES_BRANCH != "$default" ]] || default=''
+        info "$HW_PROFILES_STALE" >&2
+        hw_profiles_use "$ASTRO_PROFILES_URL" "${default:+$HW_PROFILES_BRANCH}"
+    fi
+    git -C "$dir" checkout -q --detach "$HW_PROFILES_TARGET" || die "Cannot check out $HW_PROFILES_TARGET in $dir"
+    info "profiles $dir: $(hw_url_shown "$ASTRO_PROFILES_URL") $(hw_profiles_at) (${HW_PROFILES_TARGET:0:7})" >&2
+    [[ -z $HW_PROFILES_PIN ]] || info "pinned: $HW_PROGRAM profile sync URL (no REF) follows the latest" >&2
 }
 
 # hw_profiles_root: ASTRO_PROFILES > HW_ROOT/profiles once it holds a profile > empty (generic mode); as astro
@@ -154,8 +181,10 @@ hw_init() {
     if [[ -z ${ASTRO_PROFILES:-} && -n ${ASTRO_PROFILES_URL:-} ]]; then
         if ! compgen -G "$HW_ROOT/profiles/*/profile.yaml" >/dev/null; then
             hw_profiles_sync
-        elif [[ $(hw_profiles_commit) != "$(git -C "$HW_ROOT/profiles" rev-parse -q --verify HEAD 2>/dev/null)" ]]; then
-            warn "profiles/ is not at ASTRO_PROFILES_REF=${ASTRO_PROFILES_REF:-main} ($HW_PROFILES_CONFIG): run $HW_PROGRAM profile sync"
+        else
+            hw_profiles_follow
+            [[ $HW_PROFILES_TARGET == "$(git -C "$HW_ROOT/profiles" rev-parse -q --verify HEAD 2>/dev/null)" ]] \
+                || warn "profiles/ is not at its ref ($(hw_profiles_at), $HW_PROFILES_CONFIG): run $HW_PROGRAM profile sync"
         fi
     fi
     HW_PROFILES_ROOT=$(hw_profiles_root) || exit 1

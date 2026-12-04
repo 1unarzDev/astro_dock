@@ -34,7 +34,7 @@ HW_COMMANDS=(
     "whoami [--root|--registry|--pins|--paths]|this machine's host and vessel, and how found (or the profile root, the registry, or --pins: the pin map layers for tether, or --paths: the network env, the registry and the pin map layers, one per line, from one lookup)"
     "env [KEY]|the vessel's network env path, or one of its keys or role addresses (<ROLE>_IP)"
     "profile show [NAME]|a merged profile (no secrets)"
-    "profile sync [URL [REF]]|check out your profile set at its ref (URL REF: record them first)"
+    "profile sync [URL [REF]]|check out your profile set at the latest of its branch, or at its pin (URL: record a new source, following its default branch; REF: a branch to follow, or a commit or tag to pin)"
     "secrets check|the secrets file and the missing key names (never values)"
     "device VERB KIND [ARGS]|one device kind's VERB (status, plan, apply, verify, rollback; KIND VERB is the same); device kinds lists the kinds and their drivers"
     "hot [REPO...] [--all] [--host NAME] [--untracked] [--dry-run]|put the working tree (uncommitted edits too; untracked files only with --untracked) of src/REPO, astro_dock or profiles on the boat hosts running it, directly or through the operator station, and build once per host (no REPO: pick a changed one; --dry-run: route, commits, files, build; sends nothing)"
@@ -75,11 +75,13 @@ usage() {
     done
 }
 
-# profiles_source: " (URL at REF, commit)" for the profiles/ checkout of a configured source.
+# profiles_source: " (URL following BRANCH|pinned to REF, commit[; stale pin note])" for the profiles/
+# checkout of a configured source.
 profiles_source() {
     [[ -z ${ASTRO_PROFILES:-} && -n ${ASTRO_PROFILES_URL:-} ]] || return 0
-    printf ' (%s at %s, %s)' "$(hw_url_shown "$ASTRO_PROFILES_URL")" "${ASTRO_PROFILES_REF:-main}" \
-        "$(git -C "$HW_PROFILES_ROOT" rev-parse --short HEAD 2>/dev/null)"
+    hw_profiles_follow
+    printf ' (%s %s, %s%s)' "$(hw_url_shown "$ASTRO_PROFILES_URL")" "$(hw_profiles_at)" \
+        "$(git -C "$HW_PROFILES_ROOT" rev-parse --short HEAD 2>/dev/null)" "${HW_PROFILES_STALE:+; $HW_PROFILES_STALE}"
 }
 
 whoami_report() {
@@ -143,7 +145,7 @@ done
 if [[ "${1:-} ${2:-}" == "profile sync" && ! " ${3:-} " =~ \ (-h|--help)\  ]]; then
     hw_profiles_config
     [[ -z ${3:-} ]] || hw_profiles_use "$3" "${4:-}"
-    hw_profiles_sync
+    hw_profiles_sync "${4:+fresh}"
     exit 0
 fi
 # station take says "reboot needed" before anything else.

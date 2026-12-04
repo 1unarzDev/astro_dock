@@ -445,8 +445,8 @@ commands:
       branch, is left exactly as it is and the line says why. To put code on the robot itself, use astro hot.
     ros: git fetch; git merge --ff-only (each checkout); hw.sh build -- --packages-above PKGS
     details: >-
-      The checkouts are astro_dock, the profile set (when a git checkout; one pinned by ASTRO_PROFILES_REF to a
-      commit or tag stays there) and every src/ repository but the workspace's submodules, fetched in
+      The checkouts are astro_dock, the profile set (when a git checkout; it follows its branch as astro
+      profile sync describes, and one pinned to a commit or tag stays there) and every src/ repository but the workspace's submodules, fetched in
       parallel. Each on its default branch (sources.NAME.branch of the profile, else its remote's HEAD) with no
       changes to tracked files fast-forwards; never a stash, reset, merge or rebase. The changed packages and
       their dependents build with hw.sh build (in the dev container), then each command of the robot
@@ -559,8 +559,25 @@ commands:
   - name: profile sync
     run: $ROS_WS/hw.sh profile sync
     place: host
-    summary: Update your team's robot settings to the version your team picked; run it when astro warns the settings are out of date.
-    details: Checks out the profile set at ASTRO_PROFILES_REF; profile sync URL REF records a new URL and ref first.
+    summary: Get your team's latest robot settings; run it when astro warns the settings are out of date. Freezing them at one version is possible too.
+    notes: >-
+      With nothing after it, it brings the settings up to date (or back to the version they are frozen at).
+      Give the settings' address to switch to another source; add a commit or tag after it to freeze them
+      there, until you run it again with just the address. astro profile shows which way they are kept.
+    details: >-
+      The source and ref are ASTRO_PROFILES_URL and ASTRO_PROFILES_REF in ~/.config/astro/profiles.env. No REF
+      follows the remote's default branch (its origin/HEAD, refreshed each sync); a REF that is a branch
+      follows it; a commit or tag pins it, and astro update leaves it there. URL alone records it and drops
+      any REF. A stale pin (the checkout left it for a local branch that tracks an origin branch, e.g. after a
+      git checkout main and pull) is followed as that branch, with a note, by astro profile and astro update;
+      the next profile sync records that branch (no REF when it is the default) and drops the pin.
+    params:
+      - {name: url, required: false, description: 'The settings repository to use, e.g. https://github.com/TEAM/profiles.git; leave empty to keep the one you have.'}
+      - {name: ref, required: false, description: 'A commit or tag to freeze the settings at, or a branch to follow; leave empty to follow the latest.'}
+    examples:
+      - astro profile sync
+      - astro profile sync https://github.com/TEAM/profiles.git
+      - astro profile sync https://github.com/TEAM/profiles.git 1a2b3c4
   - name: profile secrets
     run: $ROS_WS/hw.sh secrets check
     place: host

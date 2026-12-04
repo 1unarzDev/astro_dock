@@ -94,20 +94,30 @@ class Update(unittest.TestCase):
         self.assertIn('src/clean  up to date', out)
         self.assertIn('build: nothing to rebuild', out)
 
-    def test_the_profile_set_follows_its_ref_branch_or_stays_at_its_pinned_commit(self):
+    def test_the_profile_set_follows_its_remote_unless_pinned(self):
         path = self.ws / 'src' / 'clean'
-        _, pin = update.git(path, 'rev-parse', 'HEAD')
-        sh(path, 'git checkout -q --detach')                 # as hw.sh profile sync leaves it
-        repo = {'name': 'profiles', 'path': path, 'branch': None}
-        self.assertEqual(update.step(dict(repo, ref=pin))['state'], 'pinned')
-        self.assertEqual(head(path).strip(), pin)
-        moved = update.step(dict(repo, ref='main'))
-        self.assertEqual((moved['state'], moved['old']), ('updated', pin), moved['text'])
-        _, new = update.git(path, 'rev-parse', 'origin/main')
-        self.assertEqual(head(path).strip(), new)
-        self.assertIn('skipped: at', update.step(dict(repo, ref=pin))['text'])     # off its pin: says so, stays
-        self.assertEqual(head(path).strip(), new)
-
+        _, old = update.git(path, 'rev-parse', 'HEAD')
+        sh(path, 'git checkout -q -b scratch && git commit -q --allow-empty -m gone && git checkout -q main')
+        _, gone = update.git(path, 'rev-parse', 'scratch')
+        _, new = update.git(self.tmp / 'clean.git', 'rev-parse', 'main')
+        # case: (ASTRO_PROFILES_REF, how the checkout is left, state, where it ends, words in the line)
+        cases = {
+            'default branch': ('', 'git checkout -q --detach', 'updated', 'new', 'updated'),
+            'branch ref': ('main', 'git checkout -q --detach', 'updated', 'new', 'updated'),
+            'pin': (old, 'git checkout -q --detach', 'pinned', 'old', f'pinned to {old[:7]}'),
+            'stale pin': (gone, ':', 'updated', 'new', f'ASTRO_PROFILES_REF={gone[:7]} is stale: the checkout is '
+                                                       'on main, so it follows origin/main'),
+        }
+        for case, (ref, leave, state, end, words) in cases.items():
+            with self.subTest(case):
+                sh(path, f'git checkout -q main && git reset -q --hard {old} && {leave}')
+                moved = update.step({'name': 'profiles', 'path': path, 'branch': None, 'ref': ref})
+                self.assertEqual(moved['state'], state, moved['text'])
+                self.assertIn(words, moved['text'])
+                self.assertEqual(head(path).strip(), {'old': old, 'new': new}[end])
+        sh(path, 'git checkout -q --detach')
+        self.assertIn(f'skipped: at {new[:7]}, not its pin {old[:7]}',
+                      update.step({'name': 'profiles', 'path': path, 'branch': None, 'ref': old})['text'])
 
 if __name__ == '__main__':
     unittest.main()

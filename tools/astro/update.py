@@ -6,9 +6,9 @@ repository under src/ that is not a submodule of the workspace (those move with 
 All fetch in parallel. A repository on its default branch (the profile's sources.NAME.branch for a src/ repo,
 else its remote's HEAD) with no local changes to tracked files is fast-forwarded (git merge --ff-only);
 anything else is skipped with the reason and left as it is: astro never stashes, resets, merges or rebases.
-The profile set hw.sh profile sync keeps (ASTRO_PROFILES_URL) follows ASTRO_PROFILES_REF instead: a branch
-moves forward the same way (a detached checkout as profile sync moves it); a commit or tag stays pinned
-there, and astro profile sync moves it.
+The profile set hw.sh profile sync keeps (ASTRO_PROFILES_URL) goes where ASTRO_PROFILES_REF puts it
+(devices/profile.py follow, the rule hw.sh uses): followed, the remote's default branch or the REF branch moves
+forward the same way (a detached checkout as profile sync moves it); pinned to a commit or tag, it stays.
 
 The packages (package.xml) whose files changed are rebuilt with the workspace's one build, hw.sh build
 (colcon here when it is on PATH, else in this checkout's dev container), with their dependents
@@ -51,7 +51,7 @@ def is_top(path):
 def repos(ws, robot=None, source=None):
     """[{name, path, branch, ref}] of this computer's checkouts in WS (module doc). BRANCH: the default branch
     the profile names (else None: the remote's HEAD); REF: for the profile set hw.sh profile sync checks out,
-    the ASTRO_PROFILES_REF it follows (hw.sh's default when unset: main)."""
+    its ASTRO_PROFILES_REF ('' when unset: the remote's default branch), else None."""
     ws = Path(ws)
     source = config.profile.source() if source is None else source
     out = [{'name': ws.name, 'path': ws, 'branch': None, 'ref': None}]
@@ -62,7 +62,7 @@ def repos(ws, robot=None, source=None):
                                                                          source.get('ASTRO_PROFILES'))
         name = str(root.relative_to(ws)) if root.resolve().is_relative_to(ws.resolve()) else str(root)
         out.append({'name': name, 'path': root, 'branch': None,
-                    'ref': (source.get('ASTRO_PROFILES_REF') or 'main') if synced else None})
+                    'ref': (source.get('ASTRO_PROFILES_REF') or '') if synced else None})
     code, listed = git(ws, 'config', '-f', str(ws / '.gitmodules'), '--get-regexp', r'\.path$')
     submodules = {line.split(None, 1)[1] for line in listed.splitlines()} if code == 0 else set()
     sources = (robot.hosts_kind.get('sources') if robot is not None else None) or {}
@@ -87,10 +87,10 @@ def commits(n, what='commit'):
 def step(repo, dry_run=False):
     """REPO fetched and, when it is safe, fast-forwarded (DRY_RUN: only fetched). Returns REPO with state
     (updated | current | pinned | skipped), text (the summary) and old/new commits when it moves."""
-    path, out = repo['path'], dict(repo, old=None, new=None)
+    path, out, note = repo['path'], dict(repo, old=None, new=None), ['']
 
     def done(state, text):
-        out.update(state=state, text=f'skipped: {text}' if state == SKIPPED else text)
+        out.update(state=state, text=(f'skipped: {text}' if state == SKIPPED else text) + note[0])
         return out
 
     def last(error, code):
@@ -98,20 +98,25 @@ def step(repo, dry_run=False):
     code, branch = git(path, 'symbolic-ref', '-q', '--short', 'HEAD')
     branch = None if code else branch
     _, head = git(path, 'rev-parse', 'HEAD')
-    if repo['ref']:                       # the profile set as hw.sh profile sync keeps it: at origin's REF
+    if repo['ref'] is not None:           # the profile set as hw.sh profile sync keeps it (profile.py follow)
         code, error = git(path, 'fetch', '--quiet', '--tags', 'origin', timeout=FETCH_TIMEOUT)
         if code:
             return done(SKIPPED, f'fetch failed: {last(error, code)}')
-        ref, target = repo['ref'], f'refs/remotes/origin/{repo["ref"]}'
-        if git(path, 'rev-parse', '--verify', '-q', target)[0]:      # a commit or tag: pinned there
-            _, pin = git(path, 'rev-parse', '--verify', '-q', f'{ref}^{{commit}}')
-            if pin and pin == head:
-                return done('pinned', f'pinned to {short(pin)} by ASTRO_PROFILES_REF (astro profile sync moves it)')
-            follow = f'; astro profile sync URL {branch} follows {branch}' if branch else ''
-            return done(SKIPPED, f'at {branch or short(head)}, not ASTRO_PROFILES_REF {short(ref)}: astro profile '
-                                 f'sync checks that out{follow}')
-        if branch and branch != ref:
-            return done(SKIPPED, f'on {branch}, not ASTRO_PROFILES_REF {ref}')
+        if not repo['ref']:               # the remote's default branch as it is now
+            git(path, 'remote', 'set-head', 'origin', '--auto', timeout=FETCH_TIMEOUT)
+        how = config.profile.follow(path, repo['ref'])
+        note[0] = f' ({how["stale"]})' if how['stale'] else ''
+        if how['pin']:
+            pin = short(repo['ref']) if re.fullmatch('[0-9a-f]{40}', repo['ref']) else repo['ref']
+            if how['pin'] == head:
+                return done('pinned', f'pinned to {pin} by ASTRO_PROFILES_REF (astro profile sync URL follows the '
+                                      'latest)')
+            return done(SKIPPED, f'at {branch or short(head)}, not its pin {pin}: astro profile sync checks it out')
+        if not how['target']:
+            return done(SKIPPED, f'origin has no {repo["ref"] or "default branch (origin/HEAD)"}: astro profile sync')
+        target = f'refs/remotes/origin/{how["branch"]}'
+        if branch and branch != how['branch']:
+            return done(SKIPPED, f'on {branch}, not {how["branch"]} it follows')
     else:
         if not branch:
             return done(SKIPPED, 'not on a branch (detached HEAD)')

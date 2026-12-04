@@ -29,6 +29,9 @@ env key of the same name wins.
                                   (default: the profile's own network env; else stays as written), so no
                                   secret shows
   profile.py value ENV REGISTRY KEY  one value of ENV or a role key (fails when neither has KEY)
+  profile.py follow DIR [REF] [fresh]
+                                  how the profile set checkout DIR follows ASTRO_PROFILES_REF (see
+                                  follow(); shell assignments)
   profile.py leases ENV           ENV's STATIC_LEASES (see leases()): MAC HOST ADDRESS per line, MAC lower case
   profile.py roles REGISTRY [HOST]  the registry roles of HOST, else every role it names (its roles: and
                                   the hosts'), one per line
@@ -499,6 +502,37 @@ def source(env=None):
     return out
 
 
+def follow(path, ref='', fresh=False):
+    """How the profile set checkout at PATH follows ASTRO_PROFILES_REF REF, the one rule (hw.sh and astro
+    update): {'branch': the origin branch it follows, 'pin': the commit it stays at (one of the two is
+    empty), 'target': the commit it belongs at as last fetched ('' when unknown), 'stale': a stale pin's note}.
+    No REF: the remote's default branch (origin/HEAD). A REF naming an origin branch follows it; any other
+    (a commit or tag) pins. A pin is stale once the checkout has left it for a local branch tracking an origin
+    branch (someone checked out and pulled it): that branch is followed instead, with a note, until profile
+    sync records it. FRESH (a clone, or a REF just given): the pin holds as given."""
+    def git(*args):
+        run = subprocess.run(['git', '-C', str(path), *args], capture_output=True, text=True)
+        return run.stdout.strip() if run.returncode == 0 else ''
+    out = {'branch': '', 'pin': '', 'target': '', 'stale': ''}
+    if not ref:
+        out['branch'] = git('symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD').partition('/')[2]
+    elif git('rev-parse', '-q', '--verify', f'refs/remotes/origin/{ref}^{{commit}}'):
+        out['branch'] = ref
+    else:
+        out['pin'] = git('rev-parse', '-q', '--verify', f'{ref}^{{commit}}')
+        upstream = git('rev-parse', '-q', '--abbrev-ref', '--symbolic-full-name', '@{upstream}')
+        local = git('symbolic-ref', '-q', '--short', 'HEAD')
+        if not fresh and local and upstream.startswith('origin/') and out['pin'] != git('rev-parse', 'HEAD'):
+            out.update(branch=upstream.partition('/')[2], pin='',
+                       stale=f'ASTRO_PROFILES_REF={ref[:7]} is stale: the checkout is on {local}, so it follows '
+                             f'origin/{upstream.partition("/")[2]} (profile sync records that)')
+    if out['branch']:
+        out['target'] = git('rev-parse', '-q', '--verify', f'refs/remotes/origin/{out["branch"]}^{{commit}}')
+    else:
+        out['target'] = out['pin']
+    return out
+
+
 def profiles_root(ws, env=None):
     """The profile set: ASTRO_PROFILES (a directory), else WS/profiles once it holds a profile, else None
     (generic mode)."""
@@ -652,6 +686,11 @@ def main(command, *args):
     if command == 'root':
         print(profiles_root(args[0]) or '')
         return
+    if command == 'follow':                  # hw_profiles_follow
+        path, ref, fresh = (list(args) + ['', ''])[:3]
+        for key, value in follow(path, ref, fresh == 'fresh').items():
+            print(f'HW_PROFILES_{key.upper()}={shlex.quote(value)}')
+        return
     if yaml is None:
         sys.exit(NO_YAML)
     if command == 'resolve':
@@ -702,7 +741,7 @@ def main(command, *args):
                           spec['workspace'], spec['via'], ' '.join(spec['roles'])]
                 print('\t'.join(f or '-' for f in fields))
     else:
-        raise Error('usage: profile.py resolve|meta|kind|value|show|leases|roles|hosts ...')
+        raise Error('usage: profile.py follow|resolve|meta|kind|value|show|leases|roles|hosts ...')
 
 
 if __name__ == '__main__':

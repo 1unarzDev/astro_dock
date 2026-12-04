@@ -281,9 +281,9 @@ class Profiles(unittest.TestCase):
             self.assertIn('inside a git work tree; move it to ~/.config/astro/secrets.env', run.stderr)
 
     # Generic mode: no profiles
-    def checkout(self):
+    def checkout(self, name='ws'):
         """A workspace with astro_dock's tools and no profiles/, as a fresh clone has it."""
-        ws = self.tmp / 'ws'
+        ws = self.tmp / name
         ws.mkdir()
         for name in ('hw.sh', 'setup.linux.sh', '.gitmodules', '.gitignore'):
             shutil.copy2(ROOT / name, ws / name)
@@ -331,11 +331,11 @@ class Profiles(unittest.TestCase):
         self.git(repo, 'commit', '-q', '-m', name)
         return self.git(repo, 'rev-parse', 'HEAD')
 
-    def source(self):
-        """The fixture fleet as a git repository on main: (its path, its commit)."""
+    def source(self, branch='main'):
+        """The fixture fleet as a git repository on BRANCH: (its path, its commit)."""
         repo = self.tmp / 'fleet-repo'
         shutil.copytree(FIXTURE, repo)
-        self.git(repo, 'init', '-q', '-b', 'main')
+        self.git(repo, 'init', '-q', '-b', branch)
         return repo, self.commit(repo, 'README')
 
     def config(self, text=None):
@@ -345,41 +345,51 @@ class Profiles(unittest.TestCase):
             path.write_text(text)
         return path
 
-    def test_profile_sync_records_the_source_and_checks_out_its_ref(self):
-        repo, first = self.source()
-        second = self.commit(repo, 'NOTES')
-        ws = self.checkout()
-        sync = lambda *args, **kw: self.hw('profile', 'sync', *args, hw_root=ws, ASTRO_PROFILES=None, **kw)
-        self.config('ASTRO_PROFILES_URL=https://example.invalid/old.git\n# mine\nASTRO_PROFILES_REF=old\n')
-        run = sync(str(repo), first)
+    def test_profile_sync_follows_the_remote_unless_pinned(self):
+        repo, first = self.source('trunk')                               # the default branch is not main
+        self.commit(repo, 'NOTES')
+        old = 'ASTRO_PROFILES_URL=https://example.invalid/old.git\n# mine\nASTRO_PROFILES_REF=old\n'
+        followed = '# mine\nASTRO_PROFILES_URL=%s\n' % repo
+        pinned = followed + 'ASTRO_PROFILES_REF=%s\n' % first
+        # case: (first sync's args, what is then done in profiles/, profiles.env after a plain sync, its commit,
+        # how whoami shows the source before it)
+        cases = {
+            'follow the default branch': ((str(repo),), None, followed, 'new', 'following trunk'),
+            'explicit pin': ((str(repo), first), None, pinned, first, 'pinned to %s' % first[:7]),
+            'stale pin': ((str(repo), first), 'checkout -q -B trunk --track origin/trunk', followed, 'new',
+                          'following trunk, {tip}; ASTRO_PROFILES_REF=%s is stale: the checkout is on trunk, so it '
+                          'follows origin/trunk (profile sync records that))' % first[:7]),
+        }
+        for n, (case, (args, then, conf, at, shown)) in enumerate(cases.items()):
+            with self.subTest(case):
+                ws = self.checkout('ws%d' % n)
+                sync = lambda *a: self.hw('profile', 'sync', *a, hw_root=ws, ASTRO_PROFILES=None)
+                self.config(old)
+                run = sync(*args)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                if then:
+                    self.git(ws / 'profiles', *then.split())
+                run = self.hw('whoami', hostname='op', hw_root=ws, ASTRO_PROFILES=None)
+                self.assertEqual((run.returncode, run.stderr), (0, ''))
+                tip = self.git(repo, 'rev-parse', '--short=7', 'HEAD')
+                self.assertIn('%s/profiles (%s %s' % (ws, repo, shown.format(tip=tip)), run.stdout)
+                new = self.commit(repo, 'MORE%d' % n)                     # the remote moves on
+                run = sync()
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.config().read_text(), conf)
+                self.assertEqual(self.git(ws / 'profiles', 'rev-parse', 'HEAD'), new if at == 'new' else at)
+                self.assertEqual('pinned: hw.sh profile sync URL (no REF) follows the latest' in run.stderr,
+                                 case == 'explicit pin')
+        # An old profiles.env naming a branch keeps following it; a ref the checkout is not at warns (here:
+        # the environment's, which wins over the file); a ref the remote lacks fails.
+        self.config('ASTRO_PROFILES_URL=%s\nASTRO_PROFILES_REF=trunk\n' % repo)
+        run = self.hw('profile', 'sync', hw_root=ws, ASTRO_PROFILES=None)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn('profiles %s/profiles: %s at %s (%s)' % (ws, repo, first, first[:7]), run.stderr)
-        self.assertEqual(self.config().read_text(),
-                         '# mine\nASTRO_PROFILES_URL=%s\nASTRO_PROFILES_REF=%s\n' % (repo, first))
-        self.assertEqual(self.git(ws / 'profiles', 'rev-parse', 'HEAD'), first)
-        run = self.hw('whoami', hostname='op', hw_root=ws, ASTRO_PROFILES=None)
-        self.assertEqual((run.returncode, run.stderr), (0, ''))
-        me = dict(line.split(None, 1) for line in run.stdout.splitlines())
-        self.assertEqual(me['profiles'], '%s/profiles (%s at %s, %s)' % (ws, repo, first, first[:7]))
-        self.assertEqual(me['station'], 's')
-        self.assertEqual(self.hw('whoami', '--root', hw_root=ws, ASTRO_PROFILES=None).stdout, '%s/profiles\n' % ws)
-        # A ref the checkout is not at warns (here: the environment's, which wins over the file).
-        run = self.hw('whoami', hw_root=ws, ASTRO_PROFILES=None, ASTRO_PROFILES_REF='main')
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn('profiles/ is not at ASTRO_PROFILES_REF=main (%s): run hw.sh profile sync' % self.config(),
-                      run.stderr)
-        run = sync(str(repo))                                                    # no REF: main
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(self.config().read_text(), '# mine\nASTRO_PROFILES_URL=%s\n' % repo)
-        self.assertEqual(self.git(ws / 'profiles', 'rev-parse', 'HEAD'), second)
-        # A branch moves only on sync: whoami does not fetch.
-        third = self.commit(repo, 'MORE')
-        run = self.hw('whoami', hw_root=ws, ASTRO_PROFILES=None)
-        self.assertEqual((run.returncode, run.stderr), (0, ''))
-        self.assertEqual(self.git(ws / 'profiles', 'rev-parse', 'HEAD'), second)
-        self.assertEqual(sync().returncode, 0)
-        self.assertEqual(self.git(ws / 'profiles', 'rev-parse', 'HEAD'), third)
-        run = sync(str(repo), 'nosuch')
+        self.assertIn('profiles %s/profiles: %s following trunk (%s)' % (ws, repo, new[:7]), run.stderr)
+        run = self.hw('whoami', hw_root=ws, ASTRO_PROFILES=None, ASTRO_PROFILES_REF=first)
+        self.assertIn('profiles/ is not at its ref (pinned to %s, %s): run hw.sh profile sync'
+                      % (first[:7], self.config()), run.stderr)
+        run = self.hw('profile', 'sync', str(repo), 'nosuch', hw_root=ws, ASTRO_PROFILES=None)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('%s has no nosuch' % repo, run.stderr)
 
@@ -390,7 +400,7 @@ class Profiles(unittest.TestCase):
         self.config('ASTRO_PROFILES_URL=%s\n' % repo)
         me = dict(line.split(None, 1) for line in
                   self.hw('whoami', hostname='a-pc', hw_root=ws, ASTRO_PROFILES=None).stdout.splitlines())
-        self.assertEqual(me['profiles'], '%s/profiles (%s at main, %s)' % (ws, repo, first[:7]))
+        self.assertEqual(me['profiles'], '%s/profiles (%s following main, %s)' % (ws, repo, first[:7]))
         self.assertTrue(me['vessel'].startswith('a '))
         self.assertEqual(self.git(ws / 'profiles', 'rev-parse', 'HEAD'), first)
         ws2 = self.tmp / 'ws2'
@@ -416,8 +426,8 @@ class Profiles(unittest.TestCase):
         run = self.hw('whoami', hostname='a-pc', hw_root=ws, ASTRO_PROFILES=None, ASTRO_PROFILES_URL=secret,
                       ASTRO_PROFILES_REF=first)
         me = dict(line.split(None, 1) for line in run.stdout.splitlines())
-        self.assertEqual(me['profiles'], '%s/profiles (https://example.invalid/fleet.git at %s, %s)'
-                         % (ws, first, first[:7]))
+        self.assertEqual(me['profiles'], '%s/profiles (https://example.invalid/fleet.git pinned to %s, %s)'
+                         % (ws, first[:7], first[:7]))
         run = self.hw('profile', 'sync', secret, 'main', hw_root=ws, ASTRO_PROFILES=None, GIT_TERMINAL_PROMPT='0')
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('Cannot fetch https://example.invalid/fleet.git into', run.stderr)
