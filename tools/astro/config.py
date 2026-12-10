@@ -281,8 +281,9 @@ class Robot:
                 out[str(self.astro['state_env'])] = str(self.state())
         if self.astro.get('sim_time'):
             out['ASTRO_SIM_TIME'] = '1'
+        ws = os.environ.get('ROS_WS') or str(WS)       # a value may name a workspace path: $ROS_WS/src/...
         for key, value in (self.astro.get('env') or {}).items():
-            out[str(key)] = os.path.expanduser(str(value))
+            out[str(key)] = os.path.expanduser(str(value)).replace('${ROS_WS}', ws).replace('$ROS_WS', ws)
         if here:
             out['ASTRO_ROLES'] = ' '.join(self.roles_here())
         return out

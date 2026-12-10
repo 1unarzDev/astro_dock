@@ -85,3 +85,15 @@ class ReleaseCraneTest(unittest.TestCase):
                 self.assertEqual(remote.backend_words('crane sim', {'PATH': str(other)}), ['crane', 'sim'])
                 env = cli.dispatch_env()
                 self.assertIn(str(local), env['PATH'].split(os.pathsep))
+
+    def test_a_profile_env_value_names_workspace_paths(self):
+        from astro import config
+        robot = mock.Mock(spec=config.Robot)
+        robot.astro = {'env': {'CRANE_STACKS': '$ROS_WS/src/team_pkg/config/crane', 'X': '${ROS_WS}/a'}}
+        robot.name, robot.network, robot.network_env, robot.registry, robot.is_sim = 'sim', {}, '', '', False
+        robot.domain.return_value, robot.dirs = None, []
+        robot.data_root.return_value = '/tmp'
+        with mock.patch.dict('os.environ', {'ROS_WS': '/ws'}), mock.patch.object(config.profile, 'pin_map',
+                                                                                 return_value=''):
+            env = config.Robot.env(robot)
+        self.assertEqual((env['CRANE_STACKS'], env['X']), ('/ws/src/team_pkg/config/crane', '/ws/a'))

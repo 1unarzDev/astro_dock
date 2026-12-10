@@ -75,6 +75,22 @@ def repos(ws, robot=None, source=None):
     return out
 
 
+def missing_submodules(ws):
+    """The workspace's submodule paths never checked out (git submodule status marks them -)."""
+    code, listed = git(ws, 'submodule', 'status')
+    return [line.split()[1] for line in listed.splitlines() if line.startswith('-')] if code == 0 else []
+
+
+def package_names(path):
+    """The ROS package names under PATH (each package.xml's <name>)."""
+    out = []
+    for xml in sorted(Path(path).rglob('package.xml')):
+        m = re.search(r'<name>\s*([^<\s]+)\s*</name>', xml.read_text(errors='replace'))
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 def short(sha):
     return sha[:7]
 
@@ -228,6 +244,11 @@ def main(robot, dry_run=False, no_build=False, ws=None):
         print(f'  {r["name"]:<{width}}  {text}')
     failed = any(r['state'] == SKIPPED for r in done)
     names = []
+    for path in [] if dry_run else missing_submodules(ws):   # a clone without --recurse-submodules: empty dirs
+        code, error = git(ws, 'submodule', 'update', '--init', '--', path, timeout=FETCH_TIMEOUT)
+        print(f'  {path:<{width}}  {"checked out (it was never cloned)" if code == 0 else "skipped: " + error}')
+        failed = failed or code != 0
+        names += [n for n in package_names(ws / path) if n not in names] if code == 0 else []
     for r in done:
         if r['new']:
             names += [n for n in packages(r['path'], r['old'], r['new']) if n not in names]
