@@ -204,7 +204,7 @@ def build(ws, names, dry_run=False):
 
 def tool(line, dry_run=False):
     """(state, text) of one astro.update command: run (DRY_RUN: not), or not installed here."""
-    words = shlex.split(remote.expand(line))
+    words = remote.backend_words(line)      # a checkout's launcher, else the same program on PATH (a release)
     program = words[0] if words else ''
     if not program or not (shutil.which(program) or os.access(program, os.X_OK)):
         return 'absent', f'not installed here ({program or "empty"}): nothing to update'
