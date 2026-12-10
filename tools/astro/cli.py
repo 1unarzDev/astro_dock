@@ -714,6 +714,9 @@ def dispatch_env(command=None):
     as astro sim does, so a sim never sees another robot's ROS_DOMAIN_ID or state."""
     env = dict(os.environ)
     env.setdefault('ROS_WS', str(config.WS))
+    local = str(remote.local_bin())          # crane and other installed tools, when this shell's PATH lacks it
+    if local not in env.get('PATH', '').split(os.pathsep):
+        env['PATH'] = os.pathsep.join(p for p in (env.get('PATH'), local) if p)
     robot = sim_backend_robot(command) if command else None
     if robot is not None:
         env.update(robot.env())
@@ -752,15 +755,17 @@ def crane_missing(word):
     """One line naming how to install crane, when WORD is crane and no crane help.yaml was found."""
     if word != 'crane':
         return None
-    home = remote.expand('${CRANE_DIR:-~/crane_ml}')
-    if shutil.which('crane'):             # a release install: no checkout, so no help.yaml for astro to list
-        return f'astro: crane is installed as a release (no checkout at {home}); run it directly, e.g. crane doctor'
-    return f'astro: crane is not installed here (no {home}/help.yaml); install it: {CRANE_INSTALL}'
+    found = shutil.which('crane') or shutil.which('crane', path=str(remote.local_bin()))
+    if found:                             # a crane from before it linked its root for host tools
+        return (f'astro: crane ({found}) does not list its commands for astro yet (no {CRANE_HELP}); update it: '
+                f'crane update, or its install line: {CRANE_INSTALL}')
+    return f'astro: crane is not installed here; install it: {CRANE_INSTALL}'
 
 
+CRANE_HELP = '~/.local/share/crane/root/help.yaml'   # crane's install points root at the install `crane` runs
 CRANE_INSTALL = ('curl -fsSL https://github.com/1unarzDev/crane_sim/releases/latest/download/install.sh | bash -s -- '
-                 '--release (or for development: git clone https://github.com/1unarzDev/crane_sim.git ~/crane_ml && '
-                 '~/crane_ml/install.sh; CRANE_DIR names another checkout)')
+                 '--release (or for development: git clone https://github.com/1unarzDev/crane_sim.git ~/crane_sim && '
+                 '~/crane_sim/install.sh; a checkout and a release live side by side, crane doctor says which runs)')
 
 
 def nouns(packages, word):

@@ -2,6 +2,7 @@
 a missing crane is one line naming its install."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -28,19 +29,19 @@ class FakeRobot:
 
 
 class CraneDispatch(unittest.TestCase):
-    SIM = FakeRobot('sim', 101, '${CRANE_DIR:-~/crane_ml}/bin/crane sim')
+    SIM = FakeRobot('sim', 101, 'crane sim')
     BOAT = FakeRobot('boat-a', 42)
 
     def env_for(self, run):
         """The env of RUN in a shell main already set up for this machine's robot (its env applied)."""
         with mock.patch.object(remote, 'sim_robot', return_value=self.SIM), \
-                mock.patch.dict('os.environ', {'CRANE_DIR': '', **self.BOAT.env()}):
+                mock.patch.dict('os.environ', self.BOAT.env()):
             return cli.dispatch_env({'name': 'x', 'run': run})
 
     def test_sim_backend_commands_get_the_sim_robots_env_and_others_this_machines(self):
-        for run in ('${CRANE_DIR:-$HOME/crane_ml}/bin/crane sim up', '~/crane_ml/bin/crane sim list'):
+        for run in ('crane sim up', 'crane sim list'):
             self.assertEqual(self.env_for(run)['ROS_DOMAIN_ID'], '101', run)
-        for run in ('${CRANE_DIR:-$HOME/crane_ml}/bin/crane doctor', '~/crane_ml/bin/crane simulate', 'ros2 topic list'):
+        for run in ('crane doctor', 'crane simulate', 'ros2 topic list'):
             self.assertEqual(self.env_for(run)['ROS_DOMAIN_ID'], '42', run)
 
     def test_a_missing_crane_names_its_install(self):
@@ -63,20 +64,24 @@ if __name__ == '__main__':
 
 
 class ReleaseCraneTest(unittest.TestCase):
-    """A release install (crane on PATH, no checkout) runs the same sim profile as a checkout."""
+    """crane on PATH (a checkout's link or a release, install.sh's ~/.local/bin/crane) runs the sim profile."""
 
-    def test_backend_falls_back_to_path(self):
+    def test_backend_is_found_on_path_else_in_local_bin(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = Path(tmp, 'bin')
-            bin_dir.mkdir()
-            crane = bin_dir / 'crane'
+            local = Path(tmp, '.local', 'bin')
+            local.mkdir(parents=True)
+            crane = local / 'crane'
             crane.write_text('#!/bin/sh\n')
             crane.chmod(0o755)
-            env = {'PATH': str(bin_dir), 'CRANE_DIR': str(Path(tmp, 'no_checkout')), 'HOME': tmp}
-            words = remote.backend_words('${CRANE_DIR:-~/crane_ml}/bin/crane sim', env)
-            self.assertEqual(words, [str(crane), 'sim'])
-            checkout = Path(tmp, 'crane_ml', 'bin')     # a checkout's launcher wins when it is there
-            checkout.mkdir(parents=True)
-            (checkout / 'crane').write_text('#!/bin/sh\n')
-            env['CRANE_DIR'] = str(checkout.parent)
-            self.assertEqual(remote.backend_words('${CRANE_DIR}/bin/crane sim', env), [str(checkout / 'crane'), 'sim'])
+            with mock.patch.dict('os.environ', {'HOME': tmp}):
+                self.assertEqual(remote.backend_words('crane sim', {'PATH': '/nonexistent'}), [str(crane), 'sim'])
+                # an old profile's checkout launcher that is gone: the crane found the same way
+                self.assertEqual(remote.backend_words('${CRANE_DIR:-~/crane_ml}/bin/crane sim', {'PATH': ''}),
+                                 [str(crane), 'sim'])
+                other = Path(tmp, 'path')
+                other.mkdir()
+                (other / 'crane').write_text('#!/bin/sh\n')
+                (other / 'crane').chmod(0o755)
+                self.assertEqual(remote.backend_words('crane sim', {'PATH': str(other)}), ['crane', 'sim'])
+                env = cli.dispatch_env()
+                self.assertIn(str(local), env['PATH'].split(os.pathsep))

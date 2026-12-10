@@ -487,16 +487,23 @@ def sim_robot():
 
 
 def backend_words(command, env=None):
-    """A sim profile's astro.sim as argv: its program as written when it exists, else the same program on PATH.
-
-    A profile names a checkout's launcher (${CRANE_DIR:-~/crane_ml}/bin/crane); a release install has no
-    checkout and puts the program on PATH (~/.local/bin/crane), so either works with the same profile."""
+    """A sim profile's astro.sim (or update line) as argv, its program found: a bare name on PATH, else in
+    ~/.local/bin (where install scripts put programs; a non-login shell may not have it on PATH); a path as written
+    when it exists, else the same name found that way (a profile from when it named a checkout's launcher)."""
     words = shlex.split(expand(command, env))
-    if words and os.sep in words[0] and not os.path.exists(words[0]):
-        found = shutil.which(os.path.basename(words[0]), path=(env or os.environ).get('PATH'))
-        if found:
-            words[0] = found
+    if not words or (os.sep not in words[0] and shutil.which(words[0], path=(env or os.environ).get('PATH'))) \
+            or (os.sep in words[0] and os.path.exists(words[0])):
+        return words
+    name = os.path.basename(words[0])
+    found = shutil.which(name, path=(env or os.environ).get('PATH')) or shutil.which(name, path=str(local_bin()))
+    if found:
+        words[0] = found
     return words
+
+
+def local_bin():
+    """~/.local/bin: where install scripts (crane's, uv's) put programs."""
+    return Path(os.path.expanduser('~/.local/bin'))
 
 
 def sim(verb, args):
