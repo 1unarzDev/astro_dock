@@ -4,6 +4,7 @@ import contextlib
 import io
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -44,7 +45,8 @@ class CraneDispatch(unittest.TestCase):
 
     def test_a_missing_crane_names_its_install(self):
         err = io.StringIO()
-        with mock.patch.object(cli, 'help_module') as module, contextlib.redirect_stderr(err):
+        with mock.patch.object(cli, 'help_module') as module, contextlib.redirect_stderr(err), \
+                mock.patch.object(cli.shutil, 'which', return_value=None):
             module.return_value.discover.return_value = ([], [])
             self.assertEqual(cli.dispatch(['crane', 'sim', 'up'], cli.Session(self.BOAT)), 2)
         self.assertIn('crane is not installed here', err.getvalue())
@@ -58,3 +60,23 @@ class CraneDispatch(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReleaseCraneTest(unittest.TestCase):
+    """A release install (crane on PATH, no checkout) runs the same sim profile as a checkout."""
+
+    def test_backend_falls_back_to_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp, 'bin')
+            bin_dir.mkdir()
+            crane = bin_dir / 'crane'
+            crane.write_text('#!/bin/sh\n')
+            crane.chmod(0o755)
+            env = {'PATH': str(bin_dir), 'CRANE_DIR': str(Path(tmp, 'no_checkout')), 'HOME': tmp}
+            words = remote.backend_words('${CRANE_DIR:-~/crane_ml}/bin/crane sim', env)
+            self.assertEqual(words, [str(crane), 'sim'])
+            checkout = Path(tmp, 'crane_ml', 'bin')     # a checkout's launcher wins when it is there
+            checkout.mkdir(parents=True)
+            (checkout / 'crane').write_text('#!/bin/sh\n')
+            env['CRANE_DIR'] = str(checkout.parent)
+            self.assertEqual(remote.backend_words('${CRANE_DIR}/bin/crane sim', env), [str(checkout / 'crane'), 'sim'])

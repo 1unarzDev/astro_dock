@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime
 import os
 from pathlib import Path
+import shutil
 import shlex
 import subprocess
 import sys
@@ -741,7 +742,7 @@ def sim_backend_robot(command):
     except config.Error:
         return None
     def words(text):                      # a default may hold $HOME itself: expand twice, compare real paths
-        out = remote.expand(remote.expand(text or '')).split()
+        out = remote.backend_words(remote.expand(text or ''))
         return [os.path.realpath(out[0]), *out[1:]] if out else []
     backend, run = words(robot.astro.get('sim')), words(command.get('run'))
     return robot if backend and run[:len(backend)] == backend else None
@@ -752,11 +753,14 @@ def crane_missing(word):
     if word != 'crane':
         return None
     home = remote.expand('${CRANE_DIR:-~/crane_ml}')
+    if shutil.which('crane'):             # a release install: no checkout, so no help.yaml for astro to list
+        return f'astro: crane is installed as a release (no checkout at {home}); run it directly, e.g. crane doctor'
     return f'astro: crane is not installed here (no {home}/help.yaml); install it: {CRANE_INSTALL}'
 
 
-CRANE_INSTALL = ('git clone https://github.com/1unarzDev/crane_sim.git ~/crane_ml && ~/crane_ml/install.sh '
-                 '(or set CRANE_DIR to your checkout)')
+CRANE_INSTALL = ('curl -fsSL https://github.com/1unarzDev/crane_sim/releases/latest/download/install.sh | bash -s -- '
+                 '--release (or for development: git clone https://github.com/1unarzDev/crane_sim.git ~/crane_ml && '
+                 '~/crane_ml/install.sh; CRANE_DIR names another checkout)')
 
 
 def nouns(packages, word):

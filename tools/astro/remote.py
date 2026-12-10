@@ -486,11 +486,24 @@ def sim_robot():
     return found[0]
 
 
+def backend_words(command, env=None):
+    """A sim profile's astro.sim as argv: its program as written when it exists, else the same program on PATH.
+
+    A profile names a checkout's launcher (${CRANE_DIR:-~/crane_ml}/bin/crane); a release install has no
+    checkout and puts the program on PATH (~/.local/bin/crane), so either works with the same profile."""
+    words = shlex.split(expand(command, env))
+    if words and os.sep in words[0] and not os.path.exists(words[0]):
+        found = shutil.which(os.path.basename(words[0]), path=(env or os.environ).get('PATH'))
+        if found:
+            words[0] = found
+    return words
+
+
 def sim(verb, args):
     robot = sim_robot()
     command = robot.astro.get('sim')
     if not command:
         raise config.Error(f'robot profile {robot.name} has no astro.sim (the sim backend command)')
     env = dict(os.environ, **robot.env())
-    words = shlex.split(expand(command, env)) + [verb] + list(args)
+    words = backend_words(command, env) + [verb] + list(args)
     return subprocess.call(words, env=env)
