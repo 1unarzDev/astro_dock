@@ -57,6 +57,12 @@ class CraneDispatch(unittest.TestCase):
             code = cli.main(['sim', 'up'])
         self.assertEqual(code, 2)
         self.assertIn('the sim backend is not installed (/x/bin/crane)', err.getvalue())
+        err = io.StringIO()                  # in the dev container: crane is on the computer, say so
+        with mock.patch.object(remote, 'sim', side_effect=FileNotFoundError(2, 'No such file', 'crane')), \
+                mock.patch.object(remote, 'in_container', return_value=True), \
+                mock.patch.object(cli, 'load_robot', return_value=(self.BOAT, None)), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(['sim', 'restart', 'nav']), 2)
+        self.assertIn('runs on the computer, not in this container', err.getvalue())
 
 
 if __name__ == '__main__':

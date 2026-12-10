@@ -1062,8 +1062,12 @@ def main(argv=None):
             try:
                 return remote.sim(args.action, args.args)
             except FileNotFoundError as error:      # the backend's program is not on this machine
-                print(f'astro sim: the sim backend is not installed ({error.filename}); install crane: '
-                      f'{CRANE_INSTALL}', file=sys.stderr)
+                if remote.in_container():           # crane is installed on the computer, not in its container
+                    print(f'astro sim: the sim backend ({error.filename}) runs on the computer, not in this '
+                          f'container: run astro sim {args.action} in a terminal outside it', file=sys.stderr)
+                else:
+                    print(f'astro sim: the sim backend is not installed ({error.filename}); install crane: '
+                          f'{CRANE_INSTALL}', file=sys.stderr)
                 return 2
         if verb == 'up':
             return stacks.main_up(s.robot, s.root, args)
