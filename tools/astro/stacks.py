@@ -47,8 +47,9 @@ from .probe import DISCOVER_S, READY_S, STATUS_TIMEOUT_S, WINDOW_S   # every pro
 
 PROBE = Path(__file__).with_name('probe.py')
 KEYS = {'host', 'run', 'ready', 'needs', 'default', 'with', 'stop'}
-UP_DISCOVER_S = 2.5   # astro up: how long to look for a copy of a stack running outside astro (status uses DISCOVER_S)
-UP_WINDOW_S = 1.0     # astro up: the ready rate window (enough to say it publishes)
+UP_DISCOVER_S = DISCOVER_S   # astro up: look this long for a copy running outside astro (it stops as soon as
+#   every ready topic has a publisher; 2.5 s missed a running drive stack on a busy graph and started a second one)
+UP_WINDOW_S = WINDOW_S       # astro up: the ready rate window (1 s was too short for a 1 Hz topic)
 STOP_S = 30       # how long up waits for a stack's stop line to take its outside copy down
 USING = '{} already running (started outside astro); using it'
 
