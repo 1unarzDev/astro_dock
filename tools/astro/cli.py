@@ -820,8 +820,11 @@ def dispatch(argv, s):
             print(crane_missing(argv[0]) or f'astro: no verb or help.yaml command {argv[0]!r} (astro help)',
                   file=sys.stderr)
             return 2
-        rows = [(f'astro {c["name"]}', '', c['summary']) for _, c in subs]
-        print('\n'.join(module.columns(rows, module.text_width())))
+        width = max(len(c['name']) for _, c in subs)
+        for _, c in subs:          # one line each, like the overview: the moves marker, the name, its short
+            mark = module.MOVES if c.get('control') else ' '
+            print(f'{mark} astro {c["name"]:<{width}}  {module.short(c)}')
+        print(f'astro help {argv[0]} COMMAND for its options')
         return 0
     words, command = best
     rest = argv[len(words):]
