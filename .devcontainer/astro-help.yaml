@@ -603,6 +603,37 @@ commands:
     examples:
       - astro hot --dry-run --all
       - astro hot astro_dock profiles
+  - name: snapshot
+    run: astro snapshot
+    place: host
+    summary: Save each robot computer exactly as it is now (code, builds, settings, services, container image) on its own disk, so astro restore can put it back in one step. Take one before putting new code on the robot.
+    notes: Takes about a minute per computer and changes nothing that runs. --list shows the snapshots each computer keeps.
+    ros: ssh HOST 'tar -czf ~/.astro-snapshots/ID/ws.tgz WS; docker tag IMAGE astro-snapshot:ID'
+    details: >-
+      Per boat_computer and camera_host: the workspace the dev container mounts (source, .git, build, install;
+      never bags or logs), ~/.config (without browser and editor caches), the locally installed systemd units and
+      which are enabled, and the container image tagged astro-snapshot:ID. Kept in ~/.astro-snapshots/ID on that host; the
+      manifest (commits, branches, uncommitted files) also lands here in DATA/snapshots.
+    params:
+      - {name: label, required: false, description: 'A word added to the snapshot id, e.g. old-code.', free: any word}
+      - {name: --host, choices_from: 'astro _choices on', description: 'Only this computer; leave out for every robot computer.'}
+      - {name: --list, type: bool, description: 'List the snapshots each computer keeps; take none.'}
+    examples:
+      - astro snapshot old-code
+      - astro snapshot --list
+  - name: restore
+    run: astro restore
+    place: host
+    summary: Put the robot computers back to a snapshot - code, builds, settings and services - and restart their containers. It snapshots the current state first, so a restore can be undone too.
+    notes: Stop the stacks first (astro down). Try --dry-run to see which files would change. Without an id it lists the snapshots.
+    ros: rsync -a --delete SNAPSHOT/ WS/; tar -xzf config.tgz; systemctl enable --now UNITS; docker restart C
+    params:
+      - {name: id, required: false, description: 'The snapshot id astro snapshot printed, e.g. 20261213-203000-old-code.', free: a snapshot id}
+      - {name: --host, choices_from: 'astro _choices on', description: 'Only this computer; leave out for every robot computer.'}
+      - {name: --dry-run, type: bool, description: 'Show which files would change; change nothing.'}
+    examples:
+      - astro restore 20261213-203000-old-code --dry-run
+      - astro restore 20261213-203000-old-code
   - name: station take
     run: $ROS_WS/hw.sh station take
     place: host

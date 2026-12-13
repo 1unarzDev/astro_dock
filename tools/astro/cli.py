@@ -3,6 +3,7 @@ from the robot profile's astro: section (config.py) and the files it names."""
 import argparse
 import concurrent.futures
 import datetime
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 
 from . import clock, config, fetch, field, rec, remote, stacks, status
@@ -18,7 +20,7 @@ from .engine import apply as applying
 from .engine import log, procedures, results
 
 VERBS = ('docs', 'start', 'on', 'use', 'env', 'up', 'down', 'logs', 'status', 'rec', 'mark', 'log', 'test', 'apply',
-         'undo', 'bundle', 'sim', 'check', 'issue', 'sync', 'show', 'clock', 'update', 'help')
+         'undo', 'bundle', 'sim', 'check', 'issue', 'sync', 'show', 'clock', 'update', 'snapshot', 'restore', 'help')
 # Verbs that pick their own robot or none: they run whatever the shell's ROS domain (config.guard).
 UNGUARDED = ('help', 'env', 'use', 'on', 'start', 'sim', 'update', '_choices')
 HEADER = ('up', 'down', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
@@ -27,6 +29,7 @@ CHOICES = ('test', 'apply', 'on', 'robots', 'stacks', 'options', 'check', 'bags'
 # Where each command runs on a computer without ROS is its help.yaml place: (where(), help.py placement).
 # What a command run in the dev container keeps from this shell: the robot and astro's own switches.
 CARRIED = ('ASTRO_HERE', 'ASTRO_NO_AUTOSTART', 'ASTRO_SIM', 'NO_COLOR', 'TERM')
+STACKS_EVERY_S = 10.0       # astro status --watch: how often the stacks table (ssh to every host) refreshes
 MARK_TIMEOUT = remote.MARK_TIMEOUT      # seconds a forwarded mark's ssh may take in the background
 # The background half of a forwarded mark (remote.deliver_mark), run detached by this Python.
 DELIVER = ('import sys; sys.path.insert(0, sys.argv[1]); from astro import config, remote; '
@@ -652,19 +655,45 @@ def cmd_bundle(s, args):
 
 
 def cmd_status(s, args):
-    while True:
+    def nxt():
         try:
-            spec = s.spec
-            nxt = results.next_step(s.rows())
+            return s.spec, results.next_step(s.rows())
         except config.Error as error:
-            spec, nxt = None, str(error)
-        text = status.page(s.robot, spec, nxt, stack_lines=lambda: stack_lines(s))
-        if not args.watch:
-            print(text)
-            return 0
-        sys.stdout.write('\033[H\033[J' + text + '\n')
+            return None, str(error)
+    if args.json:
+        spec, step = nxt()
+        out = status.data(s.robot, step)
+        if stacks_shown(s):
+            try:
+                out['stacks'] = [dict(zip(('name', 'state', 'host', 'uptime', 'rates', 'log'), r[:6]))
+                                 for r in stacks.rows(s.robot)]
+            except config.Error as error:
+                out['stacks'] = [{'error': str(error)}]
+        print(json.dumps(out, default=str))
+        return 0
+    if not args.watch:
+        spec, step = nxt()
+        print(status.page(s.robot, spec, step, stack_lines=lambda: stack_lines(s), only=args.only))
+        return 0
+    # --watch: read-only, one sampler kept across redraws; the stacks (ssh to every host) refresh in the
+    # background every STACKS_EVERY_S so a redraw never waits on them. Ctrl-C quits.
+    shown, lock = [[]], threading.Lock()
+
+    def refresh():
+        while True:
+            lines = stack_lines(s)
+            with lock:
+                shown[0] = lines
+            time.sleep(STACKS_EVERY_S)
+    threading.Thread(target=refresh, daemon=True).start()
+    while True:
+        spec, step = nxt()
+        with lock:
+            lines = list(shown[0])
+        text = status.page(s.robot, spec, step, stack_lines=lines, watch=True, only=args.only)
+        sys.stdout.write('\033[H\033[J' + text + '\n(read-only; Ctrl-C quits)\n')
         sys.stdout.flush()
-        time.sleep(1.0)
+        time.sleep(0.2)
 
 
 def cmd_log(s, args):
@@ -908,7 +937,10 @@ def parser():
     g = sub.add_parser('logs', add_help=False)
     g.add_argument('name', nargs='?')
     g.add_argument('-f', dest='follow', action='store_true')
-    sub.add_parser('status', add_help=False).add_argument('--watch', action='store_true')
+    st = sub.add_parser('status', add_help=False)
+    st.add_argument('--watch', action='store_true')
+    st.add_argument('--json', action='store_true')
+    st.add_argument('only', nargs='*')
     r = sub.add_parser('rec', add_help=False)
     r.add_argument('action', choices=('start', 'stop', 'ls', 'fetch'))
     r.add_argument('words', nargs='*')
@@ -938,6 +970,15 @@ def parser():
     sub.add_parser('show', add_help=False).add_argument('date', nargs='?')
     sub.add_parser('docs', add_help=False)
     sub.add_parser('clock', add_help=False).add_argument('--fix', action='store_true')
+    for name in ('snapshot', 'restore'):
+        sn = sub.add_parser(name, add_help=False)
+        sn.add_argument('--host', action='append')
+        if name == 'snapshot':
+            sn.add_argument('label', nargs='?')
+            sn.add_argument('--list', action='store_true')
+        else:
+            sn.add_argument('id', nargs='?')
+            sn.add_argument('--dry-run', action='store_true')
     up = sub.add_parser('update', add_help=False)
     up.add_argument('--dry-run', action='store_true')
     up.add_argument('--no-build', action='store_true')
@@ -1033,6 +1074,24 @@ def main(argv=None):
             guard(s.robot)
         if spot == 'home':
             home = s.robot.astro.get('home')
+            if verb == 'status' and args.json and stacks_shown(s):
+                # the stacks from here (as ssh reaches them), merged into home's JSON
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    found = pool.submit(stacks.rows, s.robot)
+                    code, page, host = forward(s.robot, str(home), argv, env={'ASTRO_NO_STACKS': '1'},
+                                               capture=True)
+                    try:
+                        out = json.loads(page.strip().splitlines()[-1])
+                    except (ValueError, IndexError):
+                        out = {'error': f'no JSON from {host}', 'raw': page[-500:]}
+                    try:
+                        out['stacks'] = [dict(zip(('name', 'state', 'host', 'uptime', 'rates', 'log'), r[:6]))
+                                         for r in found.result()]
+                    except config.Error as error:
+                        out['stacks'] = [{'error': str(error)}]
+                out['on'] = host
+                print(json.dumps(out, default=str))
+                return code
             if verb == 'status' and not args.watch and stacks_shown(s):
                 # the stacks from here (as ssh reaches them), measured while home makes the rest of the page
                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
@@ -1084,6 +1143,9 @@ def main(argv=None):
         if verb == 'update':
             from . import update
             return update.main(s._robot, args.dry_run, args.no_build)
+        if verb in ('snapshot', 'restore'):
+            from . import snapshot
+            return snapshot.main(s.robot, args)
         if verb == 'issue':
             return field.issue(s.robot, ' '.join(args.text), args.labels)
         if verb == 'sync':

@@ -5,7 +5,7 @@ import json
 import math
 import time
 
-from . import config, probe, rec
+from . import config, health, probe, rec
 from .engine import log
 
 
@@ -85,17 +85,54 @@ def stacks_block(lines):
     return ['stacks ' + lines[0]] + ['       ' + line for line in lines[1:]] if lines else []
 
 
-def page(robot, spec, rows_next, lines=6, stack_lines=()):
+_SAMPLER = {}
+
+
+def subsystems(robot, watch=False):
+    """{name: row} of the status file's subsystems (health.py), or None without a status file or ROS. WATCH
+    keeps one sampler across calls: the first call settles, later ones spin about a second."""
+    items = health.load(robot)
+    if not items or not config.have_ros():
+        return None
+    sampler = _SAMPLER.get('s')
+    if sampler is None:
+        sampler = health.Sampler([i['topic'] for i in items])
+        sampler.settle()
+        if watch:
+            _SAMPLER['s'] = sampler
+    else:
+        sampler.spin(1.0)
+    try:
+        return health.rows(items, sampler)
+    finally:
+        if not watch:
+            sampler.close()
+
+
+def data(robot, rows_next, watch=False):
+    """The page as one JSON-able dict (astro status --json)."""
+    found = subsystems(robot, watch)
+    rec_on = rec.running(robot.data_root())
+    return {'robot': robot.name, 'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'data': str(robot.data_root()),
+            'overall': health.worst(found) if found else None, 'subsystems': found or {},
+            'rec': rec_on[1] if rec_on else None, 'log': log.read(robot.data_root())[-6:], 'next': rows_next}
+
+
+def page(robot, spec, rows_next, lines=6, stack_lines=(), watch=False, only=None):
     """The page; STACK_LINES (lines, or a function giving them) is measured while the topics are sampled."""
     inst = f'  instance {robot.instance}' if getattr(robot, 'is_sim', False) else ''
     out = [f'robot {robot.name}{inst}  data {robot.data_root()}  {time.strftime("%H:%M:%S")}']
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         stacks = pool.submit(stack_lines) if callable(stack_lines) else None
-        live = []
-        if config.have_ros() and spec:
+        live, found = [], subsystems(robot, watch)
+        if found is None and config.have_ros() and spec:
             topics = [t for t in dict.fromkeys(spec.topics.values()) if isinstance(t, str)]
             live = sample(topics)
         out += stacks_block(list(stacks.result() if stacks else stack_lines))
+    if found:
+        import sys
+        out += health.text(found, colour=sys.stdout.isatty() and 'NO_COLOR' not in __import__('os').environ,
+                           only=only)
     if live:
         nodes, seen = live
         wanted = list(spec.nodes)
@@ -105,7 +142,7 @@ def page(robot, spec, rows_next, lines=6, stack_lines=()):
         width = max(map(len, spec.topics)) if spec.topics else 0
         for name, topic in spec.topics.items():
             out.append(f'  {name:<{width}}  {topic}  {seen.get(topic, "")}')
-    elif not config.have_ros():
+    elif not found and not config.have_ros():
         out.append('(no ROS here: run astro status in the dev container for the live part)')
     found = rec.running(robot.data_root())
     out.append(f'rec    {found[1] if found else "off"}')
