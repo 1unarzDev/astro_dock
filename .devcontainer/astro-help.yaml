@@ -151,17 +151,20 @@ commands:
     short: "is it ready? (--watch keeps it open)"
     run: astro status
     place: home
-    summary: One page that tells you whether the robot is ready - which parts are running, each sensor and subsystem (ok, warn, fail or off, and why), the task it is doing, any recording, and the next test.
-    notes: Use --watch to keep it on screen and updating while you work, --json for scripts and agents. The subsystems come from the team's status.yaml beside its stacks file.
+    summary: One page that tells you whether the robot is ready - which parts are running, each sensor and subsystem (ok, warn, fail or off, and why), the task it is doing, any recording, and where you are in the day plan.
+    notes: The page ends with a plan line - the stage you are on, the command to run for it and why it is not done yet; astro status plan prints the whole day-plan checklist. On the simulator, sensors it does not have read "not in the sim". Use --watch to keep it on screen and updating while you work.
     ros: ps -o etimes= -p PID; ros2 topic hz TOPIC; ros2 node list; ros2 topic echo --once TOPIC
     details: >-
-      Each stack (host, up/down, uptime, ready rates, log path), then nodes, the tests file's topics, recording,
-      the last log lines and the next test. The stacks are asked from here over ssh; outside ROS the rest runs on
-      the profile's astro.home host (astro on HOME astro ...); --here runs it all here.
+      Each stack (host, up/down, uptime, ready rates, log path), then nodes, the subsystems of the team's
+      status.yaml (beside its stacks file), recording, the last log lines and the plan line (stages from the
+      profile's astro.plan_file, default plan.yaml beside the stacks file; plan.py). Rows the sim robot has no
+      sensor for show "not in the sim" instead of fail. The stacks are asked from here over ssh; outside ROS the
+      rest runs on the profile's astro.home host (astro on HOME astro ...); --here runs it all here.
     params:
       - {name: --watch, type: bool, description: 'Keep it on screen, redrawn about every second (read-only; Ctrl-C quits). The stacks table refreshes every 10 s.'}
       - {name: --json, type: bool, description: 'Print it all as one JSON object (stacks, each subsystem ok/warn/fail/off with why, recording, log), for scripts and agents.'}
-      - {name: only, type: list, required: false, description: 'Show only these subsystems or groups, e.g. heading gps, or sensors.', free: subsystem or group names from the status file}
+      - {name: only, type: list, required: false, description: 'Show only these subsystems or groups, e.g. heading gps, or sensors; plan prints the whole day-plan checklist.', free: subsystem or group names from the status file, or plan}
+    examples: [astro status, astro status --watch, astro status plan]
 
   - name: rec start
     short: start recording the robot's data
