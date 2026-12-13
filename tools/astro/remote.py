@@ -100,7 +100,10 @@ def ssh_base(robot, host, spec):
     if not spec['address']:
         raise config.Error(f'{host} has no address in {robot.registry}')
     target = f'{spec["user"]}@{spec["address"]}' if spec['user'] else spec['address']
-    words = ['ssh', '-o', 'ConnectTimeout=8'] + mux_options()   # an unreachable host fails in seconds, never hangs
+    # an unreachable host fails in seconds, never hangs; a shared connection the Wi-Fi dropped is noticed in
+    # about 4 s (keepalives), so the next command opens a fresh one instead of waiting on a dead socket
+    words = ['ssh', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2'] \
+        + mux_options()
     key_dir = robot.hosts_kind.get('operator_key')
     if key_dir:
         base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / str(key_dir)
