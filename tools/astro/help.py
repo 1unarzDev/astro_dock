@@ -19,6 +19,9 @@ help.yaml schema (unknown keys are ignored):
         run: ros2 run pkg boat_trial check   # command prefix (default: name)
         summary: one plain sentence: what it does for you and when to use it (no config keys, topics or paths)
         level: core             # core (default) | setup: setup commands show only with --all
+        control: true           # optional: it moves the robot or drives an actuator; its summary is shown
+                                # after a [control] tag everywhere, so it is never mistaken for a look
+        stop: how to stop it    # optional, with control: one plain line (shown in its details)
         host: ROLE|HOST         # optional: where it runs; `astro NAME` from elsewhere forwards it there
                                 # (astro on HOST RUN ..., printing "(on HOST)"); --here runs it here
         place: host|home        # optional: where `astro NAME` runs on a computer without ROS. Unset: in
@@ -134,6 +137,9 @@ def candidates(ws=None, prefixes=None):
         yield from sorted(Path(prefix, 'share').glob('*/help.yaml'))
 
 
+CONTROL_TAG = '[control] '
+
+
 def parse(path, default=''):
     """Return one package dict from a help.yaml, normalised (DEFAULT: its commands' place when neither they nor
     the file name one); raise ValueError when malformed."""
@@ -162,7 +168,9 @@ def parse(path, default=''):
             raise ValueError(f'{command["name"]}: place {place} (host or home)')
         commands.append(dict(command, name=str(command['name']), run=str(command.get('run') or command['name']),
                              level=level, host=str(command.get('host') or ''), place=place,
-                             summary=str(command.get('summary', '')), notes=str(command.get('notes') or ''),
+                             summary=(CONTROL_TAG if command.get('control') else '') + str(command.get('summary', '')),
+                             control=bool(command.get('control')), stop=str(command.get('stop') or ''),
+                             notes=str(command.get('notes') or ''),
                              details=str(command.get('details') or ''),
                              ros=str(command.get('ros') or ''),
                              needs=[str(n) for n in command.get('needs') or []],
@@ -703,6 +711,9 @@ def details(command, paint=plain, width=None):
     if command['host']:
         out += dim_lines(f'runs on {command["host"]} (forwarded from elsewhere; --here runs it here)', width,
                          '    ', '      ', paint)
+    if command.get('control'):
+        out += dim_lines('CONTROL: it moves the robot or drives an actuator.'
+                         + (f' Stop: {command["stop"]}' if command.get('stop') else ''), width, '    ', '      ', paint)
     note = stacks_note(command, commands=True)
     for part in note.split('\n') if note else []:
         lead = '    ' + ' ' * (len(part) - len(part.lstrip()))
@@ -1434,6 +1445,17 @@ def main(argv=None):
         print(error, file=sys.stderr)
     levels = LEVELS if '--all' in argv else ('core',)
     argv = [a for a in argv if a != '--all']
+    if '--json' in argv:              # every command (or those matching the words), for scripts and agents
+        import json
+        query = ' '.join(a for a in argv if not a.startswith('-'))
+        print(json.dumps([{'package': p['package'], 'name': c['name'], 'run': c['run'], 'control': c['control'],
+                           'stop': c['stop'], 'summary': c['summary'], 'level': c['level'], 'host': c['host'],
+                           'place': c['place'], 'interactive': c['interactive'],
+                           'params': [{k: v for k, v in q.items() if k in ('name', 'type', 'default', 'choices',
+                                                                          'required', 'description')}
+                                      for q in c['params']]}
+                          for p in packages for c in p['commands'] if not query or matches(p, c, query)]))
+        return 0
     if argv[:1] == ['--list'] or argv or not (sys.stdin.isatty() and sys.stdout.isatty()):
         query = ' '.join(a for a in argv if a != '--list') or None
         sys.stdout.write(text(packages, query, color=sys.stdout.isatty() and 'NO_COLOR' not in os.environ,
