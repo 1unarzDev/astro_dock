@@ -1121,7 +1121,8 @@ def main(argv=None):
             return forward(s.robot, str(home), argv,
                            env={'ASTRO_NO_AUTOSTART': '1'} if s.no_autostart else None)
         if verb in HEADER and not (verb == 'test' and args.name == 'list'):
-            print(header(verb, s.robot))
+            # with --json stdout is the JSON alone; the context line goes to stderr
+            print(header(verb, s.robot), file=sys.stderr if getattr(args, 'json', False) else sys.stdout)
         if verb == 'start':
             return remote.start(robot=s._robot)
         if verb == 'on':

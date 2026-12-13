@@ -212,7 +212,7 @@ def text(found, colour=False, only=None):
     out, group = [], None
     width = max((len(n) for n in found), default=0)
     for name, row in found.items():
-        if only and name not in only and row['group'] not in only:
+        if only and not any(name == o or row['group'] == o or name.startswith(o) for o in only):
             continue
         if row['group'] != group:
             group = row['group']
