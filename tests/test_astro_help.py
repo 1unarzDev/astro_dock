@@ -136,14 +136,14 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(astro_help.field_hint(side, focused=True), 'Enter to change')
         self.assertEqual(astro_help.choice_rows([('a', 'one'), ('bb', '')], current='a'),
                          [('a (current)', 'one'), ('bb'.ljust(11), '')])
-        self.assertRegex(astro_help.text([astro_help.parse(astro_help.OWN)]), r'\n  rec fetch \[bags\.\.\.\] ')
+        self.assertRegex(astro_help.text([astro_help.parse(astro_help.OWN)], 'rec fetch'), r'\n  \[?bags\.\.\.')
 
     def test_text_lists_and_details(self):
         packages = [astro_help.parse(astro_help.OWN)]
         overview = astro_help.text(packages)
         self.assertIn('astro · ', overview)
         self.assertNotIn('$ ', overview)
-        detail = astro_help.text(packages, 'apt')
+        detail = astro_help.text(packages, 'apt', more=True)
         self.assertIn('$ astro-ros-install <names>', detail)
         self.assertNotIn('ros_env', detail)
         self.assertIn('No command matches', astro_help.text(packages, 'zzz'))
@@ -303,7 +303,8 @@ class EntryQualityTest(unittest.TestCase):
         package = {'package': 'p', 'summary': '', 'commands': [cmd], 'path': ''}
         self.assertEqual(astro_help.details(cmd)[-1], '    topics.effort and config/x.yaml')
         self.assertNotIn('topics.effort', astro_help.text([package]))
-        self.assertIn('topics.effort', astro_help.text([package], exact=('p', 'x')))
+        self.assertNotIn('topics.effort', astro_help.text([package], exact=('p', 'x')))      # only with --more
+        self.assertIn('topics.effort', astro_help.text([package], exact=('p', 'x'), more=True))
 
     def test_needs_and_conflicts_are_lists_shown_in_details(self):
         cmd = command(name='x', needs=['nav', 'drive+controller'], conflicts=[{'drive': 'it holds the pins'}])
@@ -373,6 +374,113 @@ class HelpWidth(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(astro_help.main(['nomatch']), 1)
         self.assertIn('No command matches', out.getvalue())
+
+
+class PersonFirstTest(unittest.TestCase):
+    """The overview is one line per command with no flags, grouped by the day plan; a page leads with what the
+    command is for and whether it moves the robot, the common options one line each, everything with --more."""
+
+    STAGES = [{'name': 'bring up', 'run': 'astro up', 'then': 'astro status', 'also': ['astro down', 'astro nosuch']},
+              {'name': 'record', 'run': 'astro rec start field --x 1', 'also': ['astro down', 'astro mark']},
+              {'name': 'wrap up', 'run': 'astro rec stop', 'then': 'astro down', 'also': []}]
+
+    def packages(self):
+        return [astro_help.parse(astro_help.OWN)]
+
+    def test_overview_has_no_flags_and_one_line_per_command(self):
+        packages = self.packages()
+        for stages in ([], self.STAGES):
+            with self.subTest(plan=bool(stages)):
+                page = astro_help.text(packages, width=200, stages=stages)
+                self.assertNotIn('[--', page)
+                self.assertNotIn('[bags...]', page)
+                self.assertNotIn('$ ', page)
+                lines = page.splitlines()
+                for command in packages[0]['commands']:
+                    noun = command['name'].rsplit(' ', 1)[0]
+                    if command['level'] != 'core' or stages and f' {noun} …' in page:
+                        continue                         # with a plan, the rest of a noun's entries are one row
+                    row = re.compile(rf'^.*[ ▲] {re.escape(command["name"])}( {{2,}}|$)')
+                    hits = [line for line in lines if row.match(line)]
+                    self.assertGreaterEqual(len(hits), 1, command['name'])
+                    self.assertIn(astro_help.short(command), hits[0])
+                    if not stages:
+                        self.assertEqual(len(hits), 1, command['name'])
+
+    def test_plan_groups_the_overview_in_order(self):
+        commands = self.packages()[0]['commands']
+        self.assertEqual(astro_help.plan_words('astro task --task nav (then more)'), ['task'])
+        self.assertEqual(astro_help.plan_words('astro rec start field --x 1'), ['rec', 'start', 'field'])
+        groups = [(stage['name'], [c['name'] for c in mine])
+                  for stage, mine in astro_help.plan_groups(commands, self.STAGES)]
+        self.assertEqual(groups, [('bring up', ['up', 'status', 'down']), ('record', ['rec start', 'mark']),
+                                  ('wrap up', ['rec stop', 'down'])])    # run/then repeat, an also is named once
+        stage = astro_help.plan_stage_of(commands, self.STAGES)
+        self.assertEqual((stage['down'], stage['rec stop'], stage.get('help')), ('bring up', 'wrap up', None))
+        page = astro_help.text(self.packages(), width=120, stages=self.STAGES)
+        self.assertRegex(page, r'Day plan: bring up → record → wrap up')
+        self.assertRegex(page, r'\n1 bring up +up +start')
+        self.assertIn('\nother · astro\n', page)
+        self.assertLess(page.index('1 bring up'), page.index('2 record'))
+        self.assertLess(page.index('3 wrap up'), page.index('other · astro'))
+
+    def test_short_falls_back_to_the_summarys_first_clause_never_mid_word(self):
+        self.assertEqual(astro_help.short({'short': 'start it', 'summary': 'x'}), 'start it')
+        self.assertEqual(astro_help.clause("Start the robot's software (each part on its computer). Run it first."),
+                         "start the robot's software")
+        self.assertEqual(astro_help.clause('GPS status, e.g. fixed; more'), 'GPS status')
+        self.assertEqual(astro_help.clause('[control] Drive it - by hand'), 'drive it - by hand')
+        long = astro_help.clause('alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima')
+        self.assertTrue(long.endswith('…') and len(long) <= astro_help.SHORT + 1, long)
+        self.assertTrue('alpha bravo charlie delta echo foxtrot golf hotel india juliet'.startswith(long[:-1]))
+
+    def test_common_and_more_options(self):
+        rule = command(name='x', params=[{'name': '--json', 'type': 'bool'}, {'name': '--seed', 'type': 'int'},
+                                         {'name': '--source', 'choices': ['a', 'b'], 'default': 'a'},
+                                         {'name': '--date', 'required': True},
+                                         {'name': '--list', 'type': 'bool', 'more': False},
+                                         {'name': '--speed', 'type': 'float', 'more': True}, {'name': 'file'}])
+        self.assertEqual([p['name'] for p in rule['params'] if p['more']], ['--json', '--seed', '--speed'])
+        package = {'package': 'p', 'summary': '', 'commands': [rule], 'path': ''}
+        page = astro_help.text([package], exact=('p', 'x'), width=100)
+        self.assertRegex(page, r'\n  --source a\|b +')
+        self.assertRegex(page, r'\n  <file> +')
+        self.assertNotIn('--json', page)
+        self.assertIn('3 more options and how it runs: astro help x --more', page)
+        full = astro_help.text([package], exact=('p', 'x'), width=100, more=True)
+        for name in ('--json', '--seed', '--speed', '--source', '$ x'):
+            self.assertIn(name, full)
+
+    def test_one_safety_line_and_a_family_shares_its_options(self):
+        params = [{'name': '--arena', 'type': 'float', 'default': 0.0, 'description': 'How far it may go, e.g. 5.'},
+                  {'name': '--json', 'type': 'bool'}]
+        quick = command(name='go quick', control=True, stop='Ctrl-C', summary='[control] Go a bit.', params=params,
+                        notes='About 1 min.', examples=['go quick'], run='ros2 run p go quick')
+        slow = dict(quick, name='go slow', run='ros2 run p go slow', notes='About 2 min.', examples=[])
+        still = command(name='look', summary='Look around.')
+        package = {'package': 'p', 'summary': '', 'commands': [quick, slow, still], 'path': ''}
+        page = astro_help.text([package], 'go', width=100)
+        self.assertEqual(page.count('Moves the robot'), 1)
+        self.assertIn('▲ Moves the robot. Stop: Ctrl-C.', page)
+        self.assertEqual(page.count('--arena N'), 1)
+        self.assertIn('Options (the same for each)', page)
+        self.assertIn('$ astro go quick', page)                     # an example as a person types it
+        self.assertIn('About 2 min.', page)
+        self.assertNotIn('CONTROL', '\n'.join(astro_help.details(quick)))
+        self.assertIn('Does not move the robot.', astro_help.text([package], 'look'))
+
+    def test_json_keeps_every_field_and_adds_short_stage_and_more(self):
+        import json
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(astro_help, 'discover', return_value=(self.packages(), [])), \
+                mock.patch.object(astro_help, 'plan_stages', return_value=self.STAGES):
+            self.assertEqual(astro_help.main(['--json']), 0)
+        rows = {r['name']: r for r in json.loads(out.getvalue())}
+        for key in ('package', 'run', 'control', 'stop', 'summary', 'short', 'stage', 'level', 'host', 'place',
+                    'interactive', 'params'):
+            self.assertIn(key, rows['up'])
+        self.assertEqual((rows['up']['stage'], rows['help']['stage']), ('bring up', None))
+        self.assertTrue(all('more' in p for r in rows.values() for p in r['params']))
 
 
 if __name__ == '__main__':

@@ -695,8 +695,11 @@ class Verbs(unittest.TestCase):
         from unittest import mock
         with mock.patch('subprocess.call') as call, contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(['hot', 'REPO', '--help']), 0)
+            self.assertEqual(cli.main(['hot', 'REPO', '--help', '--more']), 0)
         call.assert_not_called()
-        self.assertIn('hw.sh hot', out.getvalue())
+        short, full = out.getvalue().split('hot — ', 2)[1:]
+        self.assertIn('astro help hot --more', short)
+        self.assertIn('hw.sh hot', full)
 
     def test_astro_starts_without_numpy(self):
         import subprocess

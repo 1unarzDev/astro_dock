@@ -2,10 +2,14 @@
 """Browse, fill in and run the commands that workspace packages describe in help.yaml (`astro help`).
 
     astro help                 interactive browser (a terminal is required)
-    astro help --list [WORD]   plain text: the core commands, or full details of matching ones (any level)
-    astro help WORD...         the same details, without a terminal check: commands whose package, name or
-                               summary has every WORD as a whole word; exit 1 when none does
+    astro help --list          plain text, one screen: one line per command (no flags), grouped by the
+                               robot's day plan (plan.py; by package without one), ▲ marking what moves it
+    astro help WORD...         the page of the command named WORD... (or of those under it); else of the
+                               commands whose package, name or summary has every WORD as a whole word (exit 1
+                               when none does): purpose, whether it moves the robot, examples, common options
+    astro help WORD... --more  (-v) everything: every option, the command line, where it runs, its stacks
     astro help --all           also the setup-level commands (host setup, overlays, images)
+    astro help --json          every command as data (short, stage and each param's more included)
 
 Plain text wraps to the terminal's width (COLUMNS first; 80 when not a terminal, at least 40).
 
@@ -18,6 +22,8 @@ help.yaml schema (unknown keys are ignored):
       - name: boat_trial check  # display name
         run: ros2 run pkg boat_trial check   # command prefix (default: name)
         summary: one plain sentence: what it does for you and when to use it (no config keys, topics or paths)
+        short: start the robot's software   # optional, at most about 50 characters: the overview's line and the
+                                # page title (default: the summary's first clause)
         level: core             # core (default) | setup: setup commands show only with --all
         control: true           # optional: it moves the robot or drives an actuator; its summary is shown
                                 # after a [control] tag everywhere, so it is never mistaken for a look
@@ -58,6 +64,8 @@ help.yaml schema (unknown keys are ignored):
             list: true          # optional: the details page lists choices_from's choices and their about
                                 # (for a short list that explains the command, such as a launch's parts)
             description: one line   # what the value means in real terms; core entries: at least 8 words
+            more: false         # optional: true shows it only with --more; default: true for --json --here
+                                # --seed --loopback --date --vehicle --robot --list (MORE_FLAGS), never when required
                                 # and, unless a bool or choice, e.g. VALUE
             free: why it is typed   # a str with no choices: why it cannot be picked (issue text, a label);
                                 # with choices_from: pick one, or type a new value (a new name)
@@ -157,6 +165,7 @@ def parse(path, default=''):
             param = dict(param, type=str(param.get('type', 'str')))
             param['name'] = str(param['name'])
             param['form'] = param.get('form') or infer_form(command, param)
+            param['more'] = is_more(param)
             if param['form'] not in FORMS:
                 raise ValueError(f'{command["name"]}: unknown form {param["form"]}')
             params.append(param)
@@ -168,6 +177,7 @@ def parse(path, default=''):
             raise ValueError(f'{command["name"]}: place {place} (host or home)')
         commands.append(dict(command, name=str(command['name']), run=str(command.get('run') or command['name']),
                              level=level, host=str(command.get('host') or ''), place=place,
+                             short=str(command.get('short') or ''),
                              summary=(CONTROL_TAG if command.get('control') else '') + str(command.get('summary', '')),
                              control=bool(command.get('control')), stop=str(command.get('stop') or ''),
                              notes=str(command.get('notes') or ''),
@@ -711,9 +721,6 @@ def details(command, paint=plain, width=None):
     if command['host']:
         out += dim_lines(f'runs on {command["host"]} (forwarded from elsewhere; --here runs it here)', width,
                          '    ', '      ', paint)
-    if command.get('control'):
-        out += dim_lines('CONTROL: it moves the robot or drives an actuator.'
-                         + (f' Stop: {command["stop"]}' if command.get('stop') else ''), width, '    ', '      ', paint)
     note = stacks_note(command, commands=True)
     for part in note.split('\n') if note else []:
         lead = '    ' + ' ' * (len(part) - len(part.lstrip()))
@@ -807,25 +814,354 @@ def found(packages, word=None, exact=None, levels=('core',)):
     return out
 
 
-def text(packages, word=None, color=False, exact=None, levels=('core',), width=None):
-    """Every command of LEVELS with its summary, or full details of the commands matching WORD (any level; or,
-    with EXACT, the commands of that package whose name is exact or starts with it); within WIDTH columns."""
+MORE_FLAGS = ('--json', '--here', '--seed', '--loopback', '--date', '--vehicle', '--robot', '--list')
+SHORT = 50           # a one-line purpose (help.yaml short:) is at most about this long
+MOVES = '▲'          # marks a command that moves the robot (help.yaml control:)
+ROBOT = None         # the robot profile, set by astro: its day plan (plan.py) groups the overview
+
+
+def is_more(param):
+    """True when PARAM is shown only with --more: help.yaml `more:` when set, else a flag of MORE_FLAGS (for
+    scripts and agents); a required param never is."""
+    if is_required(param):
+        return False
+    if 'more' in param and param['more'] is not None:
+        return str(param['more']).lower() in TRUE
+    return param['name'] in MORE_FLAGS
+
+
+def clause(text, most=SHORT):
+    """The first clause of TEXT, at most MOST long, cut at a sentence or clause end, else at a word (with …);
+    no trailing full stop; the first letter lowered unless the word is an acronym."""
+    text = ' '.join(str(text).split())
+    if text.startswith(CONTROL_TAG):
+        text = text[len(CONTROL_TAG):]
+    text = re.split(r',? \(?(?:e\.g|i\.e)\.', text)[0]          # an example is never the purpose
+    found = re.search(r'\.(\s|$)', text)
+    if found:
+        text = text[:found.start()]
+    if len(text) > most:
+        cuts = [m.start() for m in re.finditer(r'; |: | - | — |, | \(', text) if 12 <= m.start() <= most]
+        if cuts:
+            text = text[:cuts[0]]
+    if len(text) > most:
+        text = text[:text.rfind(' ', 0, most)].rstrip(',;:-') + '…'
+    text = text.rstrip('.').strip()
+    if len(text) > 1 and text[0].isupper() and not text.split()[0][1:2].isupper():
+        text = text[0].lower() + text[1:]
+    return text
+
+
+def short(command):
+    """COMMAND's one-line purpose: its help.yaml short:, else the first clause of its summary."""
+    return command.get('short') or clause(command.get('summary', ''))
+
+
+def plan_words(line):
+    """The command words of a plan line: 'astro rec start field --x 1' -> ['rec', 'start', 'field']."""
+    words = str(line or '').split()
+    words = words[1:] if words[:1] == ['astro'] else words
+    out = []
+    for word in words:
+        if word.startswith(('-', '(')) or not re.fullmatch(r'[\w.:/+-]+', word):
+            break
+        out.append(word)
+    return out
+
+
+def entry_for(commands, words):
+    """The command among COMMANDS whose name is the longest prefix of WORDS, or None."""
+    best = None
+    for command in commands:
+        name = command['name'].split()
+        if words[:len(name)] == name and (best is None or len(name) > len(best['name'].split())):
+            best = command
+    return best
+
+
+def plan_groups(commands, stages):
+    """[(stage, [commands])]: each stage of the day plan with the entries its run, then and also lines name
+    (by longest name prefix): its run and then entries always, an also entry only where first named."""
+    out, seen = [], set()
+    for stage in stages:
+        mine = []
+        lines = [(stage.get('run'), True), (stage.get('then'), True)] + [(a, False) for a in stage.get('also') or []]
+        for line, own in lines:
+            command = entry_for(commands, plan_words(line)) if line else None
+            if command is None or command in mine or (not own and id(command) in seen):
+                continue
+            mine.append(command)
+            seen.add(id(command))
+        out.append((stage, mine))
+    return out
+
+
+def plan_stage_of(commands, stages):
+    """{command name: the name of the first plan stage naming it}."""
+    out = {}
+    for stage, mine in plan_groups(commands, stages):
+        for command in mine:
+            out.setdefault(command['name'], stage.get('name'))
+    return out
+
+
+def plan_stages():
+    """The robot's day plan (plan.py; ROBOT set by astro), or [] (no robot, no plan, or help.py run alone)."""
+    if ROBOT is None or not __package__:
+        return []
+    try:
+        return importlib.import_module(f'{__package__}.plan').load(ROBOT)
+    except Exception:                    # an advisory grouping: help works without it
+        return []
+
+
+def painter(color):
     def paint(code, s):
         return f'\033[{code}m{s}\033[0m' if color and s else s
+    return paint
+
+
+def folded(commands, least=2, keep=''):
+    """COMMANDS with the entries under one noun (LEAST or more sharing all but their last word; not the noun
+    KEEP, a package's own name) as one row: a pseudo entry named 'NOUN …' whose purpose lists their last
+    words (astro help NOUN shows them)."""
+    parents = {}
+    for command in commands:
+        parents.setdefault(' '.join(command['name'].split()[:-1]), []).append(command)
+    out, done = [], set()
+    for command in commands:
+        parent = ' '.join(command['name'].split()[:-1])
+        kids = parents.get(parent, [])
+        if not parent or parent == keep or len(kids) < least:
+            out.append(command)
+        elif parent not in done:
+            done.add(parent)
+            out.append({'name': f'{parent} …', 'short': ' · '.join(c['name'].split()[-1] for c in kids),
+                        'control': any(c['control'] for c in kids), 'level': 'core'})
+    return out
+
+
+def overview(packages, stages=(), color=False, levels=('core',), width=None):
+    """One screen: the day plan's stages in order, each with its commands one line each (name and purpose, no
+    flags, ▲ when it moves the robot), then the other commands by package; within WIDTH columns."""
+    paint, width = painter(color), width or text_width()
+    every = [c for p in packages for c in p['commands']]
+    groups, shown_ = [], set()        # (label, commands, inline: the label beside the first row)
+    for n, (stage, mine) in enumerate(plan_groups(every, stages), 1):
+        groups.append((f'{n:>{len(str(len(stages)))}} {stage.get("name", "")}', mine, True))
+        shown_.update(id(c) for c in mine)
+    for package, commands in found(packages, levels=levels):
+        rest = [c for c in commands if id(c) not in shown_]
+        rest = folded(rest, keep=package['package']) if stages else rest     # the plan says what matters most
+        if rest:
+            groups.append(((('other · ' if stages else '') + package['package']), rest, False))
+    if not groups:
+        return 'No commands.\n'
+    moves = any(c['control'] for _, cs, _ in groups for c in cs)
+    own = next((p for p in packages if p['package'] == 'astro'), packages[0])
+    title = f'{own["package"]} · {clause(own["summary"])}'
+    legend = f'{MOVES} moves the robot' if moves else ''
+    gap = width - len(title) - len(legend)
+    out = [paint('1;36', title) + (' ' * gap + paint('33', legend) if gap >= 2 and legend else '')]
+    if legend and gap < 2:
+        out.append(paint('33', legend))
+    if stages:
+        names = ' → '.join(str(s.get('name', '')) for s in stages)
+        out += [paint('2', line) for line in wrap(f'Day plan: {names}  (astro status plan shows where you are)',
+                                                    width, '', '  ')]
+    out.append('')
+    label_w = max([len(label) for label, _, inline in groups if inline] or [0])
+    name_w = min(max(len(c['name']) for _, cs, _ in groups for c in cs), 18)
+    stacked = width - (label_w + 2 + 2 + name_w + 2) < 24          # too narrow: each label on its own line
+    left = 2 if stacked or not label_w else label_w + 2
+    at = left + 2 + name_w + 2
+    for label, commands, inline in groups:
+        if stacked or not inline:
+            out += [''] * bool(out[-1]) + [paint('1;36', label)]
+        for i, command in enumerate(commands):
+            head = f'{label:<{label_w}}' if inline and not stacked and i == 0 else ' ' * (left - 2)
+            head = paint('1;36', head) if head.strip() else head
+            mark = paint('33', MOVES) if command['control'] else ' '
+            prefix = head + '  '
+            name = command['name']
+            lines = wrap(short(command), width - at) or ['']
+            if len(name) > name_w:                 # a long name: its purpose on the next line
+                out.append(f'{prefix}{mark} {paint("1", name)}')
+                out += [' ' * at + line for line in lines]
+                continue
+            out.append(f'{prefix}{mark} {paint("1", name)}{" " * (name_w - len(name))}  {lines[0]}'.rstrip())
+            out += [' ' * at + line for line in lines[1:]]
+    if out[-1]:
+        out.append('')
+    tail = 'astro help COMMAND for its options'
+    if levels == ('core',):
+        hidden = sum(c['level'] != 'core' for c in every)
+        if hidden:
+            tail += f' · astro help --all for {hidden} setup commands'
+    out += [paint('2', line) for line in wrap(tail, width)]
+    return '\n'.join(out).rstrip() + '\n'
+
+
+def word_of(param):
+    """A param as typed, with what it takes: --source auto|local|ntrip, --seconds N, <file>, [port], --watch."""
+    name, choices = param['name'], [str(c) for c in param.get('choices') or []]
+    if param['type'] == 'bool' and param['form'] == 'launch':
+        choices = ['true', 'false']
+    if choices and len(choices) <= 5:
+        value = '|'.join(choices)
+    elif param['form'] == 'positional':
+        value = name
+    elif param['type'] in ('int', 'float'):
+        value = 'N'
+    else:
+        value = 'PATH' if param['type'] == 'path' else name.lstrip('-').upper()
+    if param['form'] == 'switch':
+        return name
+    if param['form'] == 'option':
+        return f'{name} {value}'
+    if param['form'] == 'launch':
+        return f'{name}:={value}'
+    word = value + ('...' if param['type'] == 'list' else '')
+    return f'<{word}>' if is_required(param) and not choices else word
+
+
+def param_line(param, most=44):
+    """What a param is for, in a few words (at most MOST), with its default: where corrections come from (auto)."""
+    about = param.get('short') or clause(param.get('description', ''), most)
+    if is_required(param):
+        about += ' (required)'
+    elif 'default' in param and param['form'] != 'switch' and shown(param['default'], param) not in ('', 'false'):
+        about += f' ({shown(param["default"], param)})'
+    return about
+
+
+def safety_lines(command, paint=plain, width=80):
+    """The safety line (of COMMAND, or the line itself) wrapped and painted: a warning colour when it moves."""
+    line = command if isinstance(command, str) else safety(command)
+    return [paint('33' if line.startswith(MOVES) else '2', part) for part in wrap(line, width, '  ', '    ')]
+
+
+def safety(command):
+    """One line: whether COMMAND moves the robot and how to stop it."""
+    if not command['control']:
+        return 'Does not move the robot.'
+    if not command['stop']:
+        return f'{MOVES} Moves the robot or drives an actuator.'
+    return f'{MOVES} Moves the robot. Stop: {command["stop"].rstrip(".")}.'
+
+
+def example_line(command, example):
+    """An example as a person types it: `astro NAME ...` for one written as its plumbing (ros2, a script)."""
+    example = str(example)
+    run, name = command['run'], command['name']
+    if run != name and not run.startswith('astro ') and (example == run or example.startswith(run + ' ')):
+        return f'astro {name}{example[len(run):]}'
+    if not example.startswith(('astro ', run)) and (example == name or example.startswith(name + ' ')) \
+            and run != name:
+        return f'astro {example}'
+    return example
+
+
+def same_options(a, b):
+    key = lambda c: [(p['name'], p['type'], str(p.get('default')), str(p.get('choices')), p.get('description'))
+                     for p in c['params']]
+    return bool(a['params']) and key(a) == key(b) and a['name'].split()[:-1] == b['name'].split()[:-1]
+
+
+def families(commands):
+    """COMMANDS in runs that share a noun and identical options (hydroid run quick / standard), in order."""
+    out = []
+    for command in commands:
+        if out and same_options(out[-1][-1], command):
+            out[-1].append(command)
+        else:
+            out.append([command])
+    return out
+
+
+def page(members, paint=plain, width=None, more=False):
+    """The page of one command, or of a family sharing its options: title (name — purpose), the one safety
+    line, its notes, up to three examples, the common options one line each and a hint to --more; with MORE
+    everything (every option, the command line, where it runs, its stacks, the technical details)."""
     width = width or text_width()
     out = []
-    for package, commands in found(packages, word, exact, levels):
-        title = package['package']
-        lines = wrap(f'{title} \u00b7 {package["summary"]}', width, '', '  ')
-        out += [paint('1;36', lines[0][:len(title)]) + paint('2', lines[0][len(title):])]
-        out += [paint('2', line) for line in lines[1:]]
-        if word or exact:
-            for command in commands:
-                out += columns([(command['name'], synopsis(command), command['summary'])], width, paint)
-                out += details(command, paint, width) + ['']
-        else:
-            out += columns([(c['name'], synopsis(c), c['summary']) for c in commands], width, paint)
+    for command in members:
+        title = wrap(f'{command["name"]} — {short(command)}', width, '', '    ')
+        title[0] = paint('1', command['name']) + title[0][len(command['name']):]
+        out += title
+        summary = clause(command['summary'], 10 ** 6)
+        if summary.lower() != short(command).lower():         # the summary says more than the title
+            out += wrap(command['summary'][len(CONTROL_TAG) if command['control'] else 0:], width, '  ')
+        if len(members) > 1 and not more:
+            out += wrap(command['notes'], width, '  ')
+        elif len(members) == 1:
+            out[len(title):len(title)] = safety_lines(command, paint, width)
+    said = []
+    for command in members:
+        if safety(command) not in said:
+            said.append(safety(command))
+    if len(members) > 1:
+        out += [part for line in said for part in safety_lines(line, paint, width)]
+    if more:
+        for command in members:
+            if len(members) > 1:
+                out += ['', paint('1', command['name'])]
+            out += details(command, paint, width)
+        return out
+    first = members[0]
+    if len(members) == 1:
+        out += wrap(first['notes'], width, '  ')
+    examples = [example_line(c, e) for c in members for e in c['examples']][:3]
+    if examples:
         out.append('')
+        out += [paint('2', line) for e in examples for line in wrap(f'$ {e}', width, '  ', '      ')]
+    common = [p for p in first['params'] if not p['more']]
+    if common:
+        out += ['', 'Options' + (' (the same for each)' if len(members) > 1 else '')]
+        words_ = [word_of(p) for p in common]
+        col = min(max(map(len, words_)), 30)
+        for param, word in zip(common, words_):
+            about = param_line(param, min(max(width - col - 4 - 10, 30), 60))
+            if len(word) > col:
+                out.append('  ' + paint('1', word))
+                out += [paint('2', s) for s in wrap(about, width, ' ' * (col + 4))]
+            else:
+                lines = wrap(about, width - col - 4) or ['']
+                out.append(f'  {paint("1", word)}{" " * (col - len(word))}  {paint("2", lines[0])}'.rstrip())
+                out += [' ' * (col + 4) + paint('2', s) for s in lines[1:]]
+    hidden = len(first['params']) - len(common)
+    name = ' '.join(os.path.commonprefix([c['name'].split() for c in members])) or first['name']
+    hint = (f'{hidden} more option{"s" * (hidden != 1)} and how it runs' if hidden else 'How it runs') + \
+        f': astro help {name} --more'
+    out += [''] + [paint('2', s) for s in wrap(hint, width)]
+    return out
+
+
+def named(packages, word, levels=LEVELS):
+    """[(package, commands)] whose name is WORD or starts with WORD and a space (a noun's entries)."""
+    out = []
+    for package in packages:
+        commands = [c for c in package['commands'] if c['level'] in levels
+                    and (c['name'] == word or c['name'].startswith(word + ' '))]
+        if commands:
+            out.append((package, [c for c, _, _ in tree(commands) if c]))
+    return out
+
+
+def text(packages, word=None, color=False, exact=None, levels=('core',), width=None, more=False, stages=None):
+    """With no WORD or EXACT: the overview (one line per command, grouped by the day plan STAGES, default the
+    robot's). Else the page of each command named WORD (or under it), else of those whose words have every
+    WORD (any level); with EXACT (package, name) that package's command and those under it. MORE: every
+    detail. Within WIDTH columns."""
+    paint, width = painter(color), width or text_width()
+    if not word and not exact:
+        return overview(packages, plan_stages() if stages is None else stages, color, levels, width)
+    hits = found(packages, exact=exact) if exact else (named(packages, ' '.join(str(word).split()))
+                                                       or found(packages, word))
+    out = []
+    for package, commands in hits:
+        for members in families(commands):
+            out += page(members, paint, width, more) + ['']
     if not out:
         return f'No command matches {word or exact[1]!r}.\n'
     return '\n'.join(out).rstrip() + '\n'
@@ -1444,28 +1780,27 @@ def main(argv=None):
     for error in errors:
         print(error, file=sys.stderr)
     levels = LEVELS if '--all' in argv else ('core',)
-    argv = [a for a in argv if a != '--all']
+    more = any(a in ('--more', '-v') for a in argv)
+    argv = [a for a in argv if a not in ('--all', '--more', '-v')]
     if '--json' in argv:              # every command (or those matching the words), for scripts and agents
         import json
         query = ' '.join(a for a in argv if not a.startswith('-'))
+        stage = plan_stage_of([c for p in packages for c in p['commands']], plan_stages())
         print(json.dumps([{'package': p['package'], 'name': c['name'], 'run': c['run'], 'control': c['control'],
-                           'stop': c['stop'], 'summary': c['summary'], 'level': c['level'], 'host': c['host'],
+                           'stop': c['stop'], 'summary': c['summary'], 'short': short(c),
+                           'stage': stage.get(c['name']), 'level': c['level'], 'host': c['host'],
                            'place': c['place'], 'interactive': c['interactive'],
                            'params': [{k: v for k, v in q.items() if k in ('name', 'type', 'default', 'choices',
-                                                                          'required', 'description')}
+                                                                          'required', 'description', 'more')}
                                       for q in c['params']]}
                           for p in packages for c in p['commands'] if not query or matches(p, c, query)]))
         return 0
-    if argv[:1] == ['--list'] or argv or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if argv[:1] == ['--list'] or argv or more or not (sys.stdin.isatty() and sys.stdout.isatty()):
         query = ' '.join(a for a in argv if a != '--list') or None
         sys.stdout.write(text(packages, query, color=sys.stdout.isatty() and 'NO_COLOR' not in os.environ,
-                              levels=levels))
-        if query and not found(packages, query):
+                              levels=levels, more=more))
+        if query and not (named(packages, ' '.join(query.split())) or found(packages, query)):
             return 1
-        if levels == ('core',) and not query:
-            hidden = sum(c['level'] != 'core' for p in packages for c in p['commands'])
-            if hidden:
-                print('\n'.join(wrap(f'(+{hidden} setup commands: astro help --all)', text_width())))
         return 0
     locale.setlocale(locale.LC_ALL, '')
     os.environ.setdefault('ESCDELAY', '25')

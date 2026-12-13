@@ -7,6 +7,7 @@ package: astro
 summary: Run the robot day to day - start and stop it, test it, record, log and keep notes.
 commands:
   - name: help
+    short: look up any command and its options
     run: astro help
     place: host
     summary: Look up any command, fill in its options and run it from one screen; use it whenever you forget how something works.
@@ -36,6 +37,7 @@ commands:
       - astro help rec
 
   - name: start
+    short: open a terminal in the dev container
     run: astro start
     place: host
     summary: Open a terminal in this computer's development container, starting it first when it is down. Run it from your own terminal.
@@ -53,6 +55,7 @@ commands:
       - astro start
 
   - name: "on"
+    short: open a terminal on a robot computer
     run: astro on
     place: host
     summary: Open a terminal on one of the robot's computers (or run one command there), from wherever you are.
@@ -67,6 +70,7 @@ commands:
       - astro on sim astro test list
 
   - name: use
+    short: work on another robot (e.g. the sim)
     run: astro use
     summary: Open a terminal here that works on another robot, such as the simulator, while this one stays as it is.
     notes: The prompt starts with [ROBOT:DOMAIN]; every astro and ros2 command in it reaches that robot only. Type exit to go back.
@@ -81,6 +85,7 @@ commands:
       - astro use sim
 
   - name: env
+    short: print a robot's settings as exports
     run: astro env
     place: host
     summary: Print the settings a robot's terminal gets, as export lines a script or shell can load.
@@ -93,6 +98,7 @@ commands:
       - astro env sim
 
   - name: up
+    short: start the robot's software
     run: astro up
     place: host
     summary: Start the robot's software (each part on the computer it belongs to) and wait until it's running. Run this first after power-on.
@@ -114,6 +120,7 @@ commands:
       - astro up navigation
 
   - name: down
+    short: stop the robot's software
     run: astro down
     place: host
     summary: Stop the robot's software, all of it or only the parts you name, cleanly and in the right order.
@@ -127,6 +134,7 @@ commands:
       - astro down drive
 
   - name: logs
+    short: show what one part has been printing
     run: astro logs
     place: host
     summary: Show what one part of the robot's software has been printing, to see why it failed or what it is doing.
@@ -140,6 +148,7 @@ commands:
       - astro logs drive -f
 
   - name: status
+    short: "is it ready? (--watch keeps it open)"
     run: astro status
     place: home
     summary: One page that tells you whether the robot is ready - which parts are running, each sensor and subsystem (ok, warn, fail or off, and why), the task it is doing, any recording, and the next test.
@@ -155,6 +164,7 @@ commands:
       - {name: only, type: list, required: false, description: 'Show only these subsystems or groups, e.g. heading gps, or sensors.', free: subsystem or group names from the status file}
 
   - name: rec start
+    short: start recording the robot's data
     run: astro rec start
     place: home
     summary: Start recording the robot's data (sensors, commands, position) so you can replay or study a run later.
@@ -171,6 +181,7 @@ commands:
       - astro rec start lean lake
 
   - name: rec stop
+    short: stop the recording, cleanly
     run: astro rec stop
     place: home
     summary: Stop the recording you started, closing the file cleanly so nothing is lost.
@@ -178,6 +189,7 @@ commands:
     details: Sends SIGINT to the recorder. Outside ROS it runs on the profile's astro.home host; --here runs it here.
 
   - name: rec ls
+    short: list today's recordings
     run: astro rec ls
     place: home
     summary: List today's recordings with when each started and stopped, and the notes you logged during each.
@@ -185,6 +197,7 @@ commands:
     details: Outside ROS it runs on the profile's astro.home host; --here runs it here.
 
   - name: rec sync
+    short: copy new recordings here as they come
     run: astro rec sync
     place: host
     summary: Keep copying the robot's new bags, images and results to this laptop in the background while it records, so nothing waits for the end of the day. Leave it running in a terminal.
@@ -200,6 +213,7 @@ commands:
       - astro rec sync
       - astro rec sync --bwlimit 3000
   - name: rec fetch
+    short: copy recordings to this laptop
     run: astro rec fetch
     place: host
     summary: Find bags on every computer of the robot and copy the ones you pick to a laptop. With no arguments it searches and lets you pick.
@@ -230,6 +244,7 @@ commands:
       - astro rec fetch --to station 2026-11-24/101500-lake
 
   - name: mark
+    short: note what just happened in the log
     run: astro mark
     place: home
     summary: Write a quick note about what just happened ("wind picked up") into today's log and the recording, stamped with the time.
@@ -245,6 +260,7 @@ commands:
       - astro mark wind picked up from north
 
   - name: log
+    short: read today's log
     run: astro log
     place: home
     summary: Read today's log - your notes, recordings, tests and changes - to see what happened and when.
@@ -254,6 +270,7 @@ commands:
       - {name: -n, type: int, description: 'Show only the last few lines of the log, e.g. 20.'}
 
   - name: test
+    short: run a guided test of how it moves
     control: true
     stop: Ctrl-C = neutral
     run: astro test
@@ -277,6 +294,7 @@ commands:
       - astro test still
 
   - name: apply
+    short: put a result into the robot's settings
     run: astro apply
     place: home
     summary: Save a test's result into the robot's settings and use it right away; a backup is kept so astro undo can take it back.
@@ -287,6 +305,7 @@ commands:
       - {name: result, choices_from: 'astro _choices apply', description: 'The test whose latest result to save, or a result file, e.g. couple-surge; leave empty to pick.'}
 
   - name: undo
+    short: take back one of today's applies
     run: astro undo
     place: home
     summary: "Undo one of today's applies: pick which change to reverse, see exactly what goes back, and the live boat is updated too."
@@ -305,6 +324,7 @@ commands:
       - astro undo --list
 
   - name: bundle
+    short: pack today's settings, results and log
     run: astro bundle
     place: home
     summary: Pack today's settings, results and log into one file, to share or to replay the day in the simulator.
@@ -315,6 +335,7 @@ commands:
       - {name: --bags, type: bool, description: 'Also include today''s recordings in the file (it gets large).'}
 
   - name: sim up
+    short: start the simulator
     run: astro sim up
     place: host
     level: core
@@ -327,6 +348,7 @@ commands:
       - astro sim up --headless
 
   - name: sim down
+    short: stop the simulator
     run: astro sim down
     place: host
     level: core
@@ -336,6 +358,7 @@ commands:
       - {name: args, type: list, required: false, description: 'Extra options for the simulator, passed on as they are, e.g. --force (sim down --help lists them).'}
 
   - name: sim status
+    short: what is running in the simulator
     run: astro sim status
     place: host
     level: core
@@ -345,6 +368,7 @@ commands:
       - {name: args, type: list, required: false, description: 'Extra options for the simulator, passed on as they are, e.g. --json (sim status --help lists them).'}
 
   - name: sim check
+    short: "is the simulator ready?"
     run: astro sim check
     place: host
     level: core
@@ -356,6 +380,7 @@ commands:
       - astro sim check --wait 120
 
   - name: sim restart
+    short: restart one part of the simulator
     run: astro sim restart
     place: host
     level: core
@@ -377,6 +402,7 @@ commands:
       - {name: args, type: list, required: false, description: 'Extra options for the simulator, passed on as they are, e.g. -f (sim logs --help lists them).'}
 
   - name: check
+    short: walk through the team's checklist
     run: astro check
     place: host
     summary: Walk through your team's checklist for the day (before launch, after a run) item by item; some items check themselves.
@@ -394,6 +420,7 @@ commands:
       - astro check lake
 
   - name: issue
+    short: report a problem to the team
     run: astro issue
     place: host
     summary: Report a problem you just saw to the team's issue list, with the time, the robot and the latest log lines attached.
@@ -407,6 +434,7 @@ commands:
       - astro issue "remote ignored after restart" --label safety
 
   - name: sync
+    short: save today's log to the team's notes
     run: astro sync
     place: host
     summary: Save today's log, results and recording list to the team's shared notes and send any queued issues and notes. Run it at the end of the day.
@@ -420,6 +448,7 @@ commands:
       - astro sync
 
   - name: docs
+    short: where to read up
     run: astro docs
     place: host
     summary: Show where to read up - today's plan, checklists, handoff notes, issues, today's log and recordings, and each project's documentation with links.
@@ -429,6 +458,7 @@ commands:
       - astro docs
 
   - name: show
+    short: summarize a day's session
     run: astro show
     place: host
     summary: Summarize a day's session - its plan, which checks passed, how many tests, results and notes, and the open issues.
@@ -441,6 +471,7 @@ commands:
       - astro show 2026-11-24
 
   - name: clock
+    short: check the computers' clocks agree
     run: astro clock
     place: host
     summary: Check that the robot's computers agree on the time with this one (recordings and logs line up only if they do); --fix corrects them.
@@ -456,6 +487,7 @@ commands:
       - astro clock --fix
 
   - name: update
+    short: get the latest code and settings
     run: astro update
     place: host
     summary: Get the latest code and robot settings onto this computer, rebuild what changed, and update the team's tools.
@@ -554,6 +586,7 @@ commands:
 
   # hw.sh verbs (machine, network and deploy): astro VERB runs $ROS_WS/hw.sh VERB; hw.sh stays usable directly.
   - name: profile
+    short: which robot and computer this is
     run: $ROS_WS/hw.sh whoami
     place: host
     summary: Show which robot and which computer astro thinks this is, and how it decided.
@@ -562,6 +595,7 @@ commands:
       - {name: --root, type: bool, description: 'Print only the folder the robot settings come from.'}
       - {name: --registry, type: bool, description: 'Print only the file listing the robot''s computers.'}
   - name: profile env
+    short: the robot's network settings
     run: $ROS_WS/hw.sh env
     place: host
     summary: Show the robot's network settings, or one of them such as a computer's address.
@@ -569,6 +603,7 @@ commands:
     params:
       - {name: key, required: false, description: 'One network setting or computer address to print, e.g. ROUTER_IP.', free: keys come from the profile env file}
   - name: profile show
+    short: all of a robot's settings
     run: $ROS_WS/hw.sh profile show
     place: host
     summary: Show all of a robot's settings as astro sees them, without passwords.
@@ -576,6 +611,7 @@ commands:
     params:
       - {name: name, default: auto, description: 'Which robot''s settings to show, e.g. sim; auto is this computer''s robot.', free: profile names come from the profile set}
   - name: profile sync
+    short: get the team's latest robot settings
     run: $ROS_WS/hw.sh profile sync
     place: host
     summary: Get your team's latest robot settings; run it when astro warns the settings are out of date. Freezing them at one version is possible too.
@@ -598,11 +634,13 @@ commands:
       - astro profile sync https://github.com/TEAM/profiles.git
       - astro profile sync https://github.com/TEAM/profiles.git 1a2b3c4
   - name: profile secrets
+    short: check passwords and keys are filled in
     run: $ROS_WS/hw.sh secrets check
     place: host
     summary: Check that the passwords and keys the robot needs are filled in; it names what is missing and never shows a value.
     details: Reads ~/.config/astro/secrets.env.
   - name: hot
+    short: put your current code on the robot
     run: $ROS_WS/hw.sh hot
     place: host
     summary: "Put your current code on the robot: sends the projects you pick (even uncommitted changes) to the robot's computers, through the operator laptop if needed, and rebuilds them. Works with no internet on the robot."
@@ -623,6 +661,7 @@ commands:
       - astro hot --dry-run --all
       - astro hot astro_dock profiles
   - name: snapshot
+    short: save each robot computer as it is now
     run: astro snapshot
     place: host
     summary: Save each robot computer exactly as it is now (code, builds, settings, services, container image) on its own disk, so astro restore can put it back in one step. Take one before putting new code on the robot.
@@ -642,6 +681,7 @@ commands:
       - astro snapshot old-code
       - astro snapshot --list
   - name: restore
+    short: put the robot computers back to a snapshot
     run: astro restore
     place: host
     summary: Put the robot computers back to a snapshot - code, builds, settings and services - and restart their containers. It snapshots the current state first, so a restore can be undone too.
@@ -683,6 +723,7 @@ commands:
     params:
       - {name: path, description: The folder of that copy (a git worktree).}
   - name: build
+    short: build the workspace code
     run: $ROS_WS/hw.sh build
     place: host
     summary: Build the workspace code so your changes take effect; it starts from scratch on its own when it has to.
@@ -696,6 +737,7 @@ commands:
       - {name: --pull, type: bool, description: Download it when a newer one is available.}
       - {name: --local, type: bool, description: Show the local image built on top of it.}
   - name: device status
+    short: how one piece of hardware is set up
     run: $ROS_WS/hw.sh device status
     place: host
     summary: See how one piece of robot hardware (radio, router, computers) is set up right now, without changing it.
@@ -736,6 +778,7 @@ commands:
       - astro device apply radio
 
   - name: device verify
+    short: check one piece of hardware's setup
     run: $ROS_WS/hw.sh device verify
     place: host
     summary: Check that one piece of hardware is set up the way the robot's settings say; it lists anything that differs.
