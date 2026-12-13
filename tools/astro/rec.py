@@ -1,4 +1,5 @@
-"""`astro rec start [preset] [label] | stop | ls`: ros2 bag record (mcap, 300 s splits) into
+"""`astro rec start [preset] [label] | stop | ls`: ros2 bag record (mcap, zstd chunks, 60 s splits: the bags
+file's record: section) into
 <data>/<date>/bags/<HHMMSS>[-label]/, its pid in <data>/<date>/.rec.pid; ls shows each bag's span and the
 log lines inside it. `rec fetch` (finding and copying bags between the computers) is fetch.py."""
 import datetime
@@ -19,6 +20,48 @@ def presets(robot):
     if not isinstance(data, dict) or not data:
         raise config.Error(f'{robot.path("bags")}: expected presets, NAME: [topics] or NAME: all')
     return data
+
+
+def settings(robot):
+    """The bags file's record: section with defaults: split_s (one file per this many s, so finished pieces
+    can be copied while recording goes on) and storage_preset (mcap chunk compression)."""
+    data = config.load_yaml(robot.path('bags')) or {}
+    out = {'split_s': 60, 'storage_preset': 'zstd_fast'}
+    out.update((data.get('record') or {}) if isinstance(data, dict) else {})
+    return out
+
+
+def parts(table, name):
+    """[(preset, topics, host or None)] a preset records: NAME: [topics] | all, NAME: {topics, host}, or
+    NAME: {with: [preset, ...]} (several presets at once, each on its own host)."""
+    value = table[name]
+    if isinstance(value, dict) and 'with' in value:
+        return [p for sub in value['with'] for p in parts(table, sub)]
+    if isinstance(value, dict):
+        return [(name, value.get('topics', 'all'), value.get('host'))]
+    return [(name, value, None)]
+
+
+def remote_file(root):
+    return log.day_dir(root) / '.rec.remote'
+
+
+def elsewhere(robot, host):
+    """(name, spec) of HOST when it is another computer than this one, else None (record here)."""
+    if not host or os.environ.get('ASTRO_REC_LOCAL') == '1':
+        return None
+    from . import remote
+    name, spec = remote.place(robot, host)
+    return None if remote.is_here(name, spec) else (name, spec)
+
+
+def on_host(robot, name, spec, words):
+    """Run `astro rec WORDS` in NAME's dev container, recording there; returns (code, output)."""
+    from . import remote
+    import shlex
+    argv, env = remote.words(robot, name, spec, 'ASTRO_REC_LOCAL=1 astro rec ' + shlex.join(words + ['--here']))
+    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    return done.returncode, (done.stdout + done.stderr).strip()
 
 
 def pid_file(root):
@@ -43,20 +86,40 @@ def start(robot, words, wait=True):
     table = presets(robot)
     preset = words[0] if words and words[0] in table else next(iter(table))
     label = '-'.join(words[1:] if words and words[0] in table else words)
-    topics = table[preset]
+    chosen = parts(table, preset)
+    local = [p for p in chosen if not elsewhere(robot, p[2])]
+    for sub, _, host in chosen:
+        away = elsewhere(robot, host)
+        if away:
+            code, said = on_host(robot, *away, ['start', sub] + ([label] if label else []))
+            print(f'{away[0]}: {said.splitlines()[-1] if said else ""}' if code == 0
+                  else f'{away[0]}: rec start {sub} failed ({said.splitlines()[-1] if said else code})', flush=True)
+            if code == 0:
+                with open(remote_file(root), 'a') as f:
+                    f.write(f'{away[0]} {sub}\n')
+    if not local:
+        return (lambda: None) if not wait else 0
+    if len(local) > 1:                      # several local presets: one recorder of all their topics
+        topics = 'all' if any(t == 'all' for _, t, _ in local) else [x for _, t, _ in local for x in t]
+    else:
+        topics = local[0][1]
+    tag = local[0][0] if local[0][2] else ''
+    record = settings(robot)
     now = datetime.datetime.now()
-    name = f'{now:%H%M%S}' + (f'-{label}' if label else '')
+    name = f'{now:%H%M%S}' + (f'-{label}' if label else '') + (f'-{tag}' if tag else '')
     bags = log.day_dir(root) / 'bags'
     bags.mkdir(parents=True, exist_ok=True)
     out = bags / name
-    command = ['ros2', 'bag', 'record', '-s', 'mcap', '-d', '300', '-o', str(out)]
+    command = ['ros2', 'bag', 'record', '-s', 'mcap', '-d', str(int(record['split_s'])), '-o', str(out)]
+    if record.get('storage_preset') and record['storage_preset'] != 'none':
+        command += ['--storage-preset-profile', str(record['storage_preset'])]
     if topics == 'all':
         command.append('--all-topics')
         exclude = (config.load_yaml(robot.path('bags')) or {}).get('exclude')
         if exclude:
             command += ['--exclude-regex', str(exclude)]
     else:
-        topics = list(topics)
+        topics = list(dict.fromkeys(topics))
         events = robot.astro.get('events')
         if events and events not in topics:
             topics.append(events)
@@ -90,6 +153,15 @@ def start(robot, words, wait=True):
 
 def stop(robot):
     root = robot.data_root()
+    if remote_file(root).exists() and os.environ.get('ASTRO_REC_LOCAL') != '1':
+        from . import remote
+        for line in dict.fromkeys(remote_file(root).read_text().split('\n')):
+            if line.strip():
+                host = line.split()[0]
+                name, spec = remote.place(robot, host)
+                code, said = on_host(robot, name, spec, ['stop'])
+                print(f'{host}: {"stopped" if code == 0 else "rec stop failed: " + said[-200:]}', flush=True)
+        remote_file(root).unlink(missing_ok=True)
     found = running(root)
     if not found:
         print('not recording')
