@@ -30,7 +30,7 @@ ORDER = ('ok', 'warn', 'fail', 'off')
 
 def load(robot):
     """The status file's items ([] when the profile names none)."""
-    section = robot.astro or {}
+    section = getattr(robot, 'astro', None) or {}
     name = section.get('status_file')
     if not name and section.get('stacks_file'):      # by default: status.yaml beside the team's stacks file
         name = str(Path(section['stacks_file']).with_name('status.yaml'))

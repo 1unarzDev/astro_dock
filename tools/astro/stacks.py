@@ -47,6 +47,8 @@ from .probe import DISCOVER_S, READY_S, STATUS_TIMEOUT_S, WINDOW_S   # every pro
 
 PROBE = Path(__file__).with_name('probe.py')
 KEYS = {'host', 'run', 'ready', 'needs', 'default', 'with', 'stop'}
+UP_DISCOVER_S = 2.5   # astro up: how long to look for a copy of a stack running outside astro (status uses DISCOVER_S)
+UP_WINDOW_S = 1.0     # astro up: the ready rate window (enough to say it publishes)
 STOP_S = 30       # how long up waits for a stack's stop line to take its outside copy down
 USING = '{} already running (started outside astro); using it'
 
@@ -205,7 +207,7 @@ if command -v tmux >/dev/null 2>&1; then
 else   # in the foreground: an & job would ignore SIGINT, so down could not stop it cleanly
   setsid -f bash "$s/$n.sh" "$l" "$s/$n.pid" > /dev/null 2>&1 < /dev/null
 fi
-i=0; while [ ! -s "$s/$n.pid" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; sleep 1
+i=0; while [ ! -s "$s/$n.pid" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; sleep 0.3
 if alive "$n"; then echo "astro-stack started $p $t $l"
 else echo "astro-stack exited - - $day/$n.log"; tail -n 5 "$day/$n.log" | sed 's/^/astro-log /'; exit 1; fi
 '''
@@ -346,10 +348,10 @@ def duplicates(pubs):
     return out
 
 
-def outside(robot, stack):
+def outside(robot, stack, settle=UP_DISCOVER_S):
     """(classify(...) or 'unreachable', {topic: [node]}, [name, up|down, pid, epoch, log]) of the stack on
     its host, in one call."""
-    _, lines = run_on(robot, stack, outside_script(stack.name, stack.ready, robot_data(robot), DISCOVER_S),
+    _, lines = run_on(robot, stack, outside_script(stack.name, stack.ready, robot_data(robot), settle),
                       PROBE.read_text())
     row = tagged(lines, 'astro-ps')
     if not row:
@@ -375,7 +377,7 @@ def clean_shm(robot, stack):
         print(f'{host_of(robot, stack)}: removed {n} stale Fast DDS shared-memory file{"" if n == 1 else "s"}')
 
 
-def probe(robot, stack, timeout, window=WINDOW_S):
+def probe(robot, stack, timeout, window=UP_WINDOW_S):
     """{topic: hz, '_dead': bool} measured on the stack's host."""
     if not stack.ready:
         return {}
@@ -408,11 +410,15 @@ def up(robot, root, names, options, force=False):
         """True when STACK is up (or used as it runs outside astro); prints its lines in one block."""
         host = host_of(robot, stack)
         how, tail, out = 'external', [], []
+        t0 = time.monotonic()
+        took = {}
         asked = [o for o in options if o in stack.options]
         if asked and not stack.run:
             with lock:
                 print(f'{stack.name} is started elsewhere (run: null): --with {", ".join(asked)} not applied')
-        if stack.run and not force and outside(robot, stack)[0] == 'external':
+        external = stack.run and not force and outside(robot, stack)[0] == 'external'
+        took['check'] = time.monotonic() - t0
+        if external:
             if not (asked and stack.stop):
                 with lock:
                     print(USING.format(stack.name) + (f'; --with {", ".join(asked)} not applied (it has no stop: '
@@ -440,14 +446,18 @@ def up(robot, root, names, options, force=False):
             clean_shm(robot, stack)
         if stack.run:
             line = command(stack, options)
+            t1 = time.monotonic()
             code, lines = run_on(robot, stack, start_script(stack.name, line, robot_data(robot)))
+            took['start'] = time.monotonic() - t1
             state = (tagged(lines, 'astro-stack') or ['failed'])[-1].split()[0]
             tail = tagged(lines, 'astro-log')
             how = state
         if how in ('failed', 'exited'):
             rates, ok = {}, False
         else:
+            t1 = time.monotonic()
             rates = probe(robot, stack, READY_S)
+            took['ready'] = time.monotonic() - t1
             ok = not rates.get('_dead') and all(rates.get(t) for t in stack.ready)
             if not ok and stack.run:
                 _, lines = run_on(robot, stack, prelude(robot_data(robot))
@@ -455,6 +465,7 @@ def up(robot, root, names, options, force=False):
                                   light=True)
                 tail = tagged(lines, 'astro-log')
         text = rate_text(rates)
+        text += f'  {time.monotonic() - t0:.1f}s [' + ' / '.join(f'{k} {v:.1f}' for k, v in took.items()) + ']'
         if ok:
             note = '  (already running; astro down first to change it)' if how == 'running' else ''
             out.append(f'{stack.name:<{width}}  up      {host}  {text}{note}'.rstrip())

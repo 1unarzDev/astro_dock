@@ -713,7 +713,7 @@ class Verbs(unittest.TestCase):
         named = {re.match(r'astro (\S+)', run).group(1) for run in runs}
         self.assertEqual(named, set(cli.VERBS))
         rec = {run.split()[2] for run in runs if run.startswith('astro rec ')}
-        self.assertEqual(rec, {'start', 'stop', 'ls', 'fetch'})
+        self.assertEqual(rec, {'start', 'stop', 'ls', 'fetch', 'sync'})
 
 
 class Stacks(unittest.TestCase):
@@ -979,7 +979,7 @@ class Stacks(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertNotIn('drive', began)
                 self.assertIn('stopping here: drive need sensors (astro logs sensors)', lines)
-                self.assertIn('camera   up      camera  /points 30Hz', lines)    # the other host's stack still came up
+                self.assertTrue(any(l.startswith('camera   up      camera  /points 30Hz') for l in lines))    # the other host's stack still came up
 
     def test_up_refuses_hosts_whose_clock_is_off_from_the_home_host(self):
         import contextlib
