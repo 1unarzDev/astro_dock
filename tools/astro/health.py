@@ -232,7 +232,7 @@ class Sampler:
                 next_scan = time.monotonic() + 0.5
             self.rclpy.spin_once(self.node, timeout_sec=0.05)
 
-    def settle(self, discover=1.5, cap=7.0, quiet=1.0):
+    def settle(self, discover=2.0, cap=7.0, quiet=2.0):
         """One-shot: discover publishers until the set of topics found stops growing for QUIET s (at least
         DISCOVER s; a busy graph can take several seconds to show every publisher), then one full window;
         at most CAP s in all."""
