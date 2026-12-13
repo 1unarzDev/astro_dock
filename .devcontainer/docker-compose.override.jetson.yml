@@ -8,6 +8,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: all
       EGL_PLATFORM: surfaceless
     volumes:
+      - /etc/localtime:/etc/localtime:ro   # the host's clock zone: log times and day folders match the laptop's
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - /dev:/dev
       - /tmp/argus_socket:/tmp/argus_socket

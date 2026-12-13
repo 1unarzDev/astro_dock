@@ -13,12 +13,17 @@ status.yaml beside astro.stacks_file) names a file
 event topics). `show`: fields to print, dotted paths into the message (or into its JSON with `json: true`);
 `len(PATH)` counts a list. `warn` / `fail`: {path: value or [values]}; a match sets that state with the
 path as the reason. `stale_s`: a latched or slow topic older than this warns.
+`format`: how the row reads, e.g. '{task} {status} · {phase} · {elapsed|mmss}': `{PATH}` or `{PATH|FILTER}`
+with FILTER mmss, deg, r0/r1/r2 (decimals) or map:A=x,B=y (by the value's text); a ' · ' part whose every
+value is missing is left out. Without it the row lists its `show` fields. `sim: false`: a sensor the
+simulator does not have; off there reads 'not in the sim' and counts for nothing.
 
 One Sampler (one ROS node) serves a one-shot page (discover, then one rate window) and `--watch` (the same
 node, a sliding window, about one redraw a second): no new participant per redraw.
 """
 import json
 import math
+import re
 import time
 from collections import deque
 from pathlib import Path
@@ -92,8 +97,56 @@ def matches(fields, rule):
     return None
 
 
-def judge(item, topic_state):
-    """The row for ITEM from its topic's state {pubs, hz, last, age}."""
+SLOT = re.compile(r'\{([^{}|]+)(?:\|([^{}]+))?\}')
+
+
+def number(value, places=None):
+    if places is None:
+        return f'{value:.3g}' if abs(value) < 1000 else f'{value:.0f}'
+    return f'{value:.{places}f}'
+
+
+def shown(value, how=None):
+    """One value as the row prints it; None stays None (its part is left out)."""
+    if value is None:
+        return None
+    how = (how or '').strip()
+    if how.startswith('map:'):
+        table = dict(pair.split('=', 1) for pair in how[4:].split(',') if '=' in pair)
+        key = str(value)
+        return table.get(key, table.get(key.lower(), key))
+    if isinstance(value, bool):
+        return 'yes' if value else 'no'
+    if how == 'mmss' and isinstance(value, (int, float)):
+        return f'{int(value) // 60}:{int(value) % 60:02d}'
+    if how == 'deg' and isinstance(value, (int, float)):
+        return f'{value:.0f}\u00b0'
+    if how in ('r0', 'r1', 'r2') and isinstance(value, (int, float)):
+        return number(float(value), int(how[1]))
+    if isinstance(value, float):
+        return number(value)
+    if isinstance(value, (list, tuple)):
+        return ', '.join(str(v) for v in value) if value else None
+    if isinstance(value, dict):
+        return None
+    return str(value) if value != '' else None
+
+
+def render(template, fields):
+    """TEMPLATE filled from FIELDS {path: value}; parts (split on ' · ') with no value at all are dropped."""
+    out = []
+    for part in template.split(' \u00b7 '):
+        slots = SLOT.findall(part)
+        values = [shown(fields.get(path.strip()), how) for path, how in slots]
+        if slots and all(v is None for v in values):
+            continue
+        it = iter(values)
+        out.append(' '.join(SLOT.sub(lambda m: next(it) or '', part).split()))
+    return ' \u00b7 '.join(p for p in out if p)
+
+
+def judge(item, topic_state, sim=False):
+    """The row for ITEM from its topic's state {pubs, hz, last, age}; SIM: the robot is a simulator."""
     row = {'group': item['group'], 'topic': item['topic'], 'state': 'ok', 'why': '', 'hz': topic_state['hz'],
            'fields': {}}
     last, pubs, hz, want = topic_state['last'], topic_state['pubs'], topic_state['hz'], float(item['hz'] or 0)
@@ -105,10 +158,11 @@ def judge(item, topic_state):
             except ValueError:
                 msg = {}
         paths = list(item.get('show') or [])
+        paths += [p.strip() for p, _ in SLOT.findall(item.get('format') or '') if p.strip() not in paths]
         paths += [p for rule in ('warn', 'fail') for p in (item.get(rule) or {}) if p not in paths]
         row['fields'] = {p: plain(pick(msg, p)) for p in paths}
     if not pubs and last is None:
-        row.update(state='off', why='nothing publishes')
+        row.update(state='off', why='not in the sim' if sim and item.get('sim') is False else 'nothing publishes')
     elif last is None:
         row.update(state='fail', why='publisher but no message')
     elif want and hz < want / 2:
@@ -125,8 +179,10 @@ def judge(item, topic_state):
             bad = matches(row['fields'], item.get('warn'))
             if bad:
                 row.update(state='warn', why=f'{bad}={row["fields"].get(bad)}')
-    shown = item.get('show') or []
-    row['fields'] = {k: v for k, v in row['fields'].items() if k in shown or k == row['why'].split('=')[0]}
+    if item.get('format') and last is not None:
+        row['text'] = render(item['format'], row['fields'])
+    keep = list(item.get('show') or []) + [p.strip() for p, _ in SLOT.findall(item.get('format') or '')]
+    row['fields'] = {k: v for k, v in row['fields'].items() if k in keep or k == row['why'].split('=')[0]}
     return row
 
 
@@ -176,10 +232,20 @@ class Sampler:
                 next_scan = time.monotonic() + 0.5
             self.rclpy.spin_once(self.node, timeout_sec=0.05)
 
-    def settle(self, discover=1.5, cap=4.0):
-        """One-shot: discover publishers, then one full window (at most CAP s in all)."""
-        self.spin(discover)
-        self.spin(min(self.window, max(0.0, cap - discover)))
+    def settle(self, discover=1.5, cap=7.0, quiet=1.0):
+        """One-shot: discover publishers until the set of topics found stops growing for QUIET s (at least
+        DISCOVER s; a busy graph can take several seconds to show every publisher), then one full window;
+        at most CAP s in all."""
+        start = time.monotonic()
+        found, steady = -1, start
+        while time.monotonic() - start < cap - self.window:
+            self.spin(0.25)
+            now = time.monotonic()
+            if len(self.subscribed) != found:
+                found, steady = len(self.subscribed), now
+            elif now - start >= discover and (now - steady >= quiet or found == len(self.topics)):
+                break
+        self.spin(self.window)
 
     def state(self, topic):
         now = time.monotonic()
@@ -197,8 +263,8 @@ class Sampler:
         self.rclpy.try_shutdown()
 
 
-def rows(items, sampler):
-    return {item['name']: judge(item, sampler.state(item['topic'])) for item in items}
+def rows(items, sampler, sim=False):
+    return {item['name']: judge(item, sampler.state(item['topic']), sim) for item in items}
 
 
 def worst(found):
@@ -221,7 +287,11 @@ def text(found, colour=False, only=None):
         if colour:
             state = f'\033[{paint[row["state"]]}m{state}\033[0m'
         rate = f'{row["hz"]:>5g} Hz' if row['hz'] else '        '
-        fields = ' '.join(f'{k.split(".")[-1]}={v}' for k, v in row['fields'].items() if v is not None)
+        fields = row.get('text') or ' '.join(f'{k.split(".")[-1]}={v}' for k, v in row['fields'].items()
+                                             if v is not None and not isinstance(v, dict))
         why = f'  ({row["why"]})' if row['why'] else ''
+        if row['why'] == 'not in the sim':
+            state = '-   ' if not colour else f'\033[2m-   \033[0m'
+            why = '  (not in the sim)'
         out.append(f'  {state} {name:<{width}} {rate}  {fields}{why}'.rstrip())
     return out

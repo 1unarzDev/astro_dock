@@ -3,6 +3,7 @@ services:
     environment:
       DISPLAY: ${DISPLAY:-}
     volumes:
+      - /etc/localtime:/etc/localtime:ro   # the host's clock zone: log times and day folders match the laptop's
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - /dev:/dev
   sitl:

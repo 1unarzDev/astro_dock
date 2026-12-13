@@ -2,6 +2,7 @@ services:
   dev:
     image: ${ASTRO_IMAGE:-lunarzdev/astro:core}
     volumes:
+      - /etc/localtime:/etc/localtime:ro   # the host's clock zone: log times and day folders match the laptop's
       - /dev:/dev
   sitl:
     volumes:

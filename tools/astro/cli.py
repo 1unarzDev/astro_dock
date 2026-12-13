@@ -23,7 +23,7 @@ VERBS = ('docs', 'start', 'on', 'use', 'env', 'up', 'down', 'logs', 'status', 'r
          'undo', 'bundle', 'sim', 'check', 'issue', 'sync', 'show', 'clock', 'update', 'snapshot', 'restore', 'help')
 # Verbs that pick their own robot or none: they run whatever the shell's ROS domain (config.guard).
 UNGUARDED = ('help', 'env', 'use', 'on', 'start', 'sim', 'update', '_choices')
-HEADER = ('up', 'down', 'status', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
+HEADER = ('up', 'down', 'rec', 'test', 'apply', 'undo', 'bundle', 'show')   # one context line
 # Hidden: `_choices KIND` prints a picker's choices (help.yaml choices_from).
 CHOICES = ('test', 'apply', 'on', 'robots', 'stacks', 'options', 'check', 'bags', 'presets')
 # Where each command runs on a computer without ROS is its help.yaml place: (where(), help.py placement).
@@ -114,11 +114,11 @@ def use(robot):
     os.execvpe('bash', ['bash', '-i'], env)
 
 
-def verb_help(verb):
+def verb_help(verb, more=False):
     module = help_module()
     packages, _ = module.discover()
     color = sys.stdout.isatty() and 'NO_COLOR' not in os.environ
-    sys.stdout.write(module.text(packages, color=color, exact=('astro', verb)))
+    sys.stdout.write(module.text(packages, color=color, exact=('astro', verb), more=more))
     return 0
 
 
@@ -827,7 +827,8 @@ def dispatch(argv, s):
     rest = argv[len(words):]
     if any(a in ('-h', '--help') for a in rest):     # help asked: never run the command
         package = next(p['package'] for p in packages if command in p['commands'])
-        sys.stdout.write(module.text(packages, exact=(package, command['name'])))
+        sys.stdout.write(module.text(packages, exact=(package, command['name']),
+                                     more=any(a in ('--more', '-v') for a in rest)))
         return 0
     if command['run'].startswith('astro '):
         print(f'astro: {command["name"]} is an astro verb', file=sys.stderr)
@@ -1019,6 +1020,7 @@ def main(argv=None):
     robot, error = load_robot()           # once, before anything imports ROS
     helping.EXTRA, helping.PLACED = help_files(robot)
     helping.CHOICES_RUN = choices_run     # a picker's choices_from runs where and as its command does
+    helping.ROBOT = robot                 # its day plan groups the help overview
     s = Session(robot, error)
     here = os.environ.get('ASTRO_HERE') == '1'
     ros, inside = config.have_ros(), remote.in_container()
@@ -1054,7 +1056,7 @@ def main(argv=None):
         return help_module().main(argv[1:])
     if any(a in ('-h', '--help') for a in argv[1:]) and (verb != 'on' or argv[1:2] in (['-h'], ['--help'])):
         sub = argv[1] if verb == 'rec' and argv[1] in ('start', 'stop', 'ls', 'fetch', 'sync') else None
-        return verb_help(f'rec {sub}' if sub else verb)
+        return verb_help(f'rec {sub}' if sub else verb, any(a in ('--more', '-v') for a in argv[1:]))
     if verb in ('use', 'env'):
         if robot is None:
             print(f'astro {verb}: {error}', file=sys.stderr)

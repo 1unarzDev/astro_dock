@@ -5,7 +5,9 @@ import json
 import math
 import time
 
-from . import config, health, probe, rec
+import datetime
+
+from . import config, health, plan, probe, rec
 from .engine import log
 
 
@@ -81,7 +83,10 @@ def sample(topics):
 
 
 def stacks_block(lines):
-    """The stacks part of the page (stacks.table lines), or nothing when the robot has no stacks."""
+    """The stacks part of the page (stacks.table lines, their log paths left to astro logs and --json), or
+    nothing when the robot has no stacks."""
+    import re
+    lines = [re.sub(r'\s+/\S+\.log$', '', line) for line in lines]
     return ['stacks ' + lines[0]] + ['       ' + line for line in lines[1:]] if lines else []
 
 
@@ -103,10 +108,38 @@ def subsystems(robot, watch=False):
     else:
         sampler.spin(1.0)
     try:
-        return health.rows(items, sampler)
+        return health.rows(items, sampler, sim=bool(getattr(robot, 'is_sim', False)))
     finally:
         if not watch:
             sampler.close()
+
+
+def clock(root):
+    """Now, in the clock zone the day's log is written in (its .tz), so the page and its log lines agree;
+    e.g. '13:02:51 UTC-6'."""
+    try:
+        text = (log.day_dir(root) / '.tz').read_text().strip()
+        sign = -1 if text.startswith('-') else 1
+        zone = datetime.timezone(sign * datetime.timedelta(hours=int(text[1:3]), minutes=int(text[3:5])))
+    except (OSError, ValueError, IndexError):
+        zone = None
+    now = datetime.datetime.now(zone).astimezone(zone) if zone else datetime.datetime.now().astimezone()
+    off = now.utcoffset() or datetime.timedelta(0)
+    hours, rest = divmod(int(off.total_seconds()), 3600)
+    label = 'UTC' if not off else f'UTC{hours:+d}' + (f':{abs(rest) // 60:02d}' if rest else '')
+    return f'{now:%H:%M:%S} {label}'
+
+
+def plan_items(robot, found, rec_on):
+    try:
+        stages = plan.load(robot)
+    except (config.Error, OSError, ValueError) as error:     # a broken plan file never costs the page
+        return [{'name': 'plan file', 'state': 'now', 'mark': plan.NOW, 'run': f'fix it: {error}'.split('\n')[0],
+                 'then': None, 'moves': False, 'why': ''}]
+    if not stages:
+        return []
+    return plan.progress(stages, found, bool(rec_on), log.read(robot.data_root()),
+                         bool(getattr(robot, 'is_sim', False)))
 
 
 def data(robot, rows_next, watch=False):
@@ -115,13 +148,27 @@ def data(robot, rows_next, watch=False):
     rec_on = rec.running(robot.data_root())
     return {'robot': robot.name, 'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'data': str(robot.data_root()),
             'overall': health.worst(found) if found else None, 'subsystems': found or {},
-            'rec': rec_on[1] if rec_on else None, 'sync': __import__('astro.sync', fromlist=['x']).summary(robot.data_root()), 'log': log.read(robot.data_root())[-6:], 'next': rows_next}
+            'rec': rec_on[1] if rec_on else None, 'sync': __import__('astro.sync', fromlist=['x']).summary(robot.data_root()), 'log': log.read(robot.data_root())[-6:], 'next': rows_next,
+            'plan': plan_items(robot, found, rec_on)}
 
 
 def page(robot, spec, rows_next, lines=6, stack_lines=(), watch=False, only=None):
     """The page; STACK_LINES (lines, or a function giving them) is measured while the topics are sampled."""
-    inst = f'  instance {robot.instance}' if getattr(robot, 'is_sim', False) else ''
-    out = [f'robot {robot.name}{inst}  data {robot.data_root()}  {time.strftime("%H:%M:%S")}']
+    import os
+    import sys
+    colour = sys.stdout.isatty() and 'NO_COLOR' not in os.environ
+    parts = [f'astro status \u00b7 {robot.name}']
+    if getattr(robot, 'is_sim', False):
+        parts.append(f'instance {robot.instance}')
+    domain = robot.domain() if hasattr(robot, 'domain') else None
+    if domain is not None:
+        parts.append(f'domain {domain}')
+    parts.append(clock(robot.data_root()))
+    out = [' \u00b7 '.join(parts)]
+    if only and list(only) == ['plan']:      # astro status plan: the whole checklist
+        found = subsystems(robot, watch)
+        items = plan_items(robot, found, rec.running(robot.data_root()))
+        return '\n'.join(out + ['plan'] + plan.checklist(items, colour))
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         stacks = pool.submit(stack_lines) if callable(stack_lines) else None
         live, found = [], subsystems(robot, watch)
@@ -131,8 +178,7 @@ def page(robot, spec, rows_next, lines=6, stack_lines=(), watch=False, only=None
         out += stacks_block(list(stacks.result() if stacks else stack_lines))
     if found:
         import sys
-        out += health.text(found, colour=sys.stdout.isatty() and 'NO_COLOR' not in __import__('os').environ,
-                           only=only)
+        out += health.text(found, colour=colour, only=only)
     if live:
         nodes, seen = live
         wanted = list(spec.nodes)
@@ -144,13 +190,17 @@ def page(robot, spec, rows_next, lines=6, stack_lines=(), watch=False, only=None
             out.append(f'  {name:<{width}}  {topic}  {seen.get(topic, "")}')
     elif not found and not config.have_ros():
         out.append('(no ROS here: run astro status in the dev container for the live part)')
-    found = rec.running(robot.data_root())
-    out.append(f'rec    {found[1] if found else "off"}')
+    rec_on = rec.running(robot.data_root())
+    out.append(f'rec    {rec_on[1] if rec_on else "off"}')
     from . import sync
     synced = sync.summary(robot.data_root())
     if synced:
         out.append(f'sync   {synced}')
     tail = log.read(robot.data_root())[-lines:]
     out.append('log    ' + ('\n       '.join(tail) if tail else '(empty today)'))
-    out.append(f'next   {rows_next}')
+    items = plan_items(robot, found, rec_on) if not only else []
+    if items:
+        out.append('plan   ' + plan.line(items, colour))
+    elif not only:
+        out.append(f'next   {rows_next}')
     return '\n'.join(out)

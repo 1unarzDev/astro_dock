@@ -233,7 +233,7 @@ class StatusHasTheStacks(unittest.TestCase):
         with mock.patch.object(config, 'have_ros', return_value=False):
             page = status.page(type('V', (), {'name': 'boat', 'data_root': lambda self: Path('/nonexistent')})(),
                                None, 'astro test still', stack_lines=lines)
-        self.assertRegex(page.splitlines()[1], r'^stacks drive\s+up\s+boat-main\s+0:05:00\s+/odom 20Hz\s+/d/drive.log$')
+        self.assertRegex(page.splitlines()[1], r'^stacks drive\s+up\s+boat-main\s+0:05:00\s+/odom 20Hz$')
         self.assertIn('next   astro test still', page)
 
     def test_forwarded_status_shows_the_stacks_from_here_first(self):

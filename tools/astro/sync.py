@@ -27,8 +27,17 @@ PARTS = ('bags', 'images', 'results')
 STATE = '.sync.json'
 
 
+def days():
+    """The day folders a round looks in: today and yesterday here, and today in UTC, so files written just
+    before midnight (or by a robot whose clock is in UTC) are still copied after the date changes."""
+    today = datetime.date.today()
+    utc = datetime.datetime.now(datetime.timezone.utc).date()
+    return sorted({(today - datetime.timedelta(days=1)).isoformat(), today.isoformat(), utc.isoformat()})
+
+
 def list_script(root, date):
-    parts = ' '.join(shlex.quote(f'{date}/{p}') for p in PARTS)
+    dates = date if isinstance(date, (list, tuple)) else [date]
+    parts = ' '.join(shlex.quote(f'{d}/{p}') for d in dates for p in PARTS)
     return (f'cd {shlex.quote(root)} 2>/dev/null || exit 0; '
             f'find {parts} -type f -printf "%p\\t%s\\t%T@\\n" 2>/dev/null; echo "astro-now $(date +%s)"')
 
@@ -180,7 +189,7 @@ def main(robot, argv, say=print):
     say(f'syncing {", ".join(h for h, _ in targets)} -> {local_root} every {args.every:g} s '
         f'(files quiet {SETTLE_S} s; Ctrl-C stops, nothing on the robot changes)')
     while True:
-        date = args.date or datetime.date.today().isoformat()
+        date = [args.date] if args.date else days()
         round_once(robot, targets, roots, date, local_root, args.bwlimit, state, say)
         if args.once:
             failed = [h for h, e in state.items() if e.get('error')]
