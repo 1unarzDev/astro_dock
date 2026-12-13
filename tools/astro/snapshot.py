@@ -36,12 +36,14 @@ c=$(docker ps -q --filter label=com.docker.compose.service=dev | head -n1)
 [ -n "$c" ] || c=$(docker ps -q | head -n1)
 ws=''
 if [ -n "$c" ]; then
+  dest=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^ROS_WS=//p' | head -n1)
   ws=$(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$c" \
-       | awk -F'|' '$2 ~ /_ws$/ {print $1; exit}')
+       | awk -F'|' -v d="$dest" '$2 == d {print $1; exit}')
   image=$(docker inspect -f '{{.Image}}' "$c"); cname=$(docker inspect -f '{{.Name}}' "$c" | tr -d /)
   docker tag "$image" "astro-snapshot:$id" 2>/dev/null
 fi
-for cand in "$ws" ~/roboboat_ws ~/astro_dock; do [ -n "$cand" ] && [ -d "$cand" ] && { ws=$cand; break; }; done
+[ -n "${4:-}" ] && ws=$(eval echo "$4")
+[ -d "$ws" ] || for cand in ~/*/; do [ -x "$cand/tools/bin/astro" ] && { ws=${cand%/}; break; }; done
 [ -d "$ws" ] || { echo "no workspace found" >&2; exit 4; }
 repos=$(cd "$ws" && find . -maxdepth 3 -name .git -not -path './build/*' -not -path './install/*' | sort | while read -r g; do
   r=${g%/.git}; sha=$(git -C "$r" rev-parse HEAD 2>/dev/null); br=$(git -C "$r" rev-parse --abbrev-ref HEAD 2>/dev/null)
@@ -112,7 +114,7 @@ def run(robot, host, spec, script, args, timeout=600):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
 
-def take(robot, hosts, label='', out=print):
+def take(robot, hosts, label='', out=print, ws=''):
     """Snapshot each host in parallel-safe sequence; returns (code, [manifest])."""
     sid = time.strftime('%Y%m%d-%H%M%S') + (f'-{label}' if label else '')
     data = robot.data_root() / 'snapshots'
@@ -121,7 +123,7 @@ def take(robot, hosts, label='', out=print):
     for host, spec in hosts:
         t0 = time.monotonic()
         try:
-            done = run(robot, host, spec, TAKE, [sid, KEEP, label])
+            done = run(robot, host, spec, TAKE, [sid, KEEP, label, ws])
         except subprocess.TimeoutExpired:
             out(f'{host:18} FAILED  timed out');  code = 1;  continue
         line = next((l for l in done.stdout.splitlines() if l.startswith('MANIFEST ')), None)
@@ -177,7 +179,7 @@ def main(robot, args):
     if args.verb == 'snapshot':
         if args.list:
             return listing(robot, hosts)
-        return take(robot, hosts, args.label or '')[0]
+        return take(robot, hosts, args.label or '', ws=args.ws or '')[0]
     if not args.id:
         return listing(robot, hosts)
     return restore(robot, hosts, args.id, args.dry_run)

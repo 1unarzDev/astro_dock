@@ -942,7 +942,7 @@ def parser():
     st.add_argument('--json', action='store_true')
     st.add_argument('only', nargs='*')
     r = sub.add_parser('rec', add_help=False)
-    r.add_argument('action', choices=('start', 'stop', 'ls', 'fetch'))
+    r.add_argument('action', choices=('start', 'stop', 'ls', 'fetch', 'sync'))
     r.add_argument('words', nargs='*')
     m = sub.add_parser('mark', add_help=False)
     m.add_argument('text', nargs='+')
@@ -976,6 +976,7 @@ def parser():
         if name == 'snapshot':
             sn.add_argument('label', nargs='?')
             sn.add_argument('--list', action='store_true')
+            sn.add_argument('--ws', default='')
         else:
             sn.add_argument('id', nargs='?')
             sn.add_argument('--dry-run', action='store_true')
@@ -1052,7 +1053,7 @@ def main(argv=None):
     if verb == 'help':
         return help_module().main(argv[1:])
     if any(a in ('-h', '--help') for a in argv[1:]) and (verb != 'on' or argv[1:2] in (['-h'], ['--help'])):
-        sub = argv[1] if verb == 'rec' and argv[1] in ('start', 'stop', 'ls', 'fetch') else None
+        sub = argv[1] if verb == 'rec' and argv[1] in ('start', 'stop', 'ls', 'fetch', 'sync') else None
         return verb_help(f'rec {sub}' if sub else verb)
     if verb in ('use', 'env'):
         if robot is None:
@@ -1064,6 +1065,15 @@ def main(argv=None):
         return use(robot)
     if verb == 'rec' and argv[1:2] == ['fetch']:          # runs here: it searches every computer itself
         return rec_fetch(s, argv[2:])
+    if verb == 'rec' and argv[1:2] == ['sync']:           # runs here: it pulls from every robot computer
+        from . import sync
+        try:
+            return sync.main(s.robot, argv[2:])
+        except config.Error as error:
+            print(f'astro rec sync: {error}', file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     flag_here = '--here' in argv
     if place == 'home' and flag_here:
         argv, here = [a for a in argv if a != '--here'], True

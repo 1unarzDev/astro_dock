@@ -115,7 +115,7 @@ def data(robot, rows_next, watch=False):
     rec_on = rec.running(robot.data_root())
     return {'robot': robot.name, 'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'data': str(robot.data_root()),
             'overall': health.worst(found) if found else None, 'subsystems': found or {},
-            'rec': rec_on[1] if rec_on else None, 'log': log.read(robot.data_root())[-6:], 'next': rows_next}
+            'rec': rec_on[1] if rec_on else None, 'sync': __import__('astro.sync', fromlist=['x']).summary(robot.data_root()), 'log': log.read(robot.data_root())[-6:], 'next': rows_next}
 
 
 def page(robot, spec, rows_next, lines=6, stack_lines=(), watch=False, only=None):
@@ -146,6 +146,10 @@ def page(robot, spec, rows_next, lines=6, stack_lines=(), watch=False, only=None
         out.append('(no ROS here: run astro status in the dev container for the live part)')
     found = rec.running(robot.data_root())
     out.append(f'rec    {found[1] if found else "off"}')
+    from . import sync
+    synced = sync.summary(robot.data_root())
+    if synced:
+        out.append(f'sync   {synced}')
     tail = log.read(robot.data_root())[-lines:]
     out.append('log    ' + ('\n       '.join(tail) if tail else '(empty today)'))
     out.append(f'next   {rows_next}')

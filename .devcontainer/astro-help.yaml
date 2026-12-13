@@ -142,15 +142,17 @@ commands:
   - name: status
     run: astro status
     place: home
-    summary: One page that tells you whether the robot is ready - which parts are running, its sensors, any recording, and the next test to do.
-    notes: Use --watch to keep it on screen and updating while you work.
+    summary: One page that tells you whether the robot is ready - which parts are running, each sensor and subsystem (ok, warn, fail or off, and why), the task it is doing, any recording, and the next test.
+    notes: Use --watch to keep it on screen and updating while you work, --json for scripts and agents. The subsystems come from the team's status.yaml beside its stacks file.
     ros: ps -o etimes= -p PID; ros2 topic hz TOPIC; ros2 node list; ros2 topic echo --once TOPIC
     details: >-
       Each stack (host, up/down, uptime, ready rates, log path), then nodes, the tests file's topics, recording,
       the last log lines and the next test. The stacks are asked from here over ssh; outside ROS the rest runs on
       the profile's astro.home host (astro on HOME astro ...); --here runs it all here.
     params:
-      - {name: --watch, type: bool, description: 'Redraw the whole page every second until you press Ctrl-C.'}
+      - {name: --watch, type: bool, description: 'Keep it on screen, redrawn about every second (read-only; Ctrl-C quits). The stacks table refreshes every 10 s.'}
+      - {name: --json, type: bool, description: 'Print it all as one JSON object (stacks, each subsystem ok/warn/fail/off with why, recording, log), for scripts and agents.'}
+      - {name: only, type: list, required: false, description: 'Show only these subsystems or groups, e.g. heading gps, or sensors.', free: subsystem or group names from the status file}
 
   - name: rec start
     run: astro rec start
@@ -182,6 +184,21 @@ commands:
     ros: ros2 bag info DIR
     details: Outside ROS it runs on the profile's astro.home host; --here runs it here.
 
+  - name: rec sync
+    run: astro rec sync
+    place: host
+    summary: Keep copying the robot's new bags, images and results to this laptop in the background while it records, so nothing waits for the end of the day. Leave it running in a terminal.
+    notes: It copies only files that have stopped changing (a bag's closed minute-long pieces, finished images), retries after link drops, and never changes or deletes anything on the robot. astro status shows how far behind it is.
+    ros: rsync -a --partial --files-from LIST -e ssh USER@HOST:DATA/ DATA/   (every 15 s)
+    params:
+      - {name: --once, type: bool, description: 'One round, then exit (exit 1 if a computer could not be reached).'}
+      - {name: --every, type: float, default: 15, description: 'Seconds between rounds, e.g. 30 on a weak link.'}
+      - {name: --from, choices_from: 'astro _choices on', description: 'Only this computer of the robot; leave out for all of them.'}
+      - {name: --bwlimit, type: int, default: 0, description: 'Cap each copy in KB/s so the link stays free for driving, e.g. 2000; 0 = no cap.'}
+      - {name: --date, default: today, description: 'The day folder to copy, e.g. 2026-12-13.', free: a YYYY-MM-DD date}
+    examples:
+      - astro rec sync
+      - astro rec sync --bwlimit 3000
   - name: rec fetch
     run: astro rec fetch
     place: host
@@ -618,6 +635,7 @@ commands:
       - {name: label, required: false, description: 'A word added to the snapshot id, e.g. old-code.', free: any word}
       - {name: --host, choices_from: 'astro _choices on', description: 'Only this computer; leave out for every robot computer.'}
       - {name: --list, type: bool, description: 'List the snapshots each computer keeps; take none.'}
+      - {name: --ws, default: auto, description: 'The workspace folder on the robot computer when it is not the one its dev container mounts, e.g. ~/old_ws.', free: a folder on the robot computer}
     examples:
       - astro snapshot old-code
       - astro snapshot --list

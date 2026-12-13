@@ -20,13 +20,16 @@ class SnapshotRoundTrip(unittest.TestCase):
             (t / 'bin' / name).write_text(f'#!/bin/sh\nexit {code}\n')
             (t / 'bin' / name).chmod(0o755)
         self.home = t / 'home'
-        pkg = self.home / 'roboboat_ws' / 'src' / 'pkg'
+        pkg = self.home / 'ws' / 'src' / 'pkg'
         pkg.mkdir(parents=True)
-        (self.home / '.config' / 'mhseals').mkdir(parents=True)
-        (self.home / '.config' / 'mhseals' / 'hardware.yaml').write_text('hw: 1\n')
+        (self.home / '.config' / 'team').mkdir(parents=True)
+        (self.home / '.config' / 'team' / 'hardware.yaml').write_text('hw: 1\n')
         (pkg / 'f').write_text('a\n')
-        (self.home / 'roboboat_ws' / 'bags').mkdir()
-        (self.home / 'roboboat_ws' / 'bags' / 'keep.mcap').write_text('bag')
+        (self.home / 'ws' / 'tools' / 'bin').mkdir(parents=True)
+        (self.home / 'ws' / 'tools' / 'bin' / 'astro').write_text('#!/bin/sh\n')
+        (self.home / 'ws' / 'tools' / 'bin' / 'astro').chmod(0o755)
+        (self.home / 'ws' / 'bags').mkdir()
+        (self.home / 'ws' / 'bags' / 'keep.mcap').write_text('bag')
         g = ['git', '-C', str(pkg), '-c', 'user.email=x', '-c', 'user.name=x']
         subprocess.run(['git', 'init', '-q', str(pkg)], check=True)
         subprocess.run(g + ['add', 'f'], check=True)
@@ -45,10 +48,10 @@ class SnapshotRoundTrip(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         manifest = json.loads(done.stdout.split('MANIFEST ', 1)[1])
         self.assertEqual([r['path'] for r in manifest['repos']], ['./src/pkg'])
-        ws = self.home / 'roboboat_ws'
+        ws = self.home / 'ws'
         (ws / 'src' / 'pkg' / 'f').write_text('changed\n')
         (ws / 'new').write_text('x')
-        (self.home / '.config' / 'mhseals' / 'hardware.yaml').write_text('hw: 2\n')
+        (self.home / '.config' / 'team' / 'hardware.yaml').write_text('hw: 2\n')
         dry = self.bash(snapshot.PUT, 'ID1', snapshot.KEEP, 1)
         self.assertIn('src/pkg/f', dry.stdout)
         self.assertEqual((ws / 'src' / 'pkg' / 'f').read_text(), 'changed\n')
@@ -57,7 +60,7 @@ class SnapshotRoundTrip(unittest.TestCase):
         self.assertEqual((ws / 'src' / 'pkg' / 'f').read_text(), 'a\n')
         self.assertFalse((ws / 'new').exists())
         self.assertTrue((ws / 'bags' / 'keep.mcap').exists())        # bags are never touched
-        self.assertEqual((self.home / '.config' / 'mhseals' / 'hardware.yaml').read_text(), 'hw: 1\n')
+        self.assertEqual((self.home / '.config' / 'team' / 'hardware.yaml').read_text(), 'hw: 1\n')
 
     def test_restore_unknown_id(self):
         self.assertEqual(self.bash(snapshot.PUT, 'nope', snapshot.KEEP, 0).returncode, 3)
