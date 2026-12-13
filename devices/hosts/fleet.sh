@@ -85,6 +85,9 @@ fleet_init() {
     # Per-host failures are logged and counted (PIPESTATUS), not fatal: one host down must not stop the rest.
     set +e
     SSH=${HW_SSH:-ssh} SSH_COPY_ID=${HW_SSH_COPY_ID:-ssh-copy-id}
+    # The operator key `keys` installs is the one the hosts accept: offer it first (your own keys still follow).
+    local key=${XDG_CONFIG_HOME:-$HOME/.config}/$(cfg operator_key)/id_ed25519
+    [[ -n ${HW_SSH:-} || ! -f $key || $key == *" "* ]] || SSH="ssh -i $key"
     [[ -r ${ASTRO_REGISTRY:-} ]] || die "The profile names no readable registry (ASTRO_REGISTRY)"
     STAMP=$(date +%Y%m%d-%H%M%S)
     LOG=$(hw_state hosts)/${FUNCNAME[1]#driver_}-$STAMP.log
