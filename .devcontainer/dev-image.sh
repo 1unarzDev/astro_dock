@@ -26,6 +26,10 @@ if $pull && [[ $tag == */* && "${ASTRO_NO_PULL:-0}" != 1 ]]; then
     if [[ -z "$remote_digest" ]]; then
         echo "Checking the registry for a newer $tag with docker pull (no digest from docker buildx imagetools); set ASTRO_NO_PULL=1 to skip." >&2
         docker pull -q "$tag" >&2 || echo "WARNING: could not reach the registry for $tag; keeping the local image." >&2
+    elif [[ -z "$local_digest" ]]; then
+        # the first pull is several GB: docker's own progress, so it never looks stuck
+        echo "Pulling $tag, the dev container's image (several GB the first time); set ASTRO_NO_PULL=1 to skip." >&2
+        docker pull "$tag" >&2 || echo "WARNING: could not pull $tag; astro start pulls it later." >&2
     elif [[ "$local_digest" != *"$remote_digest"* ]]; then
         echo "Pulling the newer $tag (registry $remote_digest); set ASTRO_NO_PULL=1 to skip." >&2
         docker pull -q "$tag" >&2 || echo "WARNING: could not pull $tag; keeping the local image." >&2

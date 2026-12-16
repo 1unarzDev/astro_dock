@@ -453,7 +453,28 @@ def start(root=config.WS, run=subprocess.call, robot=None):
         argv = ['docker', 'exec', '-it' if _tty() else '-i', container, 'bash']
     else:
         argv, _ = local_words(robot, container, '', _tty())
+    argv[3:3] = display_words()
     os.execvp(argv[0], argv)
+
+
+def display_words(env=None):
+    """`docker exec` words that give a shell this desktop's display, so rviz2 opens a window: DISPLAY as it is now
+    (the container keeps the one it was created with, which a later login changes), and this user allowed on the X
+    server (xhost +SI:localuser, which a container user of the same uid passes; Wayland desktops serve it through
+    Xwayland). Nothing without a display."""
+    env = os.environ if env is None else env
+    display = env.get('DISPLAY')
+    if not display:
+        return []
+    if shutil.which('xhost'):
+        user = env.get('USER') or env.get('LOGNAME') or ''
+        if user:
+            try:
+                subprocess.run(['xhost', f'+SI:localuser:{user}'], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return ['-e', f'DISPLAY={display}']
 
 
 VAR = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)')

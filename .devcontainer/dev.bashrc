@@ -200,15 +200,23 @@ rviz2() {
     command rviz2 -d "$ROS_WS/config/dark.rviz" --stylesheet "$ROS_WS/config/dark.qss" "$@"
     return
   fi
-  local middleware="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+  local middleware="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}" layout="${ASTRO_RVIZ_CONFIG:-$ROS_WS/config/dark.rviz}"
+  local clock=()
   ros_net >/dev/null
   # On the robot subnet ros_net already pins Fast DDS to one interface, the robot
   # one, so RViz stays on it. Elsewhere Cyclone keeps a viewer with Ethernet,
-  # Wi-Fi and several addresses on one interface.
-  if [[ -z "$ASTRO_DDS_ADDRESS" && "${ROS_DISTRO:-}" == jazzy && -f "/opt/ros/jazzy/lib/librmw_cyclonedds_cpp.so" ]]; then
+  # Wi-Fi and several addresses on one interface. On loopback (a sim) RViz keeps
+  # the stack's Fast DDS: nothing to choose between, and one middleware is sure.
+  if [[ -z "$ASTRO_DDS_ADDRESS" && "${ROS_AUTOMATIC_DISCOVERY_RANGE:-}" != LOCALHOST &&
+        "${ROS_DISTRO:-}" == jazzy && -f "/opt/ros/jazzy/lib/librmw_cyclonedds_cpp.so" ]]; then
     middleware=rmw_cyclonedds_cpp
   fi
-  RMW_IMPLEMENTATION="$middleware" command rviz2 -d "$ROS_WS/config/dark.rviz" --stylesheet "$ROS_WS/config/dark.qss" "$@"
+  # A sim robot's stack runs on the sim's /clock (ASTRO_SIM_TIME): RViz too, or TF and goals are seconds off.
+  [[ "${ASTRO_SIM_TIME:-}" != 1 ]] || clock=(--ros-args -p use_sim_time:=true)
+  # The robot profile's layout (astro.env ASTRO_RVIZ_CONFIG, e.g. the team's nav view), else the generic one.
+  layout="${layout//\$ROS_WS/$ROS_WS}"   # a profile writes $ROS_WS literally
+  [[ -f "$layout" ]] || layout="$ROS_WS/config/dark.rviz"
+  RMW_IMPLEMENTATION="$middleware" command rviz2 -d "$layout" --stylesheet "$ROS_WS/config/dark.qss" "$@" "${clock[@]}"
 }
 alias rqt_tf_tree="ros2 run rqt_tf_tree rqt_tf_tree"
 

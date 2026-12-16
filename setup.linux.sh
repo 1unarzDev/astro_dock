@@ -30,7 +30,7 @@ dev_container() { ( source "$SCRIPT_DIR/devices/lib.sh" && hw_dev_container "$SC
 DRY_RUN=false
 ASSUME_YES=false
 NON_INTERACTIVE=false
-COMPONENTS="clock,docker,gpu,devices,devtools,compose"
+COMPONENTS="clock,docker,gpu,devices,devtools,compose,crane"
 OS_ID=unknown
 OS_LIKE=""
 OS_VERSION=""
@@ -49,7 +49,7 @@ Usage: ./setup.linux.sh [options]
 
 Options:
   --dry-run                 Print commands without running them
-  --components LIST         clock,docker,gpu,devices,devtools,deps,mdns,compose,repos,gateway,boat,jetson,operator-key
+  --components LIST         clock,docker,gpu,devices,devtools,deps,mdns,compose,crane,repos,gateway,boat,jetson,operator-key
   --robot NAME              The robot profile (default: this machine's, as ./hw.sh whoami finds it;
                             --vessel is its old name)
   --host NAME               This machine's registry host, or any other name for a generic control
@@ -393,10 +393,34 @@ stage_deps() {
 
 stage_compose() {
     heading "Compose selection"
-    echo "This selects the repository's host adapter; it does not build or pull an image."
+    echo "This selects the repository's host adapter and pulls the dev container's image (several GB the first time,"
+    echo "with docker's progress), so astro start opens at once."
     approve "Select the Compose adapter now?" || { SKIPPED+=(compose); return; }
     run bash "$SCRIPT_DIR/.devcontainer/prebuild.sh"
     COMPLETED+=(compose)
+}
+
+# crane, the simulator, when it is installed (its release installer: github.com/1unarzDev/crane_sim): the stack
+# files of this workspace's packages (src/*/config/crane) go on crane's stack path (stacks: in
+# ~/.config/crane/crane.yaml), so `crane sim up` runs the team's software, then crane pulls the images its sim
+# needs. Without crane this says how to get it and changes nothing.
+stage_crane() {
+    local crane dirs=() d
+    heading "crane simulator"
+    crane="$(command -v crane || true)"
+    [[ -n $crane || ! -x "$HOME/.local/bin/crane" ]] || crane="$HOME/.local/bin/crane"
+    if [[ -z $crane ]]; then
+        echo "crane is not installed; for the simulator run its release installer, then this stage again:"
+        echo "  curl -fsSL https://github.com/1unarzDev/crane_sim/releases/latest/download/install.sh | bash -s -- --release"
+        SKIPPED+=(crane); return
+    fi
+    for d in "$SCRIPT_DIR"/src/*/config/crane; do [[ -d $d ]] && dirs+=("$d"); done
+    echo "This puts this workspace's crane stacks (${dirs[*]:-none}) on crane's stack path and pulls the images"
+    echo "crane sim up needs (crane images pull)."
+    approve "Set up crane for this workspace?" || { SKIPPED+=(crane); return; }
+    ((${#dirs[@]})) && run env PYTHONPATH="$SCRIPT_DIR/tools" python3 -m astro.crane_stacks "${dirs[@]}"
+    run "$crane" images pull || echo "WARNING: an image did not pull; crane images pull tries again."
+    COMPLETED+=(crane)
 }
 
 # This computer's repositories (./hw.sh hosts repos: repos.all and its roles'): clone the missing ones
@@ -783,6 +807,7 @@ main() {
     has_component mdns && stage_mdns
     has_component compose && stage_compose
     has_component repos && stage_repos
+    has_component crane && stage_crane
     has_component gateway && stage_gateway
     has_component boat && stage_boat
     has_component jetson && stage_jetson

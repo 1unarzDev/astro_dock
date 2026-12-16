@@ -20,7 +20,8 @@ class Start(unittest.TestCase):
         (self.root / '.devcontainer').mkdir()
         patches = [mock.patch.object(remote, 'in_container', return_value=False),
                    mock.patch.object(remote, '_tty', return_value=True),
-                   mock.patch.object(remote.os, 'execvp')]
+                   mock.patch.object(remote.os, 'execvp'),
+                   mock.patch.dict(remote.os.environ, {'DISPLAY': ''})]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -87,6 +88,18 @@ class Start(unittest.TestCase):
         remote.os.execvp.assert_not_called()
         with mock.patch.object(remote, 'in_container', return_value=True):
             assert remote.start(self.root, self.run_) == 0 and self.ran == []
+
+class Display(unittest.TestCase):
+    def test_a_shell_gets_the_display_of_now_and_the_user_is_allowed_on_it(self):
+        with mock.patch.object(remote.shutil, 'which', return_value='/usr/bin/xhost'), \
+                mock.patch.object(remote.subprocess, 'run') as run:
+            assert remote.display_words({'DISPLAY': ':1', 'USER': 'ana'}) == ['-e', 'DISPLAY=:1']
+        assert run.call_args[0][0] == ['xhost', '+SI:localuser:ana']
+
+    def test_no_display_adds_nothing(self):
+        with mock.patch.object(remote.subprocess, 'run') as run:
+            assert remote.display_words({}) == []
+        run.assert_not_called()
 
 
 if __name__ == '__main__':
