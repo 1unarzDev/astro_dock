@@ -30,7 +30,7 @@ dev_container() { ( source "$SCRIPT_DIR/devices/lib.sh" && hw_dev_container "$SC
 DRY_RUN=false
 ASSUME_YES=false
 NON_INTERACTIVE=false
-COMPONENTS="clock,docker,gpu,devices,devtools,compose,crane"
+COMPONENTS="clock,docker,gpu,devices,devtools,compose,repos,crane"
 OS_ID=unknown
 OS_LIKE=""
 OS_VERSION=""
@@ -431,7 +431,7 @@ stage_repos() {
     heading "Workspace repositories"
     needs_profile repos || return 0
     list="$("$SCRIPT_DIR/hw.sh" hosts repos "${ROLES[@]}")" || { SKIPPED+=(repos); return; }
-    echo "Clones this computer's repositories under src/ (existing checkouts are kept) and builds them:"
+    echo "Clones this computer's repositories under src/ (existing checkouts are kept) and builds them (astro repos does the same):"
     sed 's/^/  /' <<<"$list"
     approve "Clone and build these repositories?" || { SKIPPED+=(repos); return; }
     exclude="$(git -C "$SCRIPT_DIR" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null || true)"

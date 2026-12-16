@@ -42,6 +42,7 @@ HW_COMMANDS=(
     "station release|stop this computer's operator heartbeat service, if any"
     "overlay PATH [--base REF] [--all] [--dry-run]|colcon-build a worktree's packages touched against REF (origin/main) as an overlay on the workspace install, in the dev container; prints the source line"
     "pyenv PATH|the PYTHONPATH that runs a worktree's pure-Python packages from source, no colcon"
+    "repos [PROFILE_URL] [--dry-run] [--role ROLE]|(PROFILE_URL: profile sync it first) clone the team repositories the profile names for this computer under src/ (missing ones only) and build them"
     "build [--ws DIR] [--container NAME] [-- ARGS]|the workspace's colcon build of DIR (in NAME, default its ROS_WS), from clean when its image or colcon defaults changed"
     "image [--pull] [--local]|the dev image the Compose config names (--pull: when the registry has a newer one; --local: the local image built on it)"
 )
@@ -155,8 +156,9 @@ if [[ "${1:-} ${2:-}" == "station take" ]]; then
     station_kernel
 fi
 # overlay and pyenv work on a worktree, build and image are the workspace's build and its dev image: no profiles.
-if [[ ${1:-} =~ ^(overlay|pyenv|build|image)$ ]]; then
+if [[ ${1:-} =~ ^(overlay|pyenv|build|image|repos)$ ]]; then
     if [[ " ${*:2:2} " =~ \ (-h|--help)\  ]]; then command_usage "$1" | sed '1s/^      /Usage:/'; exit 0; fi
+    [[ $1 != repos ]] || exec bash "$HW_ROOT/devices/repos.sh" "${@:2}"
     [[ $1 != build ]] || exec bash "$HW_ROOT/devices/build.sh" "${@:2}"
     [[ $1 != image ]] || exec bash "$HW_ROOT/.devcontainer/dev-image.sh" "${@:2}"
     exec bash "$HW_ROOT/devices/overlay.sh" "$@"

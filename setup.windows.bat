@@ -8,10 +8,19 @@ if /I "%~1"=="/y" set "ASTRO_YES=1"
 :: TODO: Need to add automatic VSCode configuration for no port forwarding to allow SITL to work
 
 :: Elevating script to admin
-FSUTIL DIRTY query %SystemDrive% >NUL || (
-    PowerShell "Start-Process -FilePath cmd.exe -Args '/C CHDIR /D %CD% & ""%0"" %*' -Verb RunAs"
-    EXIT
+:: (PowerShell asks Windows for the Administrator role; fsutil is missing or blocked on some machines)
+set "ASTRO_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+"%ASTRO_PS%" -NoProfile -Command "exit -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"
+if errorlevel 1 (
+    echo Asking for administrator rights...
+    if "%~1"=="" (
+        "%ASTRO_PS%" -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%CD%' -Verb RunAs"
+    ) else (
+        "%ASTRO_PS%" -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -WorkingDirectory '%CD%' -Verb RunAs"
+    )
+    exit /b
 )
+cd /d "%~dp0"
 
 echo Checking for Chocolatey...
 where choco >nul 2>&1
@@ -163,5 +172,7 @@ if not defined DOCKER_EXE (
 echo.
 echo Installation complete!
 echo You may need to restart your computer.
+echo Next: open this folder in VS Code, Reopen in Container, then in its terminal:
+echo     astro repos PROFILE_URL      (PROFILE_URL: your team's profile repository)
 if not defined ASTRO_YES pause
 exit /b

@@ -489,6 +489,27 @@ commands:
       - astro clock
       - astro clock --fix
 
+  - name: repos
+    short: get the team's code onto this computer
+    run: $ROS_WS/hw.sh repos
+    summary: Download the team's repositories this computer needs (the profile lists them) into the workspace and build them, in one step.
+    notes: >-
+      First time: astro repos URL, with your team's profile repository; it remembers it. Repositories already here
+      are kept as they are (astro update keeps them current). Works in a Linux terminal or in the dev container,
+      so on Windows and macOS run it inside the container.
+    ros: hw.sh profile sync URL; git clone (each missing repo); hw.sh build -- --packages-up-to PKGS
+    details: >-
+      The list is ./hw.sh hosts repos: the profile's repos.all and this computer's roles' repos, from its sources
+      (URL and branch). Clones go under src/ and into astro_dock's .git/info/exclude. The build is the workspace's
+      one colcon build: here when colcon is on PATH, else in the running dev container. A repository that cannot
+      be cloned (no access, not published) is named and the rest still build.
+    params:
+      - {name: profile_url, type: str, description: 'Your team''s profile repository (its git URL), the first time.'}
+      - {name: --dry-run, type: bool, description: 'Print the clone and build commands; run nothing.'}
+    examples:
+      - astro repos https://github.com/TEAM/TEAM_profile.git
+      - astro repos
+
   - name: update
     short: get the latest code and settings
     run: astro update

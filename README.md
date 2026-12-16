@@ -11,7 +11,7 @@ facts: the fleet, network, hosts and tests live in a profile set and the team's 
 git clone --recurse-submodules https://github.com/1unarzDev/astro_dock.git && cd astro_dock
 ./setup.linux.sh                    # asks before each stage; --dry-run previews them
 tools/bin/astro start               # starts the dev container and opens a shell in it
-astro profile sync URL REF          # point this machine at your profile set
+astro repos URL                     # the profile set at URL, then clone and build the team repos it lists
 astro profile                       # which host and robot this is
 astro update                        # later: pull every checkout here and rebuild what changed
 ```
