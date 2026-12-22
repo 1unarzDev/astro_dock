@@ -290,18 +290,23 @@ exec tail -n 40 {"-F " if follow else ""}"$l"
 
 # ---- verbs --------------------------------------------------------------------------------------------
 
-def run_on(robot, stack, script, stdin=None, tag='astro-', quiet=False, light=False):
-    """(returncode, stdout lines) of SCRIPT on the stack's host: right here when this is a dev container on
-    that host (or a container without docker), else ssh + docker exec. Its stderr is shown only when no line
-    carries TAG (the host was not reached, or the script broke), unless QUIET. LIGHT: a script that needs no
-    ROS (pid files, signals, logs) skips the container's shell setup (remote.ssh_command)."""
+def words_on(robot, stack, script, light=False):
+    """(host name, argv, env) running SCRIPT on the stack's host: right here when this is a dev container on that
+    host (or a container without docker beside a host without ssh), else ssh + docker exec. LIGHT: a script that
+    needs no ROS (pid files, signals, logs) skips the container's shell setup (remote.ssh_command)."""
     host, spec = remote.place(robot, stack.host)
-    if remote.in_container() and (remote.is_here(host, spec) or not spec['ssh'] and not shutil.which('docker')):
-        argv, env = ['bash', '-c', script], dict(os.environ, **remote.local_env(robot, True))
-        if light:
-            env.pop('BASH_ENV', None)
-    else:
-        argv, env = remote.words(robot, host, spec, script, light=light)
+    if not remote.in_container() or not (remote.is_here(host, spec) or not spec['ssh'] and not shutil.which('docker')):
+        return (host, *remote.words(robot, host, spec, script, light=light))
+    env = dict(os.environ, **remote.local_env(robot, True))
+    if light:
+        env.pop('BASH_ENV', None)
+    return host, ['bash', '-c', script], env
+
+
+def run_on(robot, stack, script, stdin=None, tag='astro-', quiet=False, light=False):
+    """(returncode, stdout lines) of SCRIPT on the stack's host (words_on, LIGHT as there). Its stderr is shown only
+    when no line carries TAG (the host was not reached, or the script broke), unless QUIET."""
+    host, argv, env = words_on(robot, stack, script, light)
     try:
         done = subprocess.run(argv, env=env, input=stdin or '', capture_output=True, text=True)
     except OSError as error:              # no ssh or docker here
@@ -609,8 +614,7 @@ def logs(robot, name, follow):
         raise config.Error(f'no stack {name!r} (stacks: {", ".join(stacks)})')
     stack = stacks[named(stacks, name)[0]]
     name = stack.name
-    host, spec = remote.place(robot, stack.host)
-    argv, env = remote.words(robot, host, spec, logs_script(name, robot_data(robot), follow), light=True)
+    _, argv, env = words_on(robot, stack, logs_script(name, robot_data(robot), follow), light=True)
     try:
         return subprocess.call(argv, env=env)
     except KeyboardInterrupt:

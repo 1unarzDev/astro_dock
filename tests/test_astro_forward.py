@@ -375,6 +375,29 @@ class HereWords(unittest.TestCase):
                 self.assertEqual(remote.words(robot, 'other', spec, 'astro status')[0], ['ssh', 'other'])
                 ssh.assert_called_once()
 
+    def test_logs_skip_the_ros_shell_setup_in_the_container_and_from_the_host(self):
+        """astro logs needs no ROS: BASH_ENV (seconds of shell setup on a Jetson) is off wherever it runs."""
+        robot = mock.Mock(astro={'stacks': {'nav': {'host': 'pc', 'run': 'true', 'ready': ['/odom']}}},
+                          env=lambda: {'ROS_DOMAIN_ID': '7'}, state_raw=lambda: '')
+        robot.name = 'a'
+        robot.hosts.return_value = {'pc': {'ssh': True, 'container': 'devbox', 'address': '10.0.0.5', 'user': '',
+                                           'via': '', 'roles': []}}
+        for inside in (True, False):
+            with self.subTest(inside=inside), mock.patch.object(remote, 'in_container', return_value=inside), \
+                    mock.patch.object(remote, 'is_here', return_value=True), \
+                    mock.patch.dict(os.environ, {'BASH_ENV': '/ws/dev.bashrc'}), \
+                    mock.patch.object(stacks.subprocess, 'call', return_value=0) as call:
+                self.assertEqual(stacks.logs(robot, 'nav', follow=False), 0)
+            argv, env = call.call_args[0][0], call.call_args[1]['env']
+            self.assertIn('exec tail -n 40', argv[-1])
+            if inside:                                     # no docker CLI in the container: right here
+                self.assertEqual(argv[:2], ['bash', '-c'])
+                self.assertNotIn('BASH_ENV', env)
+                self.assertEqual(env['ROS_DOMAIN_ID'], '7')
+            else:
+                self.assertEqual(argv[:2], ['docker', 'exec'])
+                self.assertIn('BASH_ENV=', argv)
+
     def test_a_host_placed_stack_on_a_local_robot_execs_into_its_container(self):
         """astro up/down/logs stay on a host without ROS; the sim's stacks still reach its own container."""
         robot = mock.Mock(astro={}, env=lambda: {'ROS_DOMAIN_ID': '101'})
