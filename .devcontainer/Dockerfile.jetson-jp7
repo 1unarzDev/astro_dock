@@ -1,0 +1,22 @@
+# JetPack 7 (L4T R39) dev image, built on the Jetson itself by prebuild.sh. JetPack 7 is Ubuntu 24.04 as core
+# is, so core runs there with the host's GPU libraries (the nvidia runtime mounts them); this layer adds the
+# OAK (DepthAI v3) camera driver for ROS and its Python API, lidar-inertial odometry, and GPU inference
+# (TensorRT, PyTorch, ONNX Runtime). No CUDA toolkit or ZED SDK: only JetPack 6's image has them.
+ARG BASE_IMAGE=lunarzdev/astro:core
+FROM ${BASE_IMAGE}
+LABEL org.astro.jetpack="7"
+USER root
+RUN astro-ros-install depthai_ros_driver_v3 depthai_descriptions_v3 rko_lio vision_msgs image_transport_plugins \
+    && rm -rf /var/lib/apt/lists/*
+# TensorRT for JetPack 7.2's CUDA 13.2, pinned: unpinned resolves to 11.x, which needs CUDA 13.4.
+ADD --chmod=644 https://repo.download.nvidia.com/jetson/jetson-ota-public.asc /usr/share/keyrings/jetson.asc
+RUN echo "deb [signed-by=/usr/share/keyrings/jetson.asc] https://repo.download.nvidia.com/jetson/common r39.2 main" \
+        > /etc/apt/sources.list.d/jetson.list \
+    && apt-get update && apt-get install -y --no-install-recommends python3-libnvinfer=10.16.2.10-1+cuda13.2 \
+    && rm -rf /etc/apt/sources.list.d/jetson.list /var/lib/apt/lists/*
+USER 1000
+# cv_bridge is compiled against NumPy 1.x (Ubuntu 24.04's) and fails to import with 2.x; OpenCV 4.10 is the last
+# release line whose wheels accept it, and SciPy 1.17 the last that does (core's 1.18 and the scikit-learn on it fail to
+# import with 1.x). setuptools 80 breaks colcon build --symlink-install.
+RUN /workspace/venv/bin/pip install --no-cache-dir 'depthai>=3.2,<4' 'numpy==1.26.4' 'scipy==1.17.0' 'opencv-contrib-python>=4.10,<4.11' \
+        torch==2.15.0 torchvision==0.29.2 'onnxruntime-gpu[cuda]==1.32.0' onnx==1.22.0 'setuptools>=77.0.3,<80' pymavlink

@@ -1,0 +1,18 @@
+# JetPack 7 (L4T R39): Dockerfile.jetson-jp7, which prebuild.sh builds on the board: core plus the OAK camera driver,
+# lidar-inertial odometry and GPU inference (24.5 GB on disk against core's 7.8).
+services:
+  dev:
+    image: ${ASTRO_IMAGE:-astro-jetson-jp7:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.jetson-jp7
+    runtime: nvidia
+    environment:
+      DISPLAY: ${DISPLAY:-}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      EGL_PLATFORM: surfaceless
+    volumes:
+      - /etc/localtime:/etc/localtime:ro   # the host's clock zone: log times and day folders match the laptop's
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - /dev:/dev

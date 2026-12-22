@@ -26,6 +26,7 @@ class InstallRecordTest(unittest.TestCase):
         # Root-only paths move into the temporary directory.
         script = (ROOT / '.devcontainer' / 'astro-ros-install.sh').read_text()
         for old, new in (('/var/lock', str(t / 'lock')), ('/workspace/venv', str(t / 'venv')),
+                         ('/etc/nv_tegra_release', str(t / 'nv_tegra_release')),
                          ('[[ $EUID == 0 ]]', 'true')):
             self.assertIn(old, script)
             script = script.replace(old, new)
@@ -53,6 +54,18 @@ class InstallRecordTest(unittest.TestCase):
         self.assertEqual(first, ['pip:pyubx2>=1.3.9', 'nav2_bringup'])
         self.run_install('nav2_bringup')
         self.assertEqual(len(self.record.read_text().splitlines()), 2)
+
+    def test_the_promotion_hint_names_the_file_this_jetson_s_image_is_built_from(self):
+        for release, ros, pip in (('# R36 (release), REVISION: 4.7', 'jetson-packages.txt', 'requirements.txt'),
+                                  ('# R39 (release), REVISION: 2.1', 'Dockerfile.jetson-jp7', 'Dockerfile.jetson-jp7')):
+            with self.subTest(release=release):
+                for kept in (self.record, self.t / 'installed'):
+                    kept.unlink(missing_ok=True)
+                (self.t / 'nv_tegra_release').write_text(release + ', GCID: 1, BOARD: generic\n')
+                out = self.run_install('nav2_bringup', 'pip:pyubx2')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(f'Keep it: add "nav2_bringup" to .devcontainer/{ros} and rebuild.', out.stdout)
+                self.assertIn(f'Keep it: add "pyubx2" to .devcontainer/{pip} and rebuild.', out.stdout)
 
     def test_image_lists_are_not_recorded_and_bad_specs_refused(self):
         listing = self.t / 'list.txt'

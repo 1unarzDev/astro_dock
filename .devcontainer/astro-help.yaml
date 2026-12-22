@@ -541,7 +541,8 @@ commands:
     details: >-
       ROS names resolve to ros-$ROS_DISTRO-* debs, else build from source into /opt/astro-extra; the shell
       reloads after it. Each install is recorded in .devcontainer/installed.local.txt: move the names to
-      packages.txt (jetson-packages.txt on Jetson, requirements.txt for pip) to keep them.
+      packages.txt (jetson-packages.txt on Jetson, requirements.txt for pip; on JetPack 7 always
+      Dockerfile.jetson-jp7) to keep them.
     params:
       - name: --source
         type: bool

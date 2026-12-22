@@ -30,11 +30,16 @@ else
     exit 1
 fi
 
-override_file="${script_dir}/docker-compose.override.${os_type}.yml"
-[[ -f "$override_file" ]] || { echo "Missing Compose adapter: $override_file" >&2; exit 1; }
-if [[ "$os_type" == jetson ]] && ! grep -q '^# R36 ' /etc/nv_tegra_release; then
-    echo 'Unsupported JetPack: expected JetPack 6 / L4T R36 (JetPack 5 is on legacy/jp5-foxy).' >&2; exit 1
+adapter="$os_type"
+if [[ "$os_type" == jetson ]]; then
+    case "$(head -n 1 /etc/nv_tegra_release 2>/dev/null)" in
+        '# R36 '*) ;;
+        '# R39 '*) adapter=jetson-jp7 ;;
+        *) echo 'Unsupported JetPack: expected JetPack 6 (L4T R36) or 7.2 (R39); JetPack 5 is on legacy/jp5-foxy.' >&2; exit 1 ;;
+    esac
 fi
+override_file="${script_dir}/docker-compose.override.${adapter}.yml"
+[[ -f "$override_file" ]] || { echo "Missing Compose adapter: $override_file" >&2; exit 1; }
 if [[ -n "$selection" && "$os_type" != linux ]]; then
     echo 'Selected YAML supports Linux static off-boat only.' >&2; exit 2
 fi
@@ -161,10 +166,17 @@ if [[ "$os_type" == linux && ( -n "$selection" || -f "$operator_file" ) ]]; then
 else
     mv "$work_file" "$script_dir/docker-compose.override.yml"
 fi
-echo "Selected ${os_type} adapter: $override_file"
+echo "Selected ${adapter} adapter: $override_file"
 # Pull the dev image when the registry has a newer one than this machine (dev-image.sh: the one resolver
 # of the dev image, which the testing preview and sim use too).
 "$script_dir/dev-image.sh" --pull >/dev/null || true
+# JetPack 7's image is a layer on core built here (cached; ASTRO_IMAGE replaces it, ASTRO_NO_PULL=1 keeps the local core).
+if [[ "$adapter" == jetson-jp7 && -z "${ASTRO_IMAGE:-}" ]]; then
+    pull=(--pull); [[ "${ASTRO_NO_PULL:-0}" != 1 ]] || pull=()
+    docker compose -f "$script_dir/docker-compose.yml" -f "$script_dir/docker-compose.override.yml" build "${pull[@]}" dev \
+        || { docker image inspect astro-jetson-jp7:local >/dev/null 2>&1 && echo "WARNING: could not rebuild the JetPack 7 image; keeping the local one." >&2; } \
+        || { echo "Could not build the JetPack 7 image; the error is above (it needs docker access and buildx, and internet the first time)." >&2; exit 1; }
+fi
 # Warn when the running dev container is not built on the image its tag now names (after a
 # pull). Dev Containers adds a UID layer on top, so the tag's layers must prefix the container's.
 compose=(docker compose -f "$script_dir/docker-compose.yml" -f "$script_dir/docker-compose.override.yml")

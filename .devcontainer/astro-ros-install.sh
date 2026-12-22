@@ -9,7 +9,8 @@ if [[ $# == 0 || "$1" == --help ]]; then
     echo 'NAME is a ROS package, an apt package, or pip:SPEC for the /workspace/venv.'
     echo 'Source installs live in /opt/astro-extra; container shells reload after this command.'
     echo 'Each install is recorded in .devcontainer/installed.local.txt; for persistent images'
-    echo 'move its names to packages.txt, jetson-packages.txt or requirements.txt.'
+    echo 'move its names to packages.txt, jetson-packages.txt or requirements.txt'
+    echo '(on JetPack 7 to Dockerfile.jetson-jp7, the image built on the board).'
     exit 0
 fi
 [[ $EUID == 0 ]] || { echo 'Run with sudo -E.' >&2; exit 1; }
@@ -45,8 +46,12 @@ declare -A how
 order=()
 note() { how[$1]="$2"; order+=("$1"); }
 summarize() {
-    local name record="${ROS_WS:-}/.devcontainer/installed.local.txt" target=packages.txt added=false
-    [[ -f /etc/nv_tegra_release ]] && target=jetson-packages.txt
+    local name record="${ROS_WS:-}/.devcontainer/installed.local.txt" target=packages.txt pip_target=requirements.txt added=false
+    # JetPack 6's image reads jetson-packages.txt; JetPack 7 rebuilds only its own Dockerfile, on a published core.
+    case "$(head -n 1 /etc/nv_tegra_release 2>/dev/null)" in
+        '# R39 '*) target=Dockerfile.jetson-jp7 pip_target=Dockerfile.jetson-jp7 ;;
+        *) [[ -f /etc/nv_tegra_release ]] && target=jetson-packages.txt ;;
+    esac
     for name in "${order[@]}"; do echo "✓ $name · ${how[$name]}"; done
     if $from_file || [[ ! -d "${ROS_WS:-}/.devcontainer" ]]; then return; fi
     for name in "${order[@]}"; do
@@ -54,7 +59,7 @@ summarize() {
         awk -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$record" 2>/dev/null && continue
         printf '%s  # %s %s %s %s\n' "$name" "$(date +%F)" "$HOSTNAME" "$ROS_DISTRO" "${how[$name]%% *}" >> "$record"
         added=true
-        [[ "$name" == pip:* ]] && echo "Keep it: add \"${name#pip:}\" to .devcontainer/requirements.txt and rebuild." \
+        [[ "$name" == pip:* ]] && echo "Keep it: add \"${name#pip:}\" to .devcontainer/$pip_target and rebuild." \
             || echo "Keep it: add \"$name\" to .devcontainer/$target and rebuild."
     done
     $added || return 0
