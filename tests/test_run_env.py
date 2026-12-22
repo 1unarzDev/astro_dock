@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -192,6 +193,13 @@ class RunEnvTest(unittest.TestCase):
             path = Path(tmp) / 'run.yaml'
             path.write_text(text)
             return run_env.resolve([ROOT / 'config/run.yaml', path], env or {})
+
+    def test_the_default_dds_profile_has_no_shared_memory(self):
+        # Fast DDS sleeps 0.33 s or more in a publishing thread when a new peer's shared-memory port isn't ready, so any
+        # starting ROS program could freeze a running driver. A package that needs it opts in from its launch files.
+        text = re.sub('<!--.*?-->', '', (ROOT / 'config/fastdds.xml').read_text(), flags=re.S)
+        self.assertEqual(re.findall('<type>(.*?)</type>', text), ['UDPv4'])
+        self.assertIn('<useBuiltinTransports>false</useBuiltinTransports>', text)
 
     def test_strict_refusals(self):
         for text in ('ros: {domain_id: 1, domain_id: 2}', 'ros: &a {domain_id: 1}', 'ros: {<<: {domain_id: 1}}',

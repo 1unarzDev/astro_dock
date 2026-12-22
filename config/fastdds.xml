@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Default Jazzy graph: DDS fragments fit a 1500-byte LAN MTU, avoiding
      IP reassembly stalls when RViz subscribes to maps and costmaps together.
-     A package may opt into its own profile (e.g. for large raw LiDAR) from its launch files. -->
+     No shared memory: Fast DDS 2.14 checks a new peer's shared-memory port and sleeps in the
+     publishing thread, a third of a second at a time for up to about a second, while the peer isn't
+     listening yet (healthy_check in SharedMemGlobal.hpp), so starting any ROS program, even
+     `ros2 topic hz`, could freeze a running driver or controller. ROS adds shared memory back when
+     ROS_AUTOMATIC_DISCOVERY_RANGE is LOCALHOST (the simulator, which stays off the LAN that way);
+     astro sets SUBNET for a robot whose network.env names its LAN_SUBNET. A package may opt into its own profile from its launch files, e.g. shared
+     memory for raw camera images (whose nodes can then freeze) or TCP for large raw LiDAR. -->
 <dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
 <profiles>
   <transport_descriptors>
@@ -11,10 +17,6 @@
       <maxMessageSize>1400</maxMessageSize>
       <!-- Fast DDS sizes sockets from rmem_default unless told; the 4 MiB cap is net.core.rmem_max. -->
       <receiveBufferSize>4194304</receiveBufferSize>
-    </transport_descriptor>
-    <transport_descriptor>
-      <transport_id>local_shm</transport_id>
-      <type>SHM</type>
     </transport_descriptor>
   </transport_descriptors>
   <participant profile_name="astro_default" is_default_profile="true">
@@ -33,7 +35,7 @@
           <leaseAnnouncement><sec>5</sec></leaseAnnouncement>
         </discovery_config>
       </builtin>
-      <userTransports><transport_id>mtu_udp</transport_id><transport_id>local_shm</transport_id></userTransports>
+      <userTransports><transport_id>mtu_udp</transport_id></userTransports>
       <useBuiltinTransports>false</useBuiltinTransports>
     </rtps>
   </participant>
