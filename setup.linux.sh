@@ -243,6 +243,70 @@ stage_docker() {
     COMPLETED+=(docker)
 }
 
+# JetPack 7 (L4T R39): it needs the boot changes below, and its dev image is built on the board (stage_compose).
+is_jetpack7() { [[ "$(head -n 1 /etc/nv_tegra_release 2>/dev/null)" == '# R39 '* ]]; }
+
+# JetPack 7.2 boot race: a program that opens the GPU while it is starting (nvidia-cdi-refresh, a container) can
+# leave it dead until the next boot. The kernel command line names /etc/firmware, a directory the image does not
+# have (NVIDIA: a packaging mismatch), so each firmware file is looked up through /lib's symlink instead, and the
+# thread's analysis, which NVIDIA has not reproduced, is that these lookups reach the kernel's symlink limit. Naming
+# /usr/lib/firmware is a community workaround, which NVIDIA calls reasonable until it has a fix.
+# https://forums.developer.nvidia.com/t/389715
+# Opened before nvpmodel has run, the GPU also keeps the wrong power mode; NVIDIA's fix is to order them.
+# https://forums.developer.nvidia.com/t/388123
+REBOOT_NEEDED=false
+BOOT_ERROR=""
+fix_jetson_gpu_boot() {
+    local conf=/boot/extlinux/extlinux.conf old='firmware_class\.path=/etc/firmware/?([[:space:]]|$)' unit dropin changed=false would=
+    is_jetpack7 || return 0
+    ! $DRY_RUN || would="would change: "
+    if [[ ! -r "$conf" ]]; then
+        echo "GPU firmware path: skipped, $conf is missing or not readable."
+    elif ! grep -Eq "$old" "$conf"; then
+        echo "GPU firmware path: nothing to change, $conf sets $(grep -o 'firmware_class\.path=[^[:space:]]*' "$conf" | sort -u | paste -sd ' ' | grep . || echo 'no firmware_class.path')."
+    elif [[ ! -d /usr/lib/firmware/nvidia/ga10b ]]; then
+        echo "GPU firmware path: skipped, the firmware is not in /usr/lib/firmware/nvidia/ga10b."
+    elif patch_boot_firmware_path "$conf" "$old"; then
+        echo "GPU firmware path: $would/etc/firmware -> /usr/lib/firmware in $conf (backup: $conf.before-gpufix)."
+        REBOOT_NEEDED=true
+    else
+        BOOT_ERROR="GPU firmware path: could not write the change; $conf is as it was"
+        echo "WARNING: $BOOT_ERROR (the error is above)." >&2
+    fi
+    for unit in nvidia-cdi-refresh docker; do
+        dropin="/etc/systemd/system/$unit.service.d/10-after-nvpmodel.conf"
+        if [[ "$(cat "$dropin" 2>/dev/null)" == $'[Unit]\nAfter=nvpmodel.service' ]]; then
+            echo "$unit.service: already starts after nvpmodel.service."
+            continue
+        fi
+        run sudo mkdir -p "${dropin%/*}"
+        run_shell "printf '[Unit]\\nAfter=nvpmodel.service\\n' | sudo tee $dropin >/dev/null"
+        echo "$unit.service: ${would}starts after nvpmodel.service from the next boot ($dropin)."
+        changed=true
+    done
+    ! $changed || { run sudo systemctl daemon-reload; REBOOT_NEEDED=true; }
+    ! $DRY_RUN || REBOOT_NEEDED=false
+    ! $REBOOT_NEEDED || echo "Reboot for these to take effect."
+}
+# patch_boot_firmware_path CONF OLD: the board boots from CONF, so the new text is written beside it, compared, and
+# only then renamed over it; any failure leaves CONF alone.
+patch_boot_firmware_path() {
+    local conf="$1" work ok=false
+    work="$(mktemp)" || return 1
+    if sed -E "s#$2#firmware_class.path=/usr/lib/firmware\\1#g" "$conf" > "$work" \
+        && [[ "$(wc -l < "$work")" == "$(wc -l < "$conf")" ]] \
+        && run sudo cp -p --update=none "$conf" "$conf.before-gpufix" \
+        && run sudo cp -p "$conf" "$conf.new" && run sudo cp "$work" "$conf.new" \
+        && run cmp "$work" "$conf.new" && run sudo sync && run sudo mv "$conf.new" "$conf"; then
+        ok=true
+        run sudo sync || true
+    else
+        run sudo rm -f "$conf.new" || true
+    fi
+    rm -f "$work"
+    $ok
+}
+
 stage_gpu() {
     heading "NVIDIA container runtime"
     if ! $HAS_NVIDIA; then
@@ -257,8 +321,14 @@ stage_gpu() {
     fi
     echo "This installs NVIDIA Container Toolkit unless present and registers the nvidia runtime."
     echo "It does not install or replace the host GPU driver."
-    approve "Install NVIDIA Container Toolkit?" || { SKIPPED+=(gpu); return; }
-    local before
+    local before prompt="Install NVIDIA Container Toolkit?"
+    if is_jetpack7; then
+        echo "On JetPack 7 it also changes how the board boots, so the GPU starts reliably: in /boot/extlinux/extlinux.conf"
+        echo "the kernel's firmware path becomes /usr/lib/firmware (a backup is kept), and docker.service and"
+        echo "nvidia-cdi-refresh.service start after nvpmodel.service. A reboot applies it."
+        prompt="Install NVIDIA Container Toolkit and make these boot changes?"
+    fi
+    approve "$prompt" || { SKIPPED+=(gpu); return; }
     if command -v nvidia-ctk >/dev/null 2>&1; then
         echo "NVIDIA Container Toolkit is installed; keeping it."
     else
@@ -278,12 +348,13 @@ stage_gpu() {
     if [[ "$RUNTIME" == docker && "$before" != "$(cat /etc/docker/daemon.json 2>/dev/null || true)" ]]; then
         run sudo systemctl restart docker
     fi
+    fix_jetson_gpu_boot
     COMPLETED+=(gpu)
 }
 
 stage_devices() {
     heading "Robot device access"
-    echo "This installs scoped CubePilot/ZED/camera udev rules and adds $USER to dialout, video, and render when those groups exist."
+    echo "This installs scoped CubePilot/ZED/OAK/camera udev rules and adds $USER to dialout, video, and render when those groups exist."
     echo "It never recursively changes /dev. Containers remain privileged and bind the complete /dev tree."
     $IMMUTABLE && echo "The rules are written to /etc only if the host permits it; otherwise bake them into the immutable OS image."
     approve "Install device rules and group memberships?" || { SKIPPED+=(devices); return; }
@@ -292,6 +363,7 @@ stage_devices() {
     printf '%s\n' \
         'SUBSYSTEM=="tty", ATTRS{idVendor}=="2dae", GROUP="dialout", MODE="0666", TAG+="uaccess"' \
         'SUBSYSTEM=="usb", ATTR{idVendor}=="2b03", GROUP="video", MODE="0666", TAG+="uaccess"' \
+        'SUBSYSTEM=="usb", ATTR{idVendor}=="03e7", GROUP="video", MODE="0666", TAG+="uaccess"' \
         'SUBSYSTEM=="video4linux", GROUP="video", MODE="0666", TAG+="uaccess"' \
         > "$rules_file"
     run sudo install -m 0644 "$rules_file" /etc/udev/rules.d/99-astro-robotics.rules
@@ -393,11 +465,48 @@ stage_deps() {
 
 stage_compose() {
     heading "Compose selection"
-    echo "This selects the repository's host adapter and pulls the dev container's image (several GB the first time,"
-    echo "with docker's progress), so astro start opens at once."
+    if is_jetpack7; then
+        echo "This selects the JetPack 7 adapter and builds its dev image on this board (about 25 GB on disk; the first"
+        echo "build downloads most of it), so astro start opens at once."
+    else
+        echo "This selects the repository's host adapter and pulls the dev container's image (several GB the first time,"
+        echo "with docker's progress), so astro start opens at once."
+    fi
     approve "Select the Compose adapter now?" || { SKIPPED+=(compose); return; }
-    run bash "$SCRIPT_DIR/.devcontainer/prebuild.sh"
+    if is_jetpack7; then
+        build_jetpack7_image || { SKIPPED+=(compose); return; }
+    else
+        run bash "$SCRIPT_DIR/.devcontainer/prebuild.sh"
+    fi
     COMPLETED+=(compose)
+}
+
+# prebuild.sh on JetPack 7, where it builds the image and fails without one. On a fresh board the docker stage has just
+# put the user in the docker group, which this login gets only when it is renewed: sg runs prebuild with it now.
+# On a failure COMPOSE_ERROR says why, for the summary, and the remaining stages still run.
+COMPOSE_ERROR=""
+build_jetpack7_image() {
+    local prebuild="$SCRIPT_DIR/.devcontainer/prebuild.sh" shell=(bash -c) new_group=false interrupted=false error status=0
+    [[ " $(id -nG) " == *" docker "* || " $(id -nG "$USER") " != *" docker "* ]] || new_group=true
+    if $new_group && command -v sg >/dev/null; then shell=(sg docker -c) new_group=false; fi
+    # docker takes Ctrl-C itself and just fails, so note it here: it ends the setup, where a failed build doesn't.
+    trap 'interrupted=true' INT
+    run "${shell[@]}" "bash $(printf %q "$prebuild")" || status=$?
+    trap - INT
+    ! $interrupted || { echo "Interrupted." >&2; exit 130; }
+    (( status )) || return 0
+    if ! command -v docker >/dev/null; then
+        COMPOSE_ERROR="docker is not installed (--components docker installs it)"
+    elif $new_group; then
+        COMPOSE_ERROR="this login does not have the docker group yet; log out and back in"
+    elif ! error="$("${shell[@]}" "docker version --format '{{.Server.Version}}'" 2>&1 >/dev/null)"; then
+        COMPOSE_ERROR="docker does not answer: $(tail -n 1 <<<"$error")"
+    elif ! docker buildx version >/dev/null 2>&1; then
+        COMPOSE_ERROR="docker buildx is missing; install docker-buildx-plugin (Docker's packages) or docker-buildx (Ubuntu's)"
+    else
+        COMPOSE_ERROR="prebuild.sh failed, its error is above (the first build needs internet)"
+    fi
+    return 1
 }
 
 # crane, the simulator, when it is installed (its release installer: github.com/1unarzDev/crane_sim): the stack
@@ -819,7 +928,13 @@ main() {
     if [[ " ${COMPLETED[*]} " == *" docker " || " ${COMPLETED[*]} " == *" devices " ]]; then
         echo "Log out and back in before relying on new group memberships."
     fi
+    ! $REBOOT_NEEDED || echo "Reboot for the GPU boot changes to take effect."
+    [[ -z "$BOOT_ERROR" ]] || echo "WARNING: $BOOT_ERROR." >&2
     echo "Rerun ./setup.linux.sh --components devices to reapply and list device access."
+    [[ -z "$COMPOSE_ERROR" ]] || {
+        echo "The dev image was not built: $COMPOSE_ERROR. Then run ./setup.linux.sh --components compose" >&2
+        exit 1
+    }
 }
 
 main
