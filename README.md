@@ -45,6 +45,8 @@ profile commit out on every host. Secrets live in `~/.config/astro/secrets.env`,
 
 ### Development
 
+Codemap: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ```bash
 python3 -m unittest discover -s tests
 tests/smoke.sh                 # contacts nothing; must pass before landing

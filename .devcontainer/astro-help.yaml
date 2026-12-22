@@ -214,7 +214,7 @@ commands:
       - {name: --every, type: float, default: 15, description: 'Seconds between rounds, e.g. 30 on a weak link.'}
       - {name: --from, choices_from: 'astro _choices on', description: 'Only this computer of the robot; leave out for all of them.'}
       - {name: --bwlimit, type: int, default: 0, description: 'Cap each copy in KB/s so the link stays free for driving, e.g. 2000; 0 = no cap.'}
-      - {name: --date, default: today, description: 'The day folder to copy, e.g. 2026-12-13.', free: a YYYY-MM-DD date}
+      - {name: --date, default: today, description: 'The day folder to copy to this laptop, e.g. 2026-12-13.', free: a YYYY-MM-DD date}
     examples:
       - astro rec sync
       - astro rec sync --bwlimit 3000
