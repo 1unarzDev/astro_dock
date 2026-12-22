@@ -28,7 +28,7 @@ deps:
   hjson:    {cmds: [hjson], side: host, pacman: '-', apt: '-', dnf: '-', brew: hjson}
 # Commands the tools call that are not host packages: shell builtins, coreutils/base system, or provided elsewhere.
 allow:
-  base: [bash, sh, env, cat, cut, tr, sed, awk, grep, find, sort, uniq, head, tail, wc, tee, xargs, tar, gzip, date, sleep, mkdir, rm, cp, mv, ln, ls, stat, chmod, chown, kill, ps, id, uname, hostname, mktemp, dirname, basename, readlink, realpath, touch, test, true, false, printf, echo, sudo, nproc, du, df, diff, cmp, install, getent, tput, stdbuf, base64, cksum, md5sum, sha256sum, mount, find, which, command, less, nice, timeout, rmdir, seq, reset, pwd, whoami, dir]
+  base: [bash, sh, env, cat, cut, tr, sed, awk, grep, paste, logger, find, sort, uniq, head, tail, wc, tee, xargs, tar, gzip, date, sleep, mkdir, rm, cp, mv, ln, ls, stat, chmod, chown, kill, ps, id, uname, hostname, mktemp, dirname, basename, readlink, realpath, touch, test, true, false, printf, echo, sudo, nproc, du, df, diff, cmp, install, getent, tput, stdbuf, base64, cksum, md5sum, sha256sum, mount, find, which, command, less, nice, timeout, rmdir, seq, reset, pwd, whoami, dir]
   # words the scan reads as commands in prose or in a name (comment-like text, other programs' subcommands)
   prose: [file, link, info, import, pg, cmd, cannot, starts, stay, restores, code, join, rpm]
-  workspace_stage: [cmake, makepkg, yay, systemd-run, docker, systemctl, journalctl, loginctl, timedatectl, udevadm, nmcli, chronyd, chronyc, colcon, ccache, avahi-daemon, gh, ssh-copy-id, sshpass, python3, hw.sh, mv, cx]
+  workspace_stage: [cmake, makepkg, yay, systemd-run, docker, systemctl, journalctl, loginctl, timedatectl, udevadm, nmcli, iptables, arping, chronyd, chronyc, colcon, ccache, avahi-daemon, gh, ssh-copy-id, sshpass, python3, hw.sh, mv, cx]

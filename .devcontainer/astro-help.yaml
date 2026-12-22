@@ -724,14 +724,23 @@ commands:
     place: host
     level: setup
     summary: Make this laptop the one that operates the robot (its link, network gateway and time source).
-    details: Takes the operator station roles (robot link, gateway, time), keys and the station file.
+    details: Takes the operator station roles (robot link, gateway, time), keys and the station file. Refused on a robot computer, where the gateway address would clash with the operator laptop's and take both off the network.
     params:
       - {name: --dry-run, type: bool, description: Show the steps; change nothing.}
+      - {name: --i-am-the-station, type: bool, description: 'Take the station even though this computer looks like a robot computer.'}
+  - name: station status
+    run: $ROS_WS/hw.sh station status
+    place: host
+    level: setup
+    summary: Show which computer holds the robot network's gateway address, and warn when it is a robot computer.
   - name: station release
     run: $ROS_WS/hw.sh station release
     place: host
     level: setup
     summary: Stop this laptop operating the robot, so another one can take over.
+    details: Undoes station take on this computer - the gateway hook, address, service and rules, the heartbeat service and its station file. Run it on a robot computer that took the station by mistake.
+    params:
+      - {name: --dry-run, type: bool, description: Show what it would undo; change nothing.}
   - name: overlay
     run: $ROS_WS/hw.sh overlay
     level: setup

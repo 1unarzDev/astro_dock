@@ -29,6 +29,10 @@ env key of the same name wins.
                                   (default: the profile's own network env; else stays as written), so no
                                   secret shows
   profile.py value ENV REGISTRY KEY  one value of ENV or a role key (fails when neither has KEY)
+  profile.py robot WS [--markers]  why this machine is a robot computer, one reason per line (none: not one as
+                                  far as the profiles of the checkout WS tell; see robot_host()); --markers:
+                                  the words the gateway hook checks (ROBOT_HOSTS, ROBOT_MACS, ROBOT_ADDRS,
+                                  ROBOT_NAMES shell assignments)
   profile.py follow DIR [REF] [fresh]
                                   how the profile set checkout DIR follows ASTRO_PROFILES_REF (see
                                   follow(); shell assignments)
@@ -482,6 +486,100 @@ def boat_lan(root, vessels, addrs):
 SOURCE_KEYS = ('ASTRO_PROFILES', 'ASTRO_PROFILES_URL', 'ASTRO_PROFILES_REF')
 
 
+def markers(root):
+    """How a robot computer knows itself, from a loaded Root: {'leases': {mac: name}, 'leased': names with a
+    reservation, 'hosts': registry hosts, 'addresses': {address: host}, 'robots': robot member names}; hosts
+    with the operator role left out (those are stations)."""
+    def operator(name):
+        return 'operator' in root.roles(name)
+    out = {'leases': {}, 'leased': [], 'hosts': [], 'addresses': {},
+           'robots': [n for n, k in root.members.items() if k in ROBOT_KINDS]}
+    for member in root.envs:
+        for name, mac in root.leases(member).items():
+            if not operator(name):
+                out['leases'].setdefault(mac, name)
+                out['leased'] += [] if name in out['leased'] else [name]
+        for address, name in root.boat_addresses(member).items():
+            out['addresses'].setdefault(address, name)
+    for listed in root.hosts.values():
+        out['hosts'] += [h for h in listed if not operator(h) and h not in out['hosts']]
+    return out
+
+
+def markers_unloaded(root):
+    """markers() of a profile set that does not load (no PyYAML, a broken file): what can be read without YAML,
+    so the robot check still recognises a boat computer by its reservation or its robot's name. No registry
+    hosts: those need YAML."""
+    out = {'leases': {}, 'leased': [], 'hosts': [], 'addresses': {}, 'robots': []}
+    for profile in sorted(Path(root).glob('*/profile.yaml')) if root else []:
+        try:
+            text = profile.read_text()
+        except OSError:
+            continue
+        if re.search(r'^kind:\s*(%s)\b' % '|'.join(ROBOT_KINDS), text, re.M):
+            out['robots'].append(profile.parent.name)
+        found = re.search(r'^network_env:\s*([^\s#]+)', text, re.M)
+        try:
+            env = network(str(profile.parent / found.group(1))) if found else {}
+        except (OSError, ValueError):
+            continue
+        for mac, name, address in leases(env):
+            out['leases'].setdefault(mac, name)
+            out['leased'] += [] if name in out['leased'] else [name]
+            out['addresses'].setdefault(address, name)
+    return out
+
+
+def boat_reasons(marks, hostname, macs, addrs, model=None):
+    """Why this machine (HOSTNAME, local MACS and ADDRS) is a boat computer by MARKS (markers()), plus a
+    device-tree model (HW_DT_MODEL, tests): the board computers have one, laptops do not. [] when none."""
+    out = []
+    model = Path(model or os.environ.get('HW_DT_MODEL', DT_MODEL))
+    if model.exists():
+        out.append(f'device-tree model {model}')
+    for mac, name in marks['leases'].items():
+        if mac in macs:
+            out.append(f'MAC {mac} is leased to {name}')
+    if hostname in marks['leased']:
+        out.append(f'hostname {hostname} has a lease')
+    if hostname in marks['hosts']:
+        out.append(f'hostname {hostname} is a registry host without the operator role')
+    for address, name in marks['addresses'].items():
+        if any(str(a) == address for a in addrs):
+            out.append(f'address {address} belongs to {name}')
+    return list(dict.fromkeys(out))
+
+
+def robot_host(ws, env=None):
+    """(reasons, marks): why this machine is a robot computer ([] when nothing says so), the one check before
+    anything only the operator station may do (station take, setup's gateway and operator time stages). The
+    boat-computer markers of resolve(), plus --host/ASTRO_HOST naming such a host and a hostname with a robot's
+    name as one of its words (a-spare for robot a). Fail safe: a profile set that does not load still counts
+    by what is readable without YAML (markers_unloaded); generic mode has the device-tree model only."""
+    env = os.environ if env is None else env
+    try:
+        root = profiles_root(ws, env)
+    except Error:
+        root = None
+    marks = markers_unloaded(None)
+    if root:
+        try:
+            if yaml is None:
+                raise Error(NO_YAML)
+            marks = markers(Root(root))
+        except Exception:                                         # unsure: read what needs no YAML
+            marks = markers_unloaded(root)
+    hostname = env.get('HW_HOSTNAME') or socket.gethostname().split('.')[0]
+    out = boat_reasons(marks, hostname, local_macs(env.get('HW_SYSFS_NET', '/sys/class/net')), local_addrs(),
+                       env.get('HW_DT_MODEL'))
+    named = env.get('ASTRO_HOST', '')
+    if named and named != hostname and named in marks['hosts'] + marks['leased']:
+        out.append(f'--host/ASTRO_HOST {named} is a robot computer')
+    words = re.split(r'[-_.]', hostname.lower())
+    out += [f'hostname {hostname} names robot {r}' for r in marks['robots'] if r.lower() in words]
+    return list(dict.fromkeys(out)), marks
+
+
 def source(env=None):
     """The profile set's source, the one reading of it (hw.sh and astro): {HW_PROFILES_CONFIG: the file,
     KEY: value} for the SOURCE_KEYS the file sets (ASTRO_PROFILES_CONFIG, default ~/.config/astro/profiles.env;
@@ -579,26 +677,7 @@ def resolve(root_path):
         for host in listed:
             owners.setdefault(host, []).append(member)
 
-    def operator(name):
-        return 'operator' in root.roles(name)
-
-    boat = []                                                    # why this machine is a boat computer
-    model = Path(os.environ.get('HW_DT_MODEL', DT_MODEL))
-    if model.exists():
-        boat.append(f'device-tree model {model}')
-    for member in root.envs:
-        for name, mac in root.leases(member).items():
-            if mac in macs and not operator(name):
-                boat.append(f'MAC {mac} is leased to {name}')
-            if name == hostname and not operator(name):
-                boat.append(f'hostname {hostname} has a lease')
-    if hostname in owners and not operator(hostname):
-        boat.append(f'hostname {hostname} is a registry host without the operator role')
-    for member in root.envs:
-        for address, name in root.boat_addresses(member).items():
-            if any(str(a) == address for a in addrs):
-                boat.append(f'address {address} belongs to {name}')
-    boat = list(dict.fromkeys(boat))
+    boat = boat_reasons(markers(root), hostname, macs, addrs)    # why this machine is a boat computer
     vessel, chosen = selected()
     if vessel and root.members.get(vessel) not in ROBOT_KINDS:
         raise Error(f'{chosen} {vessel}: not a robot (robots: {" ".join(vessels)})')
@@ -685,6 +764,17 @@ def main(command, *args):
         return
     if command == 'root':
         print(profiles_root(args[0]) or '')
+        return
+    if command == 'robot':                   # hw_robot_guard, setup's gateway hook: works without PyYAML
+        reasons, marks = robot_host(args[0])
+        if args[1:] == ('--markers',):        # shell words the gateway hook checks with no Python or profiles
+            print('ROBOT_HOSTS=%s' % shlex.quote(' '.join(marks['hosts'] + [n for n in marks['leased']
+                                                                          if n not in marks['hosts']])))
+            print('ROBOT_MACS=%s' % shlex.quote(' '.join(marks['leases'])))
+            print('ROBOT_ADDRS=%s' % shlex.quote(' '.join(marks['addresses'])))
+            print('ROBOT_NAMES=%s' % shlex.quote(' '.join(r.lower() for r in marks['robots'])))
+        elif reasons:
+            print('\n'.join(reasons))
         return
     if command == 'follow':                  # hw_profiles_follow
         path, ref, fresh = (list(args) + ['', ''])[:3]

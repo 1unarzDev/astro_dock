@@ -24,6 +24,12 @@ needs_profile() {
     SKIPPED+=("$1")
     return 1
 }
+# robot_guard WHAT: exit unless this is no robot computer (devices/lib.sh hw_robot_guard, the one check;
+# --i-am-the-station overrides it). The gateway and operator time roles belong to the operator laptop only.
+STATION_OVERRIDE=""
+robot_guard() {
+    ( HW_ROOT="$SCRIPT_DIR" HW_PROGRAM=hw.sh; source "$SCRIPT_DIR/devices/lib.sh"; hw_robot_guard "$1" $STATION_OVERRIDE ) || exit 1
+}
 # The running dev container of this checkout, by its name (devices/lib.sh hw_dev_container).
 dev_container() { ( source "$SCRIPT_DIR/devices/lib.sh" && hw_dev_container "$SCRIPT_DIR" ); }
 
@@ -56,6 +62,8 @@ Options:
                             station (default: found by hostname, MAC or boat-LAN address)
   --role ROLE               Repos stage: the role whose repositories to add to repos.all (repeatable;
                             default: this host's registry roles)
+  --i-am-the-station        Run the gateway stage and the operator clock (ASTRO_NTP_ALLOW=operator) even
+                            though this machine looks like a robot computer (refused otherwise)
   --non-interactive         Disable prompts (requires --yes)
   --yes                     Approve the overall plan and every stage
   -h, --help                Show this help
@@ -67,6 +75,7 @@ while (($#)); do
         --dry-run) DRY_RUN=true ;;
         --yes) ASSUME_YES=true ;;
         --non-interactive) NON_INTERACTIVE=true ;;
+        --i-am-the-station) STATION_OVERRIDE=--i-am-the-station ;;
         --components)
             shift
             [[ $# -gt 0 ]] || { echo "--components requires a value" >&2; exit 2; }
@@ -589,6 +598,8 @@ stage_operator_key() {
 stage_clock() {
     local servers allow="${ASTRO_NTP_ALLOW:-}" server file config service lan_server lan_subnet peers=""
     local chrony=false lan=false local_servers=() sources=/etc/chrony/astro-sources operators=() stratum=true serve_lan=false
+    # Serving the boat LAN as its operator laptop: never from a robot computer.
+    [[ "$allow" != operator ]] || robot_guard "the operator time role (ASTRO_NTP_ALLOW=operator)"
     # "lan" names the vessel's time server (the registry's time_server role, TIME_SERVER_IP) and subnet
     # (LAN_SUBNET of the profile network env); the operator role's hosts (OPERATOR_IP) have internet time.
     # Read only for the lan and operator modes: generic mode and an unmatched machine have none.
@@ -606,9 +617,10 @@ stage_clock() {
     # A client of the LAN server also answers the LAN subnet, so every host can follow it.
     [[ "${servers[*]}" == lan ]] && servers=("$lan_server") peers="$lan_subnet" lan=true
     # The LAN server also follows an operator laptop that has internet time; "operator" serves the
-    # subnet from such a laptop, only while it is itself synchronized (no local stratum).
+    # subnet from such a laptop, and at local stratum 10 without internet too: its RTC keeps time, while
+    # a boat computer without one boots far off and must follow the station's clock at the lake.
     [[ "$allow" == lan ]] && allow="$lan_subnet" serve_lan=true
-    [[ "$allow" == operator ]] && allow="$lan_subnet" stratum=false
+    [[ "$allow" == operator ]] && allow="$lan_subnet"
     # Only a time server on the LAN (or another private address) is preferred and polled fast.
     for server in "${servers[@]}"; do
         if $lan || [[ "$server" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]]; then
@@ -716,30 +728,35 @@ stage_clock() {
 }
 
 stage_gateway() {
-    local subnet gateway_ip unit hook device
+    local subnet gateway_ip unit hook device markers
     needs_profile gateway || return 0
+    robot_guard "the gateway stage (claiming the gateway address)"
     network_env >/dev/null || exit 1
     subnet="$(net LAN_SUBNET)" gateway_ip="$(net GATEWAY_IP)"
     heading "Boat LAN internet gateway"
     echo "Forwards and NATs $subnet through this host's normal routing (WARP when connected),"
     echo "persisted as astro-gateway.service. Run it only on the device that serves as the boat gateway."
+    echo "Its NetworkManager hook claims $gateway_ip on each link-up only while no other computer answers for it"
+    echo "(arping -D) and never on a robot computer; ./hw.sh station release undoes the stage."
     [[ "$subnet" =~ ^[0-9.]+/[0-9]+$ ]] || { echo "Invalid LAN_SUBNET in $(network_env): $subnet" >&2; exit 2; }
+    [[ "$gateway_ip" =~ ^[0-9.]+$ ]] || { echo "Invalid GATEWAY_IP in $(network_env): $gateway_ip" >&2; exit 2; }
     approve "Share this host's internet with $subnet?" || { SKIPPED+=(gateway); return; }
+    # The hook's duplicate-address check needs iputils arping (another arping's -D means something else).
+    if ! arping -V 2>&1 | grep -q iputils; then
+        case "$(pkg_mgr)" in apt) pkg_install iputils-arping ;; *) pkg_install iputils ;; esac
+        $DRY_RUN || arping -V 2>&1 | grep -q iputils \
+            || echo "No iputils arping: the gateway hook will not claim $gateway_ip until it is installed." >&2
+    fi
     # The boat routes internet back through us; accepting its default route loops.
     # A NetworkManager dispatcher claims the gateway address on whichever link joins the boat LAN.
     if command -v nmcli >/dev/null 2>&1 && [[ "$(nmcli -g RUNNING general 2>/dev/null)" == running ]]; then
         hook="$(mktemp)"
-        sed -e "s|@SUBNET@|$subnet|g" -e "s|@GATEWAY@|$gateway_ip|g" -e "s|@PREFIX@|${subnet#*/}|g" > "$hook" <<'EOF'
-#!/bin/sh
-# Claim the boat gateway address on whichever wired link joins the boat LAN.
-case "$2" in up|dhcp4-change) ;; *) exit 0 ;; esac
-ip -4 -o addr show dev "$1" to @SUBNET@ | grep -q . || exit 0
-uuid=$(nmcli -g GENERAL.CON-UUID device show "$1") && [ -n "$uuid" ] || exit 0
-nmcli -g ipv4.addresses connection show uuid "$uuid" | grep -q "@GATEWAY@/" &&
-    [ "$(nmcli -g ipv4.never-default connection show uuid "$uuid")" = yes ] && exit 0
-nmcli connection modify uuid "$uuid" +ipv4.addresses @GATEWAY@/@PREFIX@ ipv4.never-default yes ipv6.never-default yes
-nmcli device reapply "$1"
-EOF
+        # The robot markers the hook checks at each link-up (profile.py robot --markers: shell assignments).
+        markers="$(python3 -I "$SCRIPT_DIR/devices/profile.py" robot "$SCRIPT_DIR" --markers)" || exit 1
+        eval "$markers"
+        sed -e "s|@SUBNET@|$subnet|g" -e "s|@GATEWAY@|$gateway_ip|g" -e "s|@PREFIX@|${subnet#*/}|g" \
+            -e "s|@ROBOT_HOSTS@|$ROBOT_HOSTS|" -e "s|@ROBOT_MACS@|$ROBOT_MACS|" -e "s|@ROBOT_ADDRS@|$ROBOT_ADDRS|" \
+            -e "s|@ROBOT_NAMES@|$ROBOT_NAMES|" "$SCRIPT_DIR/devices/gateway-hook.sh" > "$hook"
         run sudo install -m 0755 "$hook" /etc/NetworkManager/dispatcher.d/90-astro-gateway
         rm -f "$hook"
         for device in $(nmcli -g DEVICE device); do

@@ -12,13 +12,19 @@
 #                            host's ASTRO_PROFILES_REF. Then one build per host of the packages that need
 #                            it (an edit of an existing .py/.yaml/launch file is live under symlink-install)
 #                            and one result line per host. Runs on a machine's own shell, not in a container.
-#   station take [--dry-run] make this computer the operator station: kernel modules first, the boat
+#   station take [--dry-run] [--i-am-the-station]
+#                            make this computer the operator station: refused on a robot computer
+#                            (hw_robot_guard; --i-am-the-station overrides), kernel modules first, the boat
 #                            link by the vessel subnet, the gateway and operator time roles (setup's
 #                            gateway and clock stages), the operator key on the boat hosts and in the dev
 #                            container, the station file on every boat host, and the hosts profile's
 #                            operator_heartbeat command as a systemd --user service (devices/heartbeat.sh
 #                            runs it in the dev container).
-#   station release          stop and disable that heartbeat service.
+#   station status           who holds the gateway address (a warning when a robot computer does).
+#   station release [--dry-run]
+#                            undo a take here: the gateway hook, address, service and rules, the heartbeat
+#                            service and this computer's station file (a mistaken take on a boat computer
+#                            is one command to undo).
 # Boat hosts: the registry's ssh hosts without the operator role. They are reached as the TUI reaches
 # them (key_hosts: LAN address, operator key) once the key exists, else by registry name.
 
@@ -33,7 +39,7 @@ field_init() {
     LOG=$(hw_state hosts)/${FUNCNAME[1]%_main}-$STAMP.log
     KEYDIR=${XDG_CONFIG_HOME:-$HOME/.config}/$(cfg operator_key)
     KEY=$KEYDIR/id_ed25519
-    ME=$(uname -n) ME=${ME%%.*}
+    ME=${HW_HOSTNAME:-$(uname -n)} ME=${ME%%.*}      # HW_HOSTNAME: tests, as profile.py reads it
 }
 
 field_py() { python3 -I "$HW_ROOT/devices/field.py" "$@"; }
@@ -501,8 +507,17 @@ station_kernel() {
 
 station_take() {
     local dry=false subnet='' link file roles=(operator gateway) boat rc=0 name container workspace target jump body heartbeat
-    case ${1:-} in --dry-run) dry=true ;; '') ;; *) die "Usage: $HW_PROGRAM station take [--dry-run]" ;; esac
+    local override=() arg
+    for arg in "$@"; do
+        case $arg in
+            --dry-run) dry=true ;;
+            --i-am-the-station) override=(--i-am-the-station) ;;
+            *) die "Usage: $HW_PROGRAM station take [--dry-run] [--i-am-the-station]" ;;
+        esac
+    done
     station_kernel
+    # Before anything else: these roles on a boat computer clash with the operator laptop's gateway address.
+    hw_robot_guard "station take" "${override[@]}" || exit 1
     need_scope
     field_init
     subnet=$(net_value LAN_SUBNET)
@@ -528,7 +543,8 @@ station_take() {
     else log "operator heartbeat: none (the hosts profile names no operator_heartbeat command)"; fi
     if $dry; then log "dry run: nothing changed"; return 0; fi
 
-    ASTRO_NTP_ALLOW=operator "${HW_SETUP:-$HW_ROOT/setup.linux.sh}" --components clock,gateway --yes 2>&1 | tee -a "$LOG"
+    ASTRO_NTP_ALLOW=operator "${HW_SETUP:-$HW_ROOT/setup.linux.sh}" --components clock,gateway --yes "${override[@]}" 2>&1 \
+        | tee -a "$LOG"
     [[ ${PIPESTATUS[0]} == 0 ]] || { log "FAIL roles: setup's clock and gateway stages"; rc=1; }
     if [[ -n $boat ]]; then                     # keys logs to its own file
         local log=$LOG
@@ -597,21 +613,160 @@ heartbeat_install() {
     log "OK this computer: operator heartbeat service $HW_HEARTBEAT_UNIT"
 }
 
+# station release [--dry-run]: undo station take on this computer, so a mistaken take (on a boat computer) is
+# one command: the gateway role (station_gateway_release), the heartbeat service and this computer's station
+# file. The boat hosts' station files stay until the operator laptop takes the station again.
 station_release() {
-    [[ -z ${1:-} ]] || die "Usage: $HW_PROGRAM station release"
+    local dry=false arg rc=0 file robot
+    for arg in "$@"; do
+        case $arg in --dry-run) dry=true ;; *) die "Usage: $HW_PROGRAM station release [--dry-run]" ;; esac
+    done
     field_init
-    if $SYSTEMCTL --user disable --now "$HW_HEARTBEAT_UNIT" 2>/dev/null; then
+    robot=$(python3 -I "$HW_ROOT/devices/profile.py" robot "$HW_ROOT" 2>/dev/null | paste -sd ';' | sed 's/;/; /g')
+    station_gateway_release "$dry" "$robot" || rc=1
+    if $dry; then log "would stop and disable the operator heartbeat service $HW_HEARTBEAT_UNIT, if installed"
+    elif $SYSTEMCTL --user disable --now "$HW_HEARTBEAT_UNIT" 2>/dev/null; then
         log "OK this computer: operator heartbeat service $HW_HEARTBEAT_UNIT stopped"
     else
         log "operator heartbeat service $HW_HEARTBEAT_UNIT: not installed here"
     fi
+    file=${XDG_CONFIG_HOME:-$HOME/.config}/$(cfg station_file)
+    if [[ -n $(cfg station_file) && -f $file ]] && grep -qx "operator: $ME" "$file"; then
+        if $dry; then log "would remove $file (it names this computer the station)"
+        else rm -f -- "$file" && log "OK this computer: removed $file"; fi
+    fi
+    if [[ -n $robot ]]; then
+        log "this is a robot computer ($robot): run station take on the operator laptop to put the boat hosts' station files right"
+        if [[ " ${HW_SELF_ROLES:-} " == *" time_server "* ]]; then arg='ASTRO_NTP_ALLOW=lan'; else arg='ASTRO_NTP_SERVER=lan'; fi
+        log "a take here also set the operator time role; restore this computer's own: $arg $HW_ROOT/setup.linux.sh --components clock"
+    fi
+    return $rc
+}
+
+# station_gateway_release DRY ROBOT: undo setup's gateway stage here: the NetworkManager hook, the gateway
+# address on every connection holding it (ROBOT non-empty, on a boat computer: ipv4/ipv6 never-default back to
+# no, so its boat link takes the router's route again; a station keeps it), astro-gateway.service, its NAT and
+# forward rules and policy route, and its sysctl file (ip_forward stays on: Docker needs it). The address,
+# prefix and subnet come from the installed hook (old or new), else the network env.
+# HW_NM_DISPATCHER, HW_SYSTEMD_SYSTEM, HW_SYSCTL_D, HW_SUDO: tests.
+station_gateway_release() {
+    local dry=$1 robot=$2 found=false rc=0
+    local hook=${HW_NM_DISPATCHER:-/etc/NetworkManager/dispatcher.d}/90-astro-gateway
+    local unit=${HW_SYSTEMD_SYSTEM:-/etc/systemd/system}/astro-gateway.service
+    local sysctl=${HW_SYSCTL_D:-/etc/sysctl.d}/90-astro-gateway.conf
+    local address='' subnet='' uuid addrs dev table chain rule spec sudo=${HW_SUDO:-sudo} installed=false
+    # release_do WHAT CMD...: run CMD with sudo (log WHAT), or only log it in a dry run.
+    release_do() {
+        local what=$1; shift
+        if $dry; then log "would $what: sudo $*"; return 0; fi
+        if $sudo "$@" >>"$LOG" 2>&1; then log "OK $what"; else log "FAIL $what"; rc=1; fi
+    }
+    if [[ -f $hook ]]; then
+        address=$(sed -n 's/.*+ipv4\.addresses \([0-9.]*\/[0-9]*\).*/\1/p' "$hook" | head -n1)
+        subnet=$(sed -n 's/.* to \([0-9.]*\/[0-9]*\) .*/\1/p' "$hook" | head -n1)
+    fi
+    [[ -n $subnet ]] || subnet=$(net_value LAN_SUBNET)
+    [[ -n $address ]] || { address=$(net_value GATEWAY_IP); [[ -z $address || -z $subnet ]] || address+=/${subnet#*/}; }
+    [[ ! -f $hook && ! -f $unit ]] || installed=true
+    if [[ -f $hook ]]; then found=true; release_do "remove the gateway hook $hook" rm -f -- "$hook"; fi
+    if [[ -n $address ]] && command -v nmcli >/dev/null; then
+        while read -r uuid; do
+            [[ -n $uuid ]] || continue
+            addrs=$(nmcli -g ipv4.addresses connection show uuid "$uuid" 2>/dev/null | tr -d ' ')
+            [[ ,$addrs, == *,${address%/*}/* ]] || continue
+            found=true
+            local words=(-ipv4.addresses "$address")
+            [[ -z $robot ]] || words+=(ipv4.never-default no ipv6.never-default no)
+            release_do "remove ${address%/*} from connection $uuid" nmcli connection modify uuid "$uuid" "${words[@]}"
+            dev=$(nmcli -g GENERAL.DEVICES connection show uuid "$uuid" 2>/dev/null)
+            [[ -z $dev ]] || release_do "reapply $dev" nmcli device reapply "$dev"
+        done < <(nmcli -g UUID connection show 2>/dev/null)
+    fi
+    if [[ -f $unit ]]; then
+        found=true
+        release_do "stop and disable astro-gateway.service" $SYSTEMCTL disable --now astro-gateway.service
+        release_do "remove $unit" rm -f -- "$unit"
+        release_do "reload systemd" $SYSTEMCTL daemon-reload
+    fi
+    # The rules and the policy route come only from that service.
+    if $installed && [[ -n $subnet ]] && command -v iptables >/dev/null; then
+        for rule in "filter FORWARD -s $subnet ! -o docker0 -j ACCEPT" \
+                    "filter FORWARD -d $subnet -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" \
+                    "nat POSTROUTING -s $subnet ! -d $subnet ! -o docker0 -j MASQUERADE"; do
+            read -r table chain spec <<<"$rule"
+            [[ $chain != FORWARD ]] || chain='FORWARD DOCKER-USER'
+            for chain in $chain; do
+                # shellcheck disable=SC2086
+                if $sudo iptables -t "$table" -C "$chain" $spec 2>/dev/null; then
+                    release_do "remove the rule $table $chain $spec" iptables -t "$table" -D "$chain" $spec
+                fi
+            done
+        done
+    fi
+    if $installed && [[ -n $subnet ]] && ip rule show priority 9000 2>/dev/null | grep -q "to $subnet"; then
+        release_do "remove the policy route to $subnet" ip rule del priority 9000 to "$subnet" lookup main
+    fi
+    if [[ -f $sysctl ]]; then found=true; release_do "remove $sysctl (ip_forward stays on)" rm -f -- "$sysctl"; fi
+    $found || log "gateway role: not on this computer"
+    return $rc
+}
+
+# station status: who holds the gateway address: this computer (a warning on a robot computer, or when another
+# computer answers for it too: arping -D, where arping may probe without root), else the computer that answers
+# for it on the LAN (ping, then its MAC from ip neigh; a warning when that is a robot computer's). Fails on a
+# warning.
+station_status() {
+    local gw robot hook=no line dev mac reply rc=0 sw=${HW_NM_DISPATCHER:-/etc/NetworkManager/dispatcher.d}/90-astro-gateway
+    [[ -z ${1:-} ]] || die "Usage: $HW_PROGRAM station status"
+    field_init
+    gw=$(net_value GATEWAY_IP)
+    [[ -n $gw ]] || die "$ASTRO_NETWORK_ENV has no GATEWAY_IP"
+    robot=$(python3 -I "$HW_ROOT/devices/profile.py" robot "$HW_ROOT" 2>/dev/null | paste -sd ';' | sed 's/;/; /g')
+    [[ ! -e $sw ]] || hook=yes
+    [[ $hook == no || -z $robot ]] || { warn "$ME is a robot computer with the gateway hook: run $HW_PROGRAM station release here"; rc=1; }
+    line=$(ip -4 -o addr show | grep " $gw/" | head -n1)
+    if [[ -n $line ]]; then
+        if [[ -n $robot ]]; then
+            warn "$ME holds the gateway address $gw but is a robot computer ($robot): it clashes with the operator laptop; run $HW_PROGRAM station release here"
+            rc=1
+        else log "gateway $gw: this computer ($ME; hook $hook)"; fi
+        dev=$(awk '{print $2}' <<<"$line")
+        arping -V 2>&1 | grep -q iputils || { log "no iputils arping: cannot check for a second holder"; return $rc; }
+        reply=$(arping -D -c 2 -w 3 -I "$dev" "$gw" 2>&1)
+        case $? in
+            0) log "no other computer answers for $gw" ;;
+            1) mac=$(sed -n 's/.*reply from [^[]*\[\([^]]*\)\].*/\1/p' <<<"$reply" | head -n1 | tr 'A-F' 'a-f')
+               warn "another computer also answers for $gw: $(station_who "$mac"); two holders take each other off the LAN"
+               rc=1 ;;
+            *) log "cannot check for a second holder: $(tail -n1 <<<"$reply")" ;;
+        esac
+        return $rc
+    fi
+    ping -c 1 -W 1 "$gw" >/dev/null 2>&1
+    mac=$(ip neigh show "$gw" 2>/dev/null | sed -n 's/.* lladdr \([0-9a-fA-F:]*\).*/\1/p' | head -n1 | tr 'A-F' 'a-f')
+    if [[ -z $mac ]]; then log "gateway $gw: no computer answers for it"
+    elif [[ $(station_who "$mac") == *'a robot computer'* ]]; then
+        warn "gateway $gw is answered by $(station_who "$mac"): it clashes with the operator laptop; run $HW_PROGRAM station release there"
+        rc=1
+    else log "gateway $gw: answered by $(station_who "$mac")"; fi
+    return $rc
+}
+
+# station_who MAC: "MAC (NAME[, a robot computer])" by the vessel's STATIC_LEASES and the robot markers.
+station_who() {
+    local name robots
+    name=$(python3 -I "$HW_ROOT/devices/profile.py" leases "$ASTRO_NETWORK_ENV" | awk -v m="$1" '$1 == m {print $2; exit}')
+    robots=$(python3 -I "$HW_ROOT/devices/profile.py" robot "$HW_ROOT" --markers | sed -n "s/^ROBOT_MACS=//p" | tr -d "'")
+    if [[ " $robots " == *" $1 "* ]]; then printf '%s (%s, a robot computer)' "$1" "${name:-?}"
+    else printf '%s%s' "$1" "${name:+ ($name)}"; fi
 }
 
 station_main() {
     case ${1:-} in
         take) shift; station_take "$@" ;;
         release) shift; station_release "$@" ;;
+        status) shift; station_status "$@" ;;
         -h|--help|'') command_usage station | sed '1s/^      /Usage:/' ;;
-        *) die "Usage: $HW_PROGRAM station take [--dry-run] | station release" ;;
+        *) die "Usage: $HW_PROGRAM station take [--dry-run] [--i-am-the-station] | station release [--dry-run] | station status" ;;
     esac
 }

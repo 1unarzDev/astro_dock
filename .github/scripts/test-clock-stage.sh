@@ -57,11 +57,11 @@ for op in "${operators[@]}"; do
 done
 [[ "$(head -1 "$sources/boat.sources")" == "server ${operators[0]} iburst" ]] || fail "operator not listed first"
 
-# An operator laptop serves the subnet only while synchronized: no local stratum.
+# An operator laptop serves the subnet, at local stratum 10 when it has no internet (the boat has no RTC).
 out="$(ASTRO_NTP_ALLOW=operator clock)"
-grep -q "Serves time to $subnet (chrony allow) while" <<<"$out" || fail "operator serve message"
+grep -q "Serves time to $subnet (chrony allow) and keeps serving at local stratum 10" <<<"$out" || fail "operator serve message"
 grep -Fxq "allow $subnet" "$sources/astro.conf" || fail "operator allow missing"
-! grep -q 'local stratum' "$sources/astro.conf" || fail "operator serves at local stratum"
+grep -Fxq 'local stratum 10' "$sources/astro.conf" || fail "operator does not serve at local stratum"
 ! grep -q "server ${operators[0]} " "$sources/boat.sources" || fail "operator follows itself"
 
 # A LAN client: prefers the LAN time server, polls it fast, keeps the public fallback.

@@ -4,6 +4,7 @@ network is never touched), and hot end to end with ssh standing in for scratch "
 import os
 from pathlib import Path
 import random
+import shutil
 import string
 import subprocess
 import sys
@@ -55,6 +56,47 @@ echo "systemctl $*" >> "$FAKE_SSH_LOG"
 FAKE_SETUP = '''#!/usr/bin/env bash
 echo "setup $* ASTRO_NTP_ALLOW=$ASTRO_NTP_ALLOW" >> "$FAKE_SSH_LOG"
 '''
+# The gateway stage as a take before this guard left it (the hook as setup.linux.sh wrote it then, vessel a's
+# address): what station release must undo, on a laptop and on a boat computer that took the station by mistake.
+OLD_HOOK = '''#!/bin/sh
+# Claim the boat gateway address on whichever wired link joins the boat LAN.
+case "$2" in up|dhcp4-change) ;; *) exit 0 ;; esac
+ip -4 -o addr show dev "$1" to 10.0.1.0/24 | grep -q . || exit 0
+uuid=$(nmcli -g GENERAL.CON-UUID device show "$1") && [ -n "$uuid" ] || exit 0
+nmcli -g ipv4.addresses connection show uuid "$uuid" | grep -q "10.0.1.2/" &&
+    [ "$(nmcli -g ipv4.never-default connection show uuid "$uuid")" = yes ] && exit 0
+nmcli connection modify uuid "$uuid" +ipv4.addresses 10.0.1.2/24 ipv4.never-default yes ipv6.never-default yes
+nmcli device reapply "$1"
+'''
+# Release's (and status's) commands, logged: two connections, u1 on enx9 holding the gateway address and u2 a near miss
+# (10.0.1.20); every gateway rule present; ip passes anything but its rules through.
+RELEASE_BIN = {
+    'sudo': '#!/usr/bin/env bash\nexec "$@"\n',
+    'nmcli': '''#!/usr/bin/env bash
+echo "nmcli $*" >> "$FAKE_SSH_LOG"
+case "$*" in
+    "-g UUID connection show") [[ -z $FAKE_NM ]] || printf 'u1\\nu2\\n' ;;
+    "-g ipv4.addresses connection show uuid u1") echo '10.0.1.104/24, 10.0.1.2/24' ;;
+    "-g ipv4.addresses connection show uuid u2") echo '10.0.1.20/24' ;;
+    "-g GENERAL.DEVICES connection show uuid u1") echo enx9 ;;
+esac
+''',
+    'iptables': '#!/usr/bin/env bash\necho "iptables $*" >> "$FAKE_SSH_LOG"\n',
+    'ping': '#!/bin/sh\nexit 1\n',
+    'arping': '''#!/bin/sh
+[ "$1" = -V ] && { echo "arping from iputils 20250605"; exit 0; }
+echo "arping $*" >> "$FAKE_SSH_LOG"
+[ -z "$FAKE_REPLY" ] || echo "Unicast reply from 10.0.1.2 [$FAKE_REPLY]  0.8ms"
+[ -z "$FAKE_REPLY" ]
+''',
+    'ip': '''#!/usr/bin/env bash
+[[ -z $FAKE_IP_ADDR || "$*" != "-4 -o addr show" ]] || { echo "$FAKE_IP_ADDR"; exit 0; }
+[[ $1 != neigh ]] || { echo "$FAKE_NEIGH"; exit 0; }
+[[ $1 == rule ]] || exec %s "$@"
+echo "ip $*" >> "$FAKE_SSH_LOG"
+[[ $* != "rule show priority 9000" ]] || echo '9000:	from all to 10.0.1.0/24 lookup main'
+''' % (shutil.which('ip') or '/usr/bin/ip'),
+}
 
 
 def git(repo, *args):
@@ -107,8 +149,9 @@ class Logic(unittest.TestCase):
 
 
 class Station(unittest.TestCase):
-    def take(self, *args, prefix=(), after=(), **env):
-        """station take ARGS, then each argv of ``after`` (stdout appended to run.stdout) in its state."""
+    def take(self, *args, prefix=(), after=(), verb='take', files=None, **env):
+        """station VERB (take) ARGS, then each argv of ``after`` (stdout appended to run.stdout) in its state.
+        FILES: a callable given the scratch directory before the run (HW_* paths for release)."""
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp, 'calls.log')
             log.touch()
@@ -119,8 +162,16 @@ class Station(unittest.TestCase):
                    'HW_SSH': executable(Path(tmp, 'ssh'), '#!/usr/bin/env bash\n{ echo "== $*"; cat; } >> "$FAKE_SSH_LOG"\n'),
                    'HW_SSH_COPY_ID': 'true', 'HW_DOCKER': executable(Path(tmp, 'docker'), FAKE_DOCKER),
                    'HW_SETUP': executable(Path(tmp, 'setup'), FAKE_SETUP),
-                   'HW_SYSTEMCTL': executable(Path(tmp, 'systemctl'), FAKE_SYSTEMCTL), **env}
-            run = subprocess.run([*prefix, str(ROOT / 'hw.sh'), 'station', 'take', *args],
+                   'HW_SYSTEMCTL': executable(Path(tmp, 'systemctl'), FAKE_SYSTEMCTL),
+                   'HW_DT_MODEL': str(Path(tmp, 'no-model')), 'HW_NM_DISPATCHER': str(Path(tmp, 'dispatcher')),
+                   'HW_SYSTEMD_SYSTEM': str(Path(tmp, 'system')), 'HW_SYSCTL_D': str(Path(tmp, 'sysctl')),
+                   'PATH': f'{Path(tmp, "bin")}:{os.environ["PATH"]}', **env}
+            Path(tmp, 'bin').mkdir()
+            for name, text in RELEASE_BIN.items():
+                executable(Path(tmp, 'bin', name), text)
+            if files:
+                env.update(files(Path(tmp)) or {})
+            run = subprocess.run([*prefix, str(ROOT / 'hw.sh'), 'station', verb, *args],
                                  capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
             for argv in after:
                 run.stdout += subprocess.run(argv, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL).stdout
@@ -165,6 +216,135 @@ class Station(unittest.TestCase):
         # The unit's command: the heartbeat in the dev container as this station, on the vessel's domain.
         self.assertIn('docker exec -e ASTRO_HOST=st1 -e ASTRO_HOSTNAME=st1 -e ROS_DOMAIN_ID=7 c0ffee bash -c '
                       'set -m; ros2 run gamma beacon &', calls)
+
+    def test_take_is_refused_on_a_robot_computer(self):
+        """Each way a boat computer knows itself blocks the take before anything runs; the boat LAN is up,
+        so a take without the guard would go ahead (the 12-20 take on a boat computer)."""
+        def sysfs(tmp):
+            (tmp / 'sys/enp1s0').mkdir(parents=True)
+            (tmp / 'sys/enp1s0/address').write_text('02:aa:00:00:00:01\n')
+            (tmp / 'sys/enp1s0/addr_assign_type').write_text('0\n')
+            return {'HW_SYSFS_NET': str(tmp / 'sys')}
+        cases = (({'HW_HOSTNAME': 'a-pc'}, 'a-pc', 'hostname a-pc has a lease'),
+                 ({'HW_HOSTNAME': 'a-router'}, 'a-router', 'hostname a-router is a registry host without the operator role'),
+                 ({'HW_HOSTNAME': 'a-spare'}, 'a-spare', 'hostname a-spare names robot a'),
+                 ({'HW_HOSTNAME': 'laptop', 'HW_ADDRS': '10.0.1.11/24'}, 'laptop', 'address 10.0.1.11 belongs to a-cam'),
+                 ({'HW_HOSTNAME': 'laptop', 'HW_DT_MODEL': '/proc/self/status'}, 'laptop', 'device-tree model'),
+                 ({'HW_HOSTNAME': 'laptop', 'files': sysfs}, 'laptop', 'MAC 02:aa:00:00:00:01 is leased to a-pc'))
+        for extra, host, why in cases:
+            for args in ((), ('--dry-run',)):
+                with self.subTest(why=why, args=args):
+                    run, calls, station = self.take(*args, ASTRO_VESSEL='a', HW_IP_ADDR=ADDR, HW_IP_ROUTE=ROUTE, **extra)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn(f'Refusing station take on {host}: this is a robot computer (', run.stderr)
+                    self.assertIn(why, run.stderr)
+                    self.assertIn('Run it on the operator laptop instead', run.stderr)
+                    self.assertIn('--i-am-the-station', run.stderr)
+                    self.assertNotIn('boat link', run.stdout)
+                    self.assertEqual((calls, station), ('', ''))
+
+    def test_an_operator_laptop_takes_and_the_override_is_explicit(self):
+        for host in ('op', 'laptop', 'banana'):                       # banana: "a" and "b" only inside a word
+            with self.subTest(host=host):
+                run, calls, _ = self.take(ASTRO_VESSEL='a', HW_IP_ADDR=ADDR, HW_IP_ROUTE=ROUTE, HW_HOSTNAME=host,
+                                          HW_ADDRS='10.0.1.104/24')
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn('setup --components clock,gateway --yes ASTRO_NTP_ALLOW=operator', calls)
+        run, calls, _ = self.take('--i-am-the-station', ASTRO_VESSEL='a', HW_IP_ADDR=ADDR, HW_IP_ROUTE=ROUTE,
+                                  HW_HOSTNAME='a-pc')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('a-pc looks like a robot computer (hostname a-pc has a lease', run.stderr)
+        self.assertIn('setup --components clock,gateway --yes --i-am-the-station ASTRO_NTP_ALLOW=operator', calls)
+
+    def test_a_refused_robot_with_an_earlier_take_is_told_how_to_undo_it(self):
+        def hook(tmp):
+            (tmp / 'dispatcher').mkdir()
+            (tmp / 'dispatcher/90-astro-gateway').write_text(OLD_HOOK)
+        run, _, _ = self.take(ASTRO_VESSEL='a', HW_HOSTNAME='a-pc', files=hook)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('a-pc already has the gateway hook from an earlier take: hw.sh station release undoes it', run.stderr)
+
+    def installed(self, tmp, station='a-pc'):
+        """A take's gateway stage on this scratch machine, as the old setup left it; the station file names STATION."""
+        for d, name, text in (('dispatcher', '90-astro-gateway', OLD_HOOK), ('system', 'astro-gateway.service', '[Unit]\n'),
+                              ('sysctl', '90-astro-gateway.conf', 'net.ipv4.ip_forward=1\n'),
+                              ('fixture', 'station.yaml', f'operator: {station}\n')):
+            (tmp / d).mkdir(exist_ok=True)
+            (tmp / d / name).write_text(text)
+        return {'FAKE_NM': '1'}
+
+    def release(self, *args, host, station=None, files=None, **env):
+        files = files or (lambda tmp: self.installed(tmp, station or host))
+        gone = 'for f in dispatcher/90-astro-gateway system/astro-gateway.service sysctl/90-astro-gateway.conf ' \
+               'fixture/station.yaml; do [ -e "$XDG_STATE_HOME/$f" ] || echo "gone $f"; done'
+        return self.take(*args, verb='release', files=files, ASTRO_VESSEL='a', HW_HOSTNAME=host,
+                         after=(['sh', '-c', gone],), **env)
+
+    def test_release_undoes_a_mistaken_take_on_a_robot_computer(self):
+        run, calls, _ = self.release(host='a-pc')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        for f in ('dispatcher/90-astro-gateway', 'system/astro-gateway.service', 'sysctl/90-astro-gateway.conf',
+                  'fixture/station.yaml'):
+            self.assertIn(f'gone {f}', run.stdout)
+        # Only the connection holding 10.0.1.2 (not 10.0.1.20) loses it; a boat link gets its default route back.
+        self.assertIn('nmcli connection modify uuid u1 -ipv4.addresses 10.0.1.2/24 ipv4.never-default no '
+                      'ipv6.never-default no\nnmcli -g GENERAL.DEVICES connection show uuid u1\nnmcli device reapply enx9', calls)
+        self.assertNotIn('modify uuid u2', calls)
+        self.assertIn('systemctl disable --now astro-gateway.service', calls)
+        for rule in ('-t filter -D FORWARD -s 10.0.1.0/24 ! -o docker0 -j ACCEPT',
+                     '-t filter -D DOCKER-USER -s 10.0.1.0/24 ! -o docker0 -j ACCEPT',
+                     '-t filter -D FORWARD -d 10.0.1.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT',
+                     '-t nat -D POSTROUTING -s 10.0.1.0/24 ! -d 10.0.1.0/24 ! -o docker0 -j MASQUERADE'):
+            self.assertIn(f'iptables {rule}\n', calls)
+        self.assertIn('ip rule del priority 9000 to 10.0.1.0/24 lookup main', calls)
+        self.assertIn('this is a robot computer (hostname a-pc has a lease', run.stdout)
+        self.assertIn(f'ASTRO_NTP_ALLOW=lan {ROOT}/setup.linux.sh --components clock', run.stdout)   # a-pc: time_server
+
+    def test_release_on_the_laptop_keeps_its_route_guard_and_other_stations_files(self):
+        run, calls, _ = self.release(host='op', station='other')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('nmcli connection modify uuid u1 -ipv4.addresses 10.0.1.2/24\n', calls)
+        self.assertNotIn('gone fixture/station.yaml', run.stdout)           # it names another station
+        self.assertIn('gone dispatcher/90-astro-gateway', run.stdout)
+        self.assertNotIn('robot computer', run.stdout)
+
+    def test_release_dry_run_and_nothing_installed(self):
+        run, calls, _ = self.release('--dry-run', host='a-pc')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn('gone', run.stdout)
+        self.assertIn('would remove 10.0.1.2 from connection u1: sudo nmcli connection modify uuid u1', run.stdout)
+        for change in ('modify', ' -D ', 'rule del', 'disable'):
+            self.assertNotIn(change, calls)
+        run, calls, _ = self.release(host='a-pc', files=lambda tmp: None)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('gateway role: not on this computer', run.stdout)
+
+    def test_status_names_a_robot_computer_holding_the_gateway_address(self):
+        here = '3: enx9    inet 10.0.1.2/24 scope global secondary enx9'
+        laptop = '3: enx9    inet 10.0.1.104/24 scope global enx9'
+        for host, addr, neigh, rc, line in (
+                ('a-pc', here, '', 1, 'a-pc holds the gateway address 10.0.1.2 but is a robot computer (hostname a-pc'),
+                ('op', here, '', 0, 'gateway 10.0.1.2: this computer (op; hook no)'),
+                ('laptop', laptop, '10.0.1.2 dev enx9 lladdr 02:AA:00:00:00:01 REACHABLE', 1,
+                 'gateway 10.0.1.2 is answered by 02:aa:00:00:00:01 (a-pc, a robot computer): it clashes'),
+                ('laptop', laptop, '10.0.1.2 dev enx9 lladdr 02:cc:00:00:00:09 STALE', 0,
+                 'gateway 10.0.1.2: answered by 02:cc:00:00:00:09'),
+                ('laptop', laptop, '10.0.1.2 dev enx9 FAILED', 0, 'gateway 10.0.1.2: no computer answers for it')):
+            with self.subTest(host=host, line=line):
+                run, _, _ = self.take(verb='status', ASTRO_VESSEL='a', HW_HOSTNAME=host, FAKE_IP_ADDR=addr,
+                                      FAKE_NEIGH=neigh, HW_ADDRS=addr.split()[3])
+                self.assertEqual(run.returncode, rc, run.stdout + run.stderr)
+                self.assertIn(line, run.stdout + run.stderr)
+        # The 12-20 clash: the laptop holds the address and a boat computer answers for it too.
+        run, calls, _ = self.take(verb='status', ASTRO_VESSEL='a', HW_HOSTNAME='op', FAKE_IP_ADDR=here,
+                                  FAKE_REPLY='02:AA:00:00:00:01', HW_ADDRS='10.0.1.2/24')
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn('arping -D -c 2 -w 3 -I enx9 10.0.1.2', calls)
+        self.assertIn('another computer also answers for 10.0.1.2: 02:aa:00:00:00:01 (a-pc, a robot computer)', run.stderr)
+        run, _, _ = self.take(verb='status', ASTRO_VESSEL='a', HW_HOSTNAME='a-pc', FAKE_IP_ADDR=laptop,
+                              FAKE_NEIGH='', files=lambda tmp: self.installed(tmp))
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('a-pc is a robot computer with the gateway hook: run hw.sh station release here', run.stderr)
 
     def test_dry_run_changes_nothing(self):
         run, calls, station = self.take('--dry-run', ASTRO_VESSEL='a', HW_IP_ADDR=ADDR, HW_IP_ROUTE=ROUTE)

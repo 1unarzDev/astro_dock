@@ -201,6 +201,27 @@ hw_init() {
     if [[ -n $TETHER_MAP ]]; then export TETHER_MAP; else export -n TETHER_MAP; fi
 }
 
+# hw_robot_guard WHAT [--i-am-the-station]: refuse WHAT (something only the operator station may do: claim the
+# gateway address, serve the LAN its time) on a robot computer, as profile.py robot finds one; also when that
+# check cannot run. Claimed by a boat computer, the gateway address clashes with the operator laptop's and
+# takes both off the LAN. --i-am-the-station: go ahead anyway, with a warning.
+hw_robot_guard() {
+    local what=$1 why host=${HW_HOSTNAME:-$(uname -n)}
+    host=${host%%.*}
+    why=$(python3 -I "$HW_ROOT/devices/profile.py" robot "$HW_ROOT") || why="cannot tell whether it is one (devices/profile.py robot failed)"
+    [[ -n $why ]] || return 0
+    why=$(paste -sd ';' <<<"$why" | sed 's/;/; /g')
+    if [[ ${2:-} == --i-am-the-station ]]; then
+        warn "$host looks like a robot computer ($why); doing $what anyway (--i-am-the-station)"
+        return 0
+    fi
+    printf '\033[1;31m[ERROR]\033[0m Refusing %s on %s: this is a robot computer (%s).\n' "$what" "$host" "$why" >&2
+    printf 'Run it on the operator laptop instead. If %s really is the operator station, rerun with --i-am-the-station.\n' "$host" >&2
+    [[ ! -e ${HW_NM_DISPATCHER:-/etc/NetworkManager/dispatcher.d}/90-astro-gateway ]] \
+        || printf '%s already has the gateway hook from an earlier take: %s station release undoes it.\n' "$host" "${HW_PROGRAM:-hw.sh}" >&2
+    return 1
+}
+
 # hw_load_kind KIND: the merged KIND.yaml of the profile chain as HW_* variables; set HW_* win.
 hw_load_kind() {
     local out
