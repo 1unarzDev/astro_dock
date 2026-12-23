@@ -12,6 +12,9 @@ zed-ros2-wrapper v5.2.2 for ZED SDK 5.2.3 on ROS 2 Foxy.
 5. After a dropout (CAMERA_REBOOTING) the camera process exits, because SDK 5.2.3 "recovered" to blank green pictures at
    the full rate, reported as good. When that process ends, so does its launch, for squirtle/zed5_camera.launch.py to
    start both again.
+6. Pictures are published best effort. Reliable, a recording of the `sensors` bag cut them from 14/s to 9/s, because each
+   publish waited up to 90 ms for the recorder. A reader that asks for reliable gets none; ours don't.
+7. Foxy: the fixed camera frames are sent once a second; its robot_state_publisher repeated them 20 times.
 
 diff --git a/zed_components/CMakeLists.txt b/zed_components/CMakeLists.txt
 index df6b8fa..b55e95f 100644
@@ -187,7 +190,7 @@ index 46b6e6b..892dfd7 100644
    if (objDetRes != sl::ERROR_CODE::SUCCESS) {
      RCLCPP_WARN_STREAM(
 diff --git a/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp b/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
-index 49e7401..e10c0e1 100644
+index 49e7401..5318ec7 100644
 --- a/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
 +++ b/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
 @@ -44,7 +44,7 @@ void ZedCamera::initVideoDepthPublishers()
@@ -199,7 +202,7 @@ index 49e7401..e10c0e1 100644
      };
  
    // Image topics
-@@ -72,15 +72,15 @@ void ZedCamera::initVideoDepthPublishers()
+@@ -72,18 +72,20 @@ void ZedCamera::initVideoDepthPublishers()
    if (mOpenniDepthMode) {
      RCLCPP_INFO(get_logger(), "OpenNI depth mode activated -> Units: mm, Encoding: MONO16");
    }
@@ -221,7 +224,12 @@ index 49e7401..e10c0e1 100644
  
    // ----> Camera publishers
    auto qos = mQos.get_rmw_qos_profile();
-@@ -945,7 +945,12 @@ bool ZedCamera::isDepthRequired()
++  // A reliable reader that lags (ros2 bag record) held each picture up for 90 ms on squirtle, for all readers
++  qos.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+ 
+   // Camera publishers
+   if (_nitrosDisabled) {
+@@ -945,7 +947,12 @@ bool ZedCamera::isDepthRequired()
      (mPosTrkMode != sl::POSITIONAL_TRACKING_MODE::GEN_3);
  #endif
  
@@ -236,7 +244,7 @@ index 49e7401..e10c0e1 100644
  
  void ZedCamera::applyDepthSettings()
 diff --git a/zed_wrapper/launch/zed_camera.launch.py b/zed_wrapper/launch/zed_camera.launch.py
-index d2469bb..393a7ba 100644
+index d2469bb..66bd951 100644
 --- a/zed_wrapper/launch/zed_camera.launch.py
 +++ b/zed_wrapper/launch/zed_camera.launch.py
 @@ -22,7 +22,8 @@ from launch import LaunchDescription
@@ -263,7 +271,17 @@ index d2469bb..393a7ba 100644
  def launch_setup(context, *args, **kwargs):
      return_array = []
  
-@@ -381,6 +389,7 @@ def launch_setup(context, *args, **kwargs):
+@@ -355,7 +363,8 @@ def launch_setup(context, *args, **kwargs):
+         output=node_log_effective,
+         parameters=[{
+             'use_sim_time': publish_svo_clock,
+-            'robot_description': Command(xacro_command)
++            'robot_description': Command(xacro_command),
++            'publish_frequency': 1.0 if os.environ['ROS_DISTRO'] == 'foxy' else 20.0
+         }],
+         remappings=[('robot_description', camera_name_val+'_description')]
+     )
+@@ -381,6 +390,7 @@ def launch_setup(context, *args, **kwargs):
                  executable=container_exec,
                  arguments=arguments_val,
                  output=node_log_effective,
@@ -271,7 +289,7 @@ index d2469bb..393a7ba 100644
                  composable_node_descriptions=[]
          )
          return_array.append(zed_container)
-@@ -396,6 +405,8 @@ def launch_setup(context, *args, **kwargs):
+@@ -396,6 +406,8 @@ def launch_setup(context, *args, **kwargs):
  
      if( ros_params_override_path_val != ''):
          node_parameters.append(ros_params_override_path)
