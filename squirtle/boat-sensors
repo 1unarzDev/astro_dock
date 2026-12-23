@@ -1,68 +1,74 @@
 #!/usr/bin/env bash
-# boat-sensors start|stop|status|check [lidar|camera]: squirtle-jetson's sensors (both without a name).
-# boat-sensors old|new: which camera software the others use, kept over restarts; a running camera is swapped.
-#   new  container astro_zed5: ZED SDK 5, the topics of blastoise on domain 43, read by today's boat software;
-#        with it the preview, overlay and image capture in astro_dev (camera_viewers.launch.py)
+# boat-sensors start|stop|status|check [lidar|camera]: squirtle-jetson's sensors.
+#   start   the lidar, the camera and what reads it: the same as `astro up sensors`, and `astro down sensors` stops them.
+#           Without a camera the lidar runs, and the camera follows by itself when it is there.
+#   status  what comes out of them now: clouds, pictures and what is in them, stills. 1 when something is wrong.
+#   check   reads each for 10 s (start them first); fails when a stream is missing or below half its normal rate, and
+#           saves a picture and a view of the cloud in ~/sensors-check.
+# boat-sensors old|new: which camera software start uses, kept over restarts; running sensors are swapped.
+#   new  container astro_zed5: ZED SDK 5, the topics of blastoise on domain 43, read by today's boat software
 #   old  container roboboat_jp5: ZED SDK 4 and the four-crop detector, on domain 143, not read by today's software
-# The lidar runs in astro_dev (Jazzy). Nothing here moves the boat. Logs: ~/sensors-{lidar,camera,viewers}.log.
-# check reads each for 10 s (start them first); it fails when a stream is missing or below half its normal rate,
-# and saves a picture and a view of the cloud in ~/sensors-check.
+# Nothing here moves the boat. Logs: ~/astro_dock/bags/DATE/stacks/sensors.log; the old camera's ~/sensors-camera.log.
+# From a copy of astro_dock's squirtle/ (install.sh), so no checkout has to stay.
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 choice=~/.config/boat-sensors-camera
 use=$(cat "$choice" 2>/dev/null || echo new)
+usage() { sed -n '2,12s/^# \?//p' "$0"; exit 2; }
 what=${2:-both}
-[[ $what =~ ^(both|lidar|camera)$ ]] || { sed -n '2,10s/^# \?//p' "$0"; exit 2; }
-LIDAR='ros2 launch mhseals_nav bringup.launch.py layers:=sensors role:=camera_host deps:=false camera:=none'
-VIEWERS="ros2 launch $here/camera_viewers.launch.py"
-NEW='ros2 launch /squirtle/zed5_camera.launch.py'
-NEWENV='source /opt/ros/foxy/setup.bash; source /opt/zed_ros2/setup.bash'
+[[ $what == both || ${1:-} == check && $what =~ ^(lidar|camera)$ ]] || usage
+SENSORS='ros2 launch mhseals_nav bringup.launch.py layers:=sensors role:=camera_host'   # as astro runs it; lidar alone too
 OLD='ros2 launch mhseals_nav legacy_zed.launch.py'
 OLDENV='source /opt/ros/foxy/setup.bash; source /opt/zed_ros2/setup.bash; source $ROS_WS/install/setup.bash'
 CAMDDS='export FASTRTPS_DEFAULT_PROFILES_FILE=$ROS_WS/src/mhseals_nav/config/legacy_camera_dds.xml; export FASTDDS_DEFAULT_PROFILES_FILE=$FASTRTPS_DEFAULT_PROFILES_FILE'
 has() { [[ $what == both || $what == "$1" ]]; }
-pids() { pgrep -u "$(id -u)" -f "python3? .*$1"; }
-starting() { pgrep -u "$(id -u)" -f "^docker exec .*$1" >/dev/null; }
-running() { pids "$1" >/dev/null || starting "$1"; }
-state() { pids "$2" >/dev/null && echo "$1: running" || { starting "$2" && echo "$1: starting" || echo "$1: not running"; }; }
-start() { # NAME CONTAINER COMMAND SETUP
-    if running "$3"; then echo "$1: already running"; return; fi
-    : > ~/sensors-"$1".log
-    docker exec "$2" bash -c "$4; exec $3" >> ~/sensors-"$1".log 2>&1 < /dev/null &
-    disown; echo "$1: started, log ~/sensors-$1.log"
+pids() { pgrep -u "$(id -u)" -f "$1"; }
+running() { pids "python3? .*$1" >/dev/null; }
+astro() { docker exec ${ASTRO_FIELD:+-e ASTRO_FIELD} -e ASTRO_HERE=1 astro_dev bash -c "astro $*"; }
+gone() { # COMMAND SECONDS: wait until no process has it
+    local i; for i in $(seq $(($2 * 2))); do pids "$1" >/dev/null || return 0; sleep 0.5; done; return 1
 }
-stop() { # NAME COMMAND
-    local p i   # a stack still starting has only its docker exec: wait for the launch itself, then stop that
-    for i in $(seq 30); do p=$(pids "$2") && break; starting "$2" || { echo "$1: not running"; return; }; sleep 0.5; done
-    [[ -n $p ]] || { echo "$1: starting for 15 s without a launch, NOT stopped; see ~/sensors-$1.log"; return 1; }
-    kill -INT $p; for i in $(seq 30); do pids "$2" >/dev/null || { echo "$1: stopped"; return; }; sleep 0.5; done
-    echo "$1: did not stop on its own in 15 s (pids $p)"; return 1
-}
-start_camera() {
-    local other=$OLD; [[ $use == new ]] || other=$NEW
-    if running "$other"; then echo "camera: NOT started, the other camera software holds it: boat-sensors stop camera"; return 1; fi
+start() {
+    local i rc=0
+    for i in $(seq 60); do docker exec astro_dev true 2>/dev/null && break; sleep 1; done   # the containers start with the computer
     # About one restart in six leaves the camera's USB 3 half (its pictures) off the bus; only another restart brings it back.
     if ! lsusb -d "${ZED_USB:-2b03:f880}" >/dev/null; then
-        echo "camera: NOT started, no ZED video on USB 3. Check its cable; if that is fine, restart the Jetson (check the boot file first)"; return 1; fi
-    if [[ $use == new ]]; then start camera astro_zed5 "$NEW" "$NEWENV"; start viewers astro_dev "$VIEWERS" :
-    else start camera roboboat_jp5 "$OLD" "$OLDENV"; fi
+        echo "NO CAMERA: no ZED video on USB 3. Check its cable; if that is fine, restart the Jetson (check the boot file first)."; rc=1; fi
+    if [[ $use == new ]]; then
+        if running "$OLD"; then echo "camera: NOT started, the old software holds it: boat-sensors stop"; return 1; fi
+        (( rc )) && echo "Starting anyway: the camera follows by itself when it is there."
+        astro up sensors || rc=1
+    else
+        astro up lidar || rc=1
+        if running "$OLD"; then echo "camera: already running"
+        elif (( ! rc )); then
+            docker exec roboboat_jp5 bash -c "$OLDENV; exec $OLD" > ~/sensors-camera.log 2>&1 < /dev/null &
+            disown; echo "camera: old software started, log ~/sensors-camera.log"
+        fi
+    fi
+    return $rc
 }
-stop_camera() { # whichever runs
-    local rc=0
-    if running "$VIEWERS"; then stop viewers "$VIEWERS" || rc=1; fi
-    if running "$OLD"; then stop camera "$OLD" || rc=1; else stop camera "$NEW" || rc=1; fi
+stop() {
+    local p rc=0
+    astro down sensors lidar | grep -v ' down ' || true
+    p=$(pids "python3? .*$SENSORS") && { kill -INT $p; echo "stopping one started by hand"; }
+    p=$(pids "python3? .*$OLD") && { kill -INT $p; echo "stopping the old camera"; }
+    # The camera's program is in another container and takes a few seconds more.
+    for p in "$SENSORS" "$OLD" '__node:=zed_(container|node)' 'zed_camera.launch.py'; do
+        gone "$p" 30 || { echo "NOT stopped: $(pgrep -af "$p" | cut -c1-120)"; rc=1; }; done
+    (( rc )) || echo "sensors: stopped"
     return $rc
 }
 fetch() { local f; for f in "${@:2}"; do docker cp -q "$1:/tmp/$f" ~/sensors-check/ 2>/dev/null; done; }
 case "${1:-}" in
-    start) rc=0; has lidar && { start lidar astro_dev "$LIDAR" : || rc=1; }; has camera && { start_camera || rc=1; }; exit $rc ;;
-    stop) rc=0; has lidar && { stop lidar "$LIDAR" || rc=1; }; has camera && { stop_camera || rc=1; }; exit $rc ;;
-    old|new) was=; if running "$NEW" || running "$OLD"; then was=1; stop_camera || exit 1; fi
+    start) start ;;
+    stop) stop ;;
+    old|new) was=; if running "$SENSORS" || running "$OLD"; then was=1; stop || exit 1; fi
         mkdir -p ~/.config; echo "$1" > "$choice"; use=$1; echo "camera software: $use"
-        [[ -z $was ]] || start_camera ;;
-    status) docker ps -a --format '{{.Names}}: {{.Status}}'; echo "camera software: $use"
-        has lidar && state lidar "$LIDAR"
-        if has camera; then if [[ $use == new ]]; then state camera "$NEW"; state viewers "$VIEWERS"; else state camera "$OLD"; fi; fi; exit 0 ;;
+        [[ -z $was ]] || start ;;
+    status) [[ $use == new ]] || { echo "camera software: old, $(running "$OLD" && echo running || echo not running); its pictures: boat-sensors check camera"; }
+        if running "$SENSORS"; then docker exec -i astro_dev bash -c "python3 - $use" < "$here/status.py"
+        else echo "sensors: not started (boat-sensors start)"; exit 1; fi ;;
     check) mkdir -p ~/sensors-check; rc=0
         if has lidar; then docker exec -i astro_dev bash -c 'python3 -' < "$here/check-lidar.py" || rc=1; fetch astro_dev cloud.png; fi
         if has camera; then
@@ -70,5 +76,5 @@ case "${1:-}" in
             else docker exec -i roboboat_jp5 bash -c "$OLDENV; $CAMDDS; python3 -" < "$here/check-camera-old.py" || rc=1; fetch roboboat_jp5 camera.jpg camera-bright.jpg depth.png; fi
         fi
         exit $rc ;;
-    *) sed -n '2,10s/^# \?//p' "$0"; exit 2 ;;
+    *) usage ;;
 esac

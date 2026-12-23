@@ -1,6 +1,6 @@
 # squirtle-jetson's camera on ZED SDK 5 (Dockerfile.jetson-jp5-zed5), beside astro_dev (Jazzy) and the old roboboat_jp5.
-# On the Jetson, from .devcontainer: docker compose -f docker-compose.zed5.yml up -d --build
-# The container only waits; ../squirtle/boat-sensors starts and stops the camera in it.
+# On the Jetson, from a checkout's .devcontainer: docker compose -f docker-compose.zed5.yml build, then ../squirtle/install.sh
+# starts it. The container's program waits for the sensors layer and runs the camera for it (camera_server.py).
 name: astro_zed5
 services:
   camera:
@@ -10,6 +10,8 @@ services:
       context: .
       dockerfile: Dockerfile.jetson-jp5-zed5
     container_name: astro_zed5
+    command: [python3, -u, /squirtle/camera_server.py]
+    stop_grace_period: 25s
     hostname: squirtle-jetson
     extra_hosts: ["squirtle-jetson:127.0.1.1"]
     restart: unless-stopped
@@ -22,7 +24,6 @@ services:
     user: roboboat
     group_add: ["44", "103"]
     environment:
-      ROS_DOMAIN_ID: "43"
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: all
       EGL_PLATFORM: surfaceless
@@ -30,7 +31,9 @@ services:
       - /dev:/dev
       # Main's camera settings and buoy model, as the Jazzy container uses them.
       - ${MHSEALS_NAV:-/home/roboboat/astro_dock/src/mhseals_nav}/config:/nav_config:ro
-      - ../squirtle:/squirtle:ro
+      - ${HOME}/squirtle-sensors:/squirtle:ro
+      # The boat's address and ROS domain: network.env.
+      - ${ASTRO_PROFILE:-/home/roboboat/astro_dock/profiles/squirtle}:/profile:ro
       # The compiled models (buoys 22 min, depth 10 min) and the camera's calibration.
       - zed_resources:/usr/local/zed/resources
       - zed_settings:/usr/local/zed/settings

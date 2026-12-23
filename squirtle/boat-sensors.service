@@ -1,0 +1,17 @@
+# Starts squirtle's sensors with the computer. NOT installed: whether the boat should is the user's to say. To do it:
+#   sudo cp ~/squirtle-sensors/boat-sensors.service /etc/systemd/system/ && sudo systemctl enable boat-sensors
+# Against it: sudo systemctl disable boat-sensors. `boat-sensors stop` stays stopped until the next start of the computer.
+[Unit]
+Description=squirtle's lidar and camera
+Wants=network-online.target
+After=network-online.target docker.service boat-clock.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=roboboat
+ExecStart=/home/roboboat/bin/boat-sensors start
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
