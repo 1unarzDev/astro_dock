@@ -1,5 +1,5 @@
 """What squirtle's sensors send now, in about 10 s: boat-sensors status. Run in astro_dev: python3 - [old] (no camera then).
-Exit 1 when the lidar or the camera's pictures are missing, the picture is bad, or nobody checks it."""
+Exit 1 when the lidar's clouds or the camera's pictures are missing or slow, the picture is bad, nobody checks it, or stills fail."""
 import json
 import sys
 import time
@@ -17,7 +17,7 @@ def lines(rate, health, stills, camera=True):
             return f'{name}: NO {what.upper()}'
         return (f'{name}: {rate[name]:.1f} {what}/s' + (' SLOW' if share < SLOW else '')
                 + (f' TOO MANY (normal {RATES[name]:.0f}): two programs send them, stop and start' if share > FAST else ''))
-    good = all(1 <= rate[name] <= FAST * RATES[name] for name in (('lidar', 'camera') if camera else ('lidar',)))
+    good = all(max(1, SLOW * RATES[name]) <= rate[name] <= FAST * RATES[name] for name in (('lidar', 'camera') if camera else ('lidar',)))
     out = [stream('lidar', 'clouds')]
     if not camera:
         return out, good
@@ -33,7 +33,10 @@ def lines(rate, health, stills, camera=True):
         good = False
         out.append('stills: image_capture is NOT RUNNING, none can be saved')
     elif stills['active']:
-        out.append(f'stills: on, {stills["session"]["saved"]} saved in this run (tag {stills["tag"]})')
+        failed = stills['session'].get('errors', 0)
+        good = good and not failed
+        out.append(f'stills: on, {stills["session"]["saved"]} saved in this run (tag {stills["tag"]})'
+                   + (f'; {failed} FAILED: is the disk full?' if failed else ''))
     else:
         out.append('stills: off' + (f'; {stills["note"]}' if stills.get('note') else ''))
     return out, good

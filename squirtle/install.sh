@@ -17,7 +17,8 @@ case "${1:-}" in
     *) sed -n '2,4s/^# \?//p' "$0"; exit 2 ;;
 esac
 rm -rf "$to.new"; mkdir -p "$to.new" ~/bin
-cp "$here"/* "$here/../.devcontainer/docker-compose.zed5.yml" "$to.new"
+find "$here" -maxdepth 1 -type f -exec cp -t "$to.new" {} +    # not __pycache__
+cp "$here/../.devcontainer/docker-compose.zed5.yml" "$to.new"
 git -C "$here" log -1 --format='%h %cs %s' > "$to.new/VERSION"
 rm -rf "$to"; mv "$to.new" "$to"
 ln -sfn "$to/boat-sensors" ~/bin/boat-sensors

@@ -134,6 +134,8 @@ def test_status_of_working_sensors():
 
 @pytest.mark.parametrize('rate, health, stills, words', [
     ({**RATE, 'lidar': 0.0}, HEALTH, STILLS, 'NO CLOUDS'),
+    ({**RATE, 'lidar': 3.0}, HEALTH, STILLS, 'SLOW'), ({**RATE, 'camera': 4.0}, HEALTH, STILLS, 'SLOW'),
+    (RATE, HEALTH, {**STILLS, 'session': {'saved': 0, 'errors': 9}}, '9 FAILED'),
     ({**RATE, 'lidar': 20.0}, HEALTH, STILLS, 'two programs'),               # a killed one's children live on
     ({**RATE, 'camera': 0.0}, HEALTH, STILLS, 'NO PICTURES'),
     (RATE, DEAD, STILLS, 'ALARM: CAMERA DEAD, blank pictures, 5 s'),         # at full rate
