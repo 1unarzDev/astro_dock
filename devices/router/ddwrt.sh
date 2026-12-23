@@ -500,7 +500,7 @@ wait_for_router() {
 verify_router() {
     local result lease mac ip wan_if gateway=$CLIENT_GATEWAY
     [[ $WAN_PROTO != dhcp ]] || gateway=0.0.0.0
-    result=$(router_ssh "printf 'lan='; nvram get lan_ipaddr; printf 'gateway='; nvram get lan_gateway; printf 'wan='; nvram get wan_proto; printf 'mode='; nvram get wk_mode; printf 'filter='; nvram get filter; printf 'wan_ssh='; nvram get remote_mgt_ssh; printf 'wan_if='; nvram get wan_ifname; ls /sys/class/net/br0/brif 2>/dev/null | sed 's/^/bridged=/'; printf 'lan_proto='; nvram get lan_proto; printf 'dhcp='; nvram get dhcpd_enable; printf 'dnsmasq='; nvram get dnsmasq_enable; printf 'dnsmasq_process='; pidof dnsmasq >/dev/null 2>&1 && echo yes || echo no; printf 'route='; ip route 2>/dev/null | sed -n '/^default /{p;q}'; echo; cat /tmp/dnsmasq.conf 2>/dev/null; for f in \$(sed -n 's/^dhcp-hostsfile=//p' /tmp/dnsmasq.conf 2>/dev/null); do cat \"\$f\"; done" </dev/null) \
+    result=$(router_ssh "printf 'lan='; nvram get lan_ipaddr; printf 'gateway='; nvram get lan_gateway; printf 'wan='; nvram get wan_proto; printf 'mode='; nvram get wk_mode; printf 'filter='; nvram get filter; printf 'wan_ssh='; nvram get remote_mgt_ssh; printf 'wan_if='; nvram get wan_ifname; ls /sys/class/net/br0/brif 2>/dev/null | sed 's/^/bridged=/'; printf 'lan_proto='; nvram get lan_proto; printf 'dhcp='; nvram get dhcpd_enable; printf 'dnsmasq='; nvram get dnsmasq_enable; printf 'dnsmasq_process='; pidof dnsmasq >/dev/null 2>&1 && echo yes || echo no; printf 'route='; ip route 2>/dev/null | sed -n '/^default /{p;q}'; echo; cat /tmp/dnsmasq.conf /tmp/dnsmasq/dnsmasq.conf 2>/dev/null; for f in \$(cat /tmp/dnsmasq.conf /tmp/dnsmasq/dnsmasq.conf 2>/dev/null | sed -n 's/^dhcp-hostsfile=//p'); do cat \"\$f\"; done" </dev/null) \
         || die "Router verification failed"
     grep -qx "lan=$ROUTER_IP" <<<"$result" || die "Router LAN address verification failed"
     grep -qx "gateway=$gateway" <<<"$result" || die "Router gateway verification failed"
@@ -525,7 +525,8 @@ verify_router() {
     grep -qx 'dnsmasq=1' <<<"$result" || die "DNSMasq enable verification failed"
     grep -qx 'dnsmasq_process=yes' <<<"$result" || die "DHCP was enabled in NVRAM, but DNSMasq did not start after reboot"
     grep -q '^dhcp-range=' <<<"$result" || die "dnsmasq.conf serves no DHCP range"
-    # NVRAM is not what dnsmasq serves: check the generated config as well.
+    # NVRAM is not what dnsmasq serves: check the generated config as well (newer builds, r63355 for one, keep it in
+    # /tmp/dnsmasq/).
     grep -qx "dhcp-option=br0,3,$CLIENT_GATEWAY" <<<"$result" \
         || warn "dnsmasq.conf lacks the tagged gateway option; fall back to dhcp-option=tag:boat,3 with set:boat on the reservations."
     for lease in $STATIC_LEASES; do

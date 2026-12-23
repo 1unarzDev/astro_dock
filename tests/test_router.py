@@ -18,7 +18,7 @@ FAKE_SSH = r'''#!/usr/bin/env bash
 while [[ $1 == -* ]]; do [[ $1 == -[poi] ]] && shift; shift; done
 shift
 printf '%s\n' "$*" >>"$FAKE/ssh.log"
-cmd=${*//\/tmp\/dnsmasq.conf/$FAKE/dnsmasq.conf}
+cmd=${*//\/tmp\/dnsmasq/$FAKE/dnsmasq}
 PATH="$FAKE/router:$PATH" exec sh -c "${cmd//\/sys\/class\/net/$FAKE/net}"
 '''
 FAKE_NVRAM = r'''#!/bin/sh
@@ -188,6 +188,12 @@ class RouterIsTheGateway(FakeRouter):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn('WARN', run.stderr)
         self.assertEqual(self.writes(), '')
+
+    def test_verify_finds_the_dnsmasq_config_where_newer_builds_keep_it(self):
+        (self.tmp / 'dnsmasq').mkdir()
+        (self.tmp / 'dnsmasq.conf').rename(self.tmp / 'dnsmasq/dnsmasq.conf')
+        run = self.hw('verify')
+        self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_verify_refuses_every_setting_that_would_break_this_mode(self):
         cases = {'wan_proto': ('disabled', 'not a DHCP client'), 'wk_mode': ('router', 'no NAT'),
