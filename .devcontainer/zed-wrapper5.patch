@@ -10,7 +10,7 @@ zed-ros2-wrapper v5.2.2 for ZED SDK 5.2.3 on ROS 2 Foxy.
 4. Our ZED 2i is reset (its own module, 3 s) before each opening. Without that it sometimes gave no video stream at all
    until reset, and after an ordinary stop and start it ignored the gamma it reported, so its pictures came out dark.
 5. After a dropout (CAMERA_REBOOTING) the camera process exits, because SDK 5.2.3 "recovered" to blank green pictures at
-   the full rate, reported as good. When that process ends, so does its launch, for squirtle/zed5_camera.launch.py to
+   the full rate, reported as good. When that process ends, so does its launch, for squirtle/camera_server.py to
    start both again.
 6. Pictures are published best effort. Reliable, a recording of the `sensors` bag cut them from 14/s to 9/s, because each
    publish waited up to 90 ms for the recorder. A reader that asks for reliable gets none; ours don't.
