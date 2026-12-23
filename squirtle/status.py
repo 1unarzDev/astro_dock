@@ -1,22 +1,26 @@
-"""What squirtle's sensors send now, in about 4 s: boat-sensors status. Run in astro_dev: python3 - [old] (no camera then).
+"""What squirtle's sensors send now, in 4-8 s: boat-sensors status. Run in astro_dev: python3 - [old] (no camera then).
 Exit 1 when the lidar or the camera's pictures are missing, the picture is bad, or nobody checks it."""
 import json
 import sys
 import time
 
-WINDOW_S, SLOW = 2.5, 0.5            # listen this long; under SLOW of the normal rate is said
+WINDOW_S, SLOW, FAST = 1.5, 0.5, 1.5  # listen this long; what is outside this share of the normal rate is said
 RATES = {'lidar': 10.0, 'camera': 15.0}
 
 
 def lines(rate, health, stills, camera=True):
     """(what to print, whether all is well) of the messages a second, camera_health's report and image_capture's."""
-    out, good = [], rate['lidar'] >= 1
-    slow = {name: ' SLOW' if value < SLOW * RATES[name] else '' for name, value in rate.items()}
-    out.append(f'lidar: {rate["lidar"]:.1f} clouds/s{slow["lidar"]}' if good else 'lidar: NO CLOUDS')
+    def stream(name, what):
+        share = rate[name] / RATES[name]
+        if rate[name] < 1:
+            return f'{name}: NO {what.upper()}'
+        return (f'{name}: {rate[name]:.1f} {what}/s' + (' SLOW' if share < SLOW else '')
+                + (f' TOO MANY (normal {RATES[name]:.0f}): two programs send them, stop and start' if share > FAST else ''))
+    good = all(1 <= rate[name] <= FAST * RATES[name] for name in (('lidar', 'camera') if camera else ('lidar',)))
+    out = [stream('lidar', 'clouds')]
     if not camera:
         return out, good
-    good = good and rate['camera'] >= 1
-    text = f'camera: {rate["camera"]:.1f} pictures/s{slow["camera"]}' if rate['camera'] >= 1 else 'camera: NO PICTURES'
+    text = stream('camera', 'pictures')
     if health is None:
         good, text = False, text + '; NOBODY CHECKS WHAT IS IN THEM: camera_health is not running'
     elif health['alarm']:

@@ -25,6 +25,9 @@ has() { [[ $what == both || $what == "$1" ]]; }
 pids() { pgrep -u "$(id -u)" -f "$1"; }
 running() { pids "python3? .*$1" >/dev/null; }
 astro() { docker exec ${ASTRO_FIELD:+-e ASTRO_FIELD} -e ASTRO_HERE=1 astro_dev bash -c "astro $*"; }
+# ROS alone, with the DDS settings the sensors' own shell made: the container's shell setup takes 5-8 s when the board is busy.
+quick() { docker exec -i -e BASH_ENV= astro_dev bash -c 'source /opt/ros/jazzy/setup.bash; for f in /tmp/astro-fastdds-*.xml; do
+    [[ ! -e $f ]] || export FASTRTPS_DEFAULT_PROFILES_FILE=$f FASTDDS_DEFAULT_PROFILES_FILE=$f; done; exec "$@"' bash "$@"; }
 gone() { # COMMAND SECONDS: wait until no process has it
     local i; for i in $(seq $(($2 * 2))); do pids "$1" >/dev/null || return 0; sleep 0.5; done; return 1
 }
@@ -67,9 +70,10 @@ case "${1:-}" in
         mkdir -p ~/.config; echo "$1" > "$choice"; use=$1; echo "camera software: $use"
         [[ -z $was ]] || start ;;
     status) [[ $use == new ]] || { echo "camera software: old, $(running "$OLD" && echo running || echo not running); its pictures: boat-sensors check camera"; }
-        if running "$SENSORS"; then docker exec -i astro_dev bash -c "python3 - $use" < "$here/status.py"
+        if running "$SENSORS"; then quick python3 - "$use" < "$here/status.py"
         else echo "sensors: not started (boat-sensors start)"; exit 1; fi ;;
-    check) mkdir -p ~/sensors-check; rc=0
+    check) running "$SENSORS" || { echo "sensors: not started (boat-sensors start)"; exit 1; }
+        mkdir -p ~/sensors-check; rc=0
         if has lidar; then docker exec -i astro_dev bash -c 'python3 -' < "$here/check-lidar.py" || rc=1; fetch astro_dev cloud.png; fi
         if has camera; then
             if [[ $use == new ]]; then docker exec -i astro_dev bash -c 'python3 -' < "$here/check-camera.py" || rc=1; fetch astro_dev camera.jpg camera-bright.jpg
