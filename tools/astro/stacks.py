@@ -242,10 +242,19 @@ python3 - {timeout:g} {window:g} "$p" 0 {words} || echo "astro-rates {{}}"
 '''
 
 
-def stop_script(name, data):
-    """SIGINT to the process group, 20 s, then SIGTERM (5 s), then SIGKILL; prints `astro-stack ...`."""
+def stop_script(name, data, run=None):
+    """SIGINT to the process group, 20 s, then SIGTERM (5 s), then SIGKILL; prints `astro-stack ...`. With RUN
+    (the stack's run line) also `astro-left PID...`: what still runs it with no pid file here, started by hand
+    or under another data root. The process groups of the other stacks' pid files don't count, because one
+    stack's line can be the beginning of another's."""
+    left = '' if not run else f'''own=" "; for f in "$s"/*.pid; do f=${{f##*/}}; alive "${{f%.pid}}" && own="$own$p "; done
+left=$(ps -eo pgid=,pid=,args= 2>/dev/null | grep -vF astro- | P={shlex.quote(run)} O="$own" awk \
+  'index($0, ENVIRON["P"]) && !index(ENVIRON["O"], " " $1 " ") {{printf "%s ", $2}}')
+[ -z "$left" ] || echo "astro-left $left"
+'''
     return prelude(data) + f'''n={shlex.quote(name)}
-if ! alive "$n"; then echo "astro-stack down"; exit 0; fi
+if ! alive "$n"; then echo "astro-stack down"
+{left}exit 0; fi
 kill -INT -- "-$p"; i=0
 while kill -0 -- "-$p" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done
 how=stopped
@@ -255,7 +264,7 @@ if kill -0 -- "-$p" 2>/dev/null; then how=terminated; kill -TERM -- "-$p"; i=0
 fi
 command -v tmux >/dev/null 2>&1 && tmux -L astro kill-session -t "=$n" 2>/dev/null
 echo "astro-stack $how $p $t $l"
-'''
+{left}'''
 
 
 def survey_script(group, data, timeout, window, absent=DISCOVER_S):
@@ -627,17 +636,29 @@ def dependents(stacks, names):
 
 
 def down(robot, root, names):
-    """Stop NAMES (none: every stack) and what needs them, dependents first."""
-    stacks = parse(robot.astro)
+    """Stop NAMES (none: every stack) and what needs them, dependents first. Returns 1 when a host was not
+    reached or a stack's run line still runs outside astro's pid files: named, not stopped, since it may be
+    somebody's own. A simulator's containers see each other's processes, so there only pid files count."""
+    stacks, code = parse(robot.astro), 0
+    look = not getattr(robot, 'is_sim', False)
     chosen = [s for s in (dependents(stacks, names) if names else stacks.values()) if s.run]
     for stack in reversed(chosen):
         host = host_of(robot, stack)
-        _, lines = run_on(robot, stack, stop_script(stack.name, robot_data(robot)), light=True)
+        _, lines = run_on(robot, stack, stop_script(stack.name, robot_data(robot), stack.run if look else None),
+                          light=True)
         how = (tagged(lines, 'astro-stack') or ['unreachable'])[-1].split()[0]
-        print(f'{stack.name}  {how}  {host}')
-        if how != 'down':
-            log.write(root, 'stack', f'{how:<5} {stack.name}  {host}', robot.astro.get('events'), echo=False)
-    return 0
+        left = ' '.join(tagged(lines, 'astro-left')).split()
+        if how != 'down' or not left:
+            print(f'{stack.name}  {how}  {host}')
+        if left:
+            print(f'{stack.name}  STILL RUNNING  {host}: not started by this astro, so not stopped. End it where it '
+                  f'was started, or there: kill -INT {" ".join(left)}')
+        if left or how == 'unreachable':
+            code = 1
+        if how != 'down' or left:
+            word = f'{how:<5} {stack.name}  {host}' + (f'  still running outside astro: {" ".join(left)}' if left else '')
+            log.write(root, 'stack', word, robot.astro.get('events'), echo=False)
+    return code
 
 
 def by_host(robot, stacks):

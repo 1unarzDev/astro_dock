@@ -831,7 +831,7 @@ class Stacks(unittest.TestCase):
         stack = contextlib.ExitStack()
         for name, value in (('states_and_hand', lambda *a, **kw: (states_of(*a, **kw), set(hand))), ('run_on', run_on), ('probe', probe),
                             ('start_script', lambda name, line, data, env=None: f'START {name} {line}'),
-                            ('stop_script', lambda name, data: f'STOP {name} -'),
+                            ('stop_script', lambda name, data, run=None: f'STOP {name} -'),
                             ('host_of', lambda robot, st: st.host), ('clean_shm', lambda *a: None),
                             ('outside_all', lambda robot, found, *a: {s.name: outside.get(s.name, 'down') for s in found}),
                             ('outside', lambda robot, st, *a: (outside.get(st.name, 'up' if st.name in world else 'down'),
@@ -863,6 +863,28 @@ class Stacks(unittest.TestCase):
             stacks.down(mock.Mock(astro=self.BOAT), '/d', ['drive'])
         self.assertEqual([(v, n) for v, n, _ in calls], [('STOP', 'navigation'), ('STOP', 'drive')])
         self.assertEqual(sorted(world), ['localization', 'perception', 'sensors@boat', 'sensors@cam'])
+
+    def test_down_fails_when_a_stack_still_runs_or_its_computer_is_out_of_reach(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from astro import stacks
+        for sim, lines, code, words in ((False, ['astro-stack down'], 0, '  down  '),
+                                        (False, ['astro-stack stopped 1 2 l'], 0, '  stopped  '),
+                                        (False, ['astro-stack down', 'astro-left 12 34'], 1, 'kill -INT 12 34'),
+                                        (False, ['astro-stack stopped 1 2 l', 'astro-left 12'], 1, 'STILL RUNNING'),
+                                        (False, [], 1, '  unreachable  '),
+                                        (True, ['astro-stack down'], 0, '  down  ')):
+            asked, out = [], io.StringIO()
+            with mock.patch.object(stacks, 'run_on', side_effect=lambda r, s, script, **kw: (0, asked.append(script) or lines)), \
+                    mock.patch.object(stacks, 'host_of', return_value='boat'), mock.patch.object(stacks.log, 'write'), \
+                    contextlib.redirect_stdout(out):
+                got = stacks.down(mock.Mock(astro=self.BOAT, is_sim=sim, instance=0), '/d', ['navigation'])
+            self.assertEqual(got, code, lines)
+            self.assertIn(words, out.getvalue())
+            self.assertEqual('astro-left' in asked[0], not sim)      # a simulator's containers see each other
+            if 'astro-left 12 34' in lines:
+                self.assertNotIn('  down  ', out.getvalue())
 
     def test_a_restart_for_an_option_keeps_what_needs_it_up_with_its_options(self):
         import contextlib
@@ -1426,7 +1448,7 @@ class Stacks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp, 'bin')                     # the tools the scripts use, but no tmux: setsid
             bin_dir.mkdir()
-            for tool in ('bash', 'mkdir', 'date', 'cat', 'ps', 'tr', 'setsid', 'sleep', 'tail', 'sed', 'rm', 'tee'):
+            for tool in ('bash', 'mkdir', 'date', 'cat', 'ps', 'tr', 'setsid', 'sleep', 'tail', 'sed', 'rm', 'tee', 'grep', 'awk'):
                 (bin_dir / tool).symlink_to(shutil.which(tool))
             data, env = repr(tmp), {'PATH': str(bin_dir), 'HOME': tmp}
             def sh(script):
@@ -1446,6 +1468,22 @@ class Stacks(unittest.TestCase):
             self.assertIn('astro-stack started', sh(stacks.start_script('s', 'sleep 30', root)))
             del env['ASTRO_DATA']
             self.assertIn('astro-stack stopped', sh(stacks.stop_script('s', root)))
+            # what runs the line with no pid file is named, and never another stack's own copy of a longer line
+            line = f'sleep 31.{os.getpid()}'
+            self.assertNotIn('astro-left', sh(stacks.stop_script('s', data, line)))
+            hand = subprocess.Popen(['bash', '-c', f'{line} 0; :'], start_new_session=True)
+            try:
+                self.assertIn('astro-stack down\nastro-left ', sh(stacks.stop_script('s', data, line)))
+                self.assertIn('astro-stack started', sh(stacks.start_script('s', line, data)))
+                out = sh(stacks.stop_script('s', data, line))   # astro's own is stopped, the other one named
+                self.assertIn('astro-stack stopped', out)
+                self.assertIn(str(hand.pid), out.split('astro-left ')[1].split())
+            finally:
+                os.killpg(hand.pid, 9)
+                hand.wait()
+            self.assertIn('astro-stack started', sh(stacks.start_script('long', line + ' 0', data)))
+            self.assertEqual(sh(stacks.stop_script('s', data, line)), 'astro-stack down\n')
+            self.assertEqual(sh(stacks.stop_script('long', data, line + ' 0')).split()[:2], ['astro-stack', 'stopped'])
             out = sh(stacks.start_script('bad', 'echo boom; exit 3', data))
             self.assertIn('astro-stack exited', out)
             self.assertIn('astro-log boom', out)
