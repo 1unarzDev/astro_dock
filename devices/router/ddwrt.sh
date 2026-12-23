@@ -38,6 +38,8 @@ router_settings() {
     WAN_PROTO=$(cfg wan.proto) WAN_PROTO=${WAN_PROTO:-disabled}
     WAN_FIREWALL=$(cfg wan.firewall) WAN_FIREWALL=${WAN_FIREWALL:-true}
     WAN_SSH=$(cfg wan.ssh) WAN_SSH=${WAN_SSH:-false}
+    LINK_PORT=$(cfg link.port) LINK_ADDRESS=$(cfg link.address) LINK_NETMASK=$(cfg link.netmask)
+    LINK_ROUTES=$(cfg link.routes) LINK_FALLBACK=$(cfg link.fallback)
     HOST=$ROUTER_IP AFTER=$ROUTER_IP
     while (($#)); do
         case $1 in
@@ -126,6 +128,16 @@ validate_settings() {
         dhcp) [[ $ROUTER_IP == "$CLIENT_GATEWAY" ]] || die "With wan.proto dhcp the router is the gateway: lan.gateway must be lan.address, not $CLIENT_GATEWAY" ;;
         *) die "wan.proto must be disabled or dhcp, not '$WAN_PROTO'" ;;
     esac
+    if [[ -n $LINK_ADDRESS ]]; then
+        [[ -z $LINK_PORT || $LINK_PORT =~ ^[2-5]$ ]] || die "link.port must be a LAN port of the switch (2-5), not '$LINK_PORT'"
+        is_ipv4 "$LINK_ADDRESS" && netmask_to_int "$LINK_NETMASK" >/dev/null || die "link.address and link.netmask must be IPv4"
+        ! same_subnet "$LINK_ADDRESS" "$ROUTER_IP" "$NETMASK" || die "The link network must not be the LAN's ($LINK_ADDRESS)"
+        for value in $LINK_FALLBACK $LINK_ROUTES; do
+            [[ $value != *=* || ${value%=*} =~ ^[0-9.]+/[0-9]+$ ]] || die "link.routes are NETWORK/PREFIX=ROUTER, not '$value'"
+            is_ipv4 "${value#*=}" && same_subnet "${value#*=}" "$LINK_ADDRESS" "$LINK_NETMASK" \
+                || die "$value is not reached over the link network of $LINK_ADDRESS"
+        done
+    fi
     # The post-reboot wait is two minutes; the revert must not fire before it can be confirmed.
     [[ $REVERT_SECONDS =~ ^[0-9]+$ ]] && ((REVERT_SECONDS >= 240)) || die "revert_seconds must be at least 240"
     [[ -n $ROUTER_NAME && -n $SSID && -n $ADMIN_USER && -n $TIME_ZONE ]] || die "name and time_zone cannot be empty"
@@ -356,6 +368,7 @@ build_apply_script() {
         script+=$(nvset_line remote_mgt_ssh 0)$'\n'
         script+=$(nvset_line lan_gateway "$CLIENT_GATEWAY")$'\n'
     fi
+    if [[ -n $LINK_ADDRESS ]]; then script+=$(nvset_line boat_link "$(link_script)")$'\n'; fi
     # On DD-WRT lan_proto=dhcp is "DHCP Type: DHCP Server"; static drops dhcp-range
     # and dhcp-host from dnsmasq.conf. The router's own address is lan_ipaddr.
     script+=$(nvset_line lan_proto dhcp)$'\n'
@@ -409,6 +422,21 @@ build_apply_script() {
     printf 'set -e\ncommand -v nvram >/dev/null\n%s\n%s' "$(revert_lines "$script")" "$script"
 }
 
+# The startup line that runs the stored link script, and the script itself for this profile.
+LINK_START='eval "$(nvram get boat_link)"'
+link_script() {
+    sed -e '/^#/d' -e "s|@PORT@|$LINK_PORT|; s|@ADDRESS@|$LINK_ADDRESS|; s|@NETMASK@|$LINK_NETMASK|; s|@ROUTES@|$LINK_ROUTES|; s|@FALLBACK@|$LINK_FALLBACK|g" \
+        "$HW_ROOT/devices/router/ddwrt.link"
+}
+
+# link.port may be left out once the router has a link: it keeps the jack it uses.
+link_port() {
+    [[ -n $LINK_ADDRESS && -z $LINK_PORT ]] || return 0
+    LINK_PORT=$(router_ssh 'nvram get boat_link' </dev/null | sed -n 's/^p=\([2-5]\) .*/\1/p')
+    [[ -n $LINK_PORT ]] || die "The profile names no link.port and the router has no link yet: name the switch port (2-5) of the radio's jack"
+    info "The profile names no link.port; keeping the router's: switch port $LINK_PORT"
+}
+
 # Router-side lines, run before any change, that save the current value of every key the
 # transaction sets into a startup script (keys absent before are unset again). REVERT_SECONDS
 # after the next boot it restores them and reboots, unless confirm_router has cleared
@@ -427,14 +455,19 @@ nvram set $k='$v'"; else r="$r
 nvram unset $k"; fi; done
 r="$r
 p=\$(nvram get astro_prev_rc_startup); nvram set rc_startup=\"\${p#x}\"; nvram unset astro_prev_rc_startup; nvram commit; reboot ) &"
-nvram set rc_startup="$r"
 EOF
+    # The link must be up in the same start for verify to see it.
+    [[ -z $LINK_ADDRESS ]] || printf 'r="$r\n%s"\n' "$(sed 's/["$]/\\&/g' <<<"$LINK_START")"
+    printf 'nvram set rc_startup="$r"\n'
 }
 
 # Cancel the auto-revert armed by the apply transaction and restore the startup script.
 confirm_router() {
     local status=0
-    router_ssh 'p=$(nvram get astro_prev_rc_startup); [ -n "$p" ] || exit 3; nvram set rc_startup="${p#x}" && nvram unset astro_prev_rc_startup && nvram commit && [ -z "$(nvram get astro_prev_rc_startup)" ]' </dev/null \
+    local link=''
+    [[ -z $LINK_ADDRESS ]] || link='case "$p" in *"get boat_link"*) ;; *) p="$p${p:+
+}'"$(sed 's/["$]/\\&/g' <<<"$LINK_START")"'";; esac; '
+    router_ssh 'p=$(nvram get astro_prev_rc_startup); [ -n "$p" ] || exit 3; p=${p#x}; '"$link"'nvram set rc_startup="$p" && nvram unset astro_prev_rc_startup && nvram commit && [ -z "$(nvram get astro_prev_rc_startup)" ]' </dev/null \
         || status=$?
     ((status != 3)) || die "The auto-revert already ran or was never armed; rc_startup left unchanged"
     ((status == 0)) || die "Could not cancel the auto-revert; the router restores its previous settings ${REVERT_SECONDS}s after boot"
@@ -445,6 +478,12 @@ wan_summary() {
     [[ $WAN_PROTO == dhcp ]] || { printf 'disabled'; return; }
     printf 'WAN port is a DHCP client, NAT on; firewall %s, ssh from the WAN side %s' \
         "$([[ $WAN_FIREWALL == true ]] && echo on || echo off)" "$([[ $WAN_SSH == true ]] && echo on || echo off)"
+}
+
+link_summary() {
+    [[ -n $LINK_ADDRESS ]] || { printf 'not set by this profile'; return; }
+    printf 'switch port %s, %s; routes %s; internet of last resort via %s' \
+        "$LINK_PORT" "$LINK_ADDRESS" "${LINK_ROUTES:-none}" "${LINK_FALLBACK:-nobody}"
 }
 
 show_preview() {
@@ -460,6 +499,7 @@ Client DNS          : $DNS_PRIMARY, $DNS_SECONDARY
 DHCP pool           : ${ROUTER_IP%.*}.$DHCP_START - ${ROUTER_IP%.*}.$((DHCP_START + DHCP_COUNT - 1))
 Reservations        : ${STATIC_LEASES:-none}
 WAN / router NAT    : $(wan_summary)
+Boat link network   : $(link_summary)
 After the reboot    : checked at $AFTER
 DHCP server         : enabled (static router LAN address)
 Router name / SSID  : $ROUTER_NAME / $SSID
@@ -497,6 +537,23 @@ wait_for_router() {
     die "Router did not reboot and return within two minutes; it restores its previous settings ${REVERT_SECONDS}s after boot. Check $AFTER manually."
 }
 
+# The link network as it runs now, not only as stored.
+verify_link() {
+    local state route port
+    link_port
+    state=$(router_ssh "printf 'stored='; printf '%s\n' \"\$(nvram get boat_link)\" | md5sum; printf 'starts='; nvram get rc_startup | grep -qF 'get boat_link' && echo yes || echo no; printf 'link='; for p in \$(swconfig dev switch0 vlan 3 get ports); do printf '%s ' \$p; done; echo; printf 'lan='; for p in \$(swconfig dev switch0 vlan 1 get ports); do printf '%s ' \$p; done; echo; ip -4 addr show vlan3 | sed -n 's/^ *inet /addr=/p'; ip route" </dev/null) \
+        || die "Boat link verification failed"
+    grep -q "^stored=$(link_script | md5sum | cut -d' ' -f1)" <<<"$state" || die "The router's stored boat link (NVRAM boat_link) is not this profile's"
+    grep -qx 'starts=yes' <<<"$state" || die "rc_startup does not start the boat link: it would be gone after a restart"
+    port=$(sed -n 's/^link=//p' <<<"$state")
+    [[ $port == "0t $LINK_PORT " ]] || die "The link network is on switch ports '${port% }', not on $LINK_PORT"
+    [[ " $(sed -n 's/^lan=//p' <<<"$state")" != *" $LINK_PORT "* ]] || die "Switch port $LINK_PORT is still in the LAN: the boats' LANs would merge over the radios"
+    grep -q "^addr=$LINK_ADDRESS/" <<<"$state" || die "The router does not hold the link address $LINK_ADDRESS"
+    for route in $LINK_ROUTES; do
+        grep -q "^${route%=*} via ${route#*=} dev vlan3" <<<"$state" || die "The router has no route to ${route%=*} via ${route#*=}"
+    done
+}
+
 verify_router() {
     local result lease mac ip wan_if gateway=$CLIENT_GATEWAY
     [[ $WAN_PROTO != dhcp ]] || gateway=0.0.0.0
@@ -520,6 +577,7 @@ verify_router() {
         grep -q "^route=.*via $CLIENT_GATEWAY" <<<"$result" \
             || warn "DD-WRT saved LAN gateway $CLIENT_GATEWAY but did not expose a matching default route yet."
     fi
+    if [[ -n $LINK_ADDRESS ]]; then verify_link; fi
     grep -qx 'lan_proto=dhcp' <<<"$result" || die "Router DHCP server type is not set"
     grep -qx 'dhcp=1' <<<"$result" || die "DHCP-server enable verification failed"
     grep -qx 'dnsmasq=1' <<<"$result" || die "DNSMasq enable verification failed"
@@ -549,6 +607,7 @@ driver_plan() {
     validate_settings
     connect
     probe_router
+    link_port
     show_preview
     info "Plan only; no router settings, credentials, commits, or reboots were performed."
 }

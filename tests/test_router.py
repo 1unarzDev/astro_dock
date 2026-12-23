@@ -149,8 +149,8 @@ class Router(FakeRouter):
         self.assertIn('Router and gateway addresses must differ', run.stderr)
 
 
-class RouterIsTheGateway(FakeRouter):
-    """wan.proto dhcp: the router's own WAN port is the LAN's way out."""
+class GatewayRouter(FakeRouter):
+    """A fake router whose own WAN port is the LAN's way out (wan.proto dhcp)."""
     LAN = 'lan: {address: $ROUTER_IP, netmask: $NETMASK, gateway: $ROUTER_IP}'
     WAN = 'wan: {proto: dhcp, firewall: false, ssh: true}'
 
@@ -178,6 +178,8 @@ class RouterIsTheGateway(FakeRouter):
              'dhcp-option=br0,3,%s\n' % ENV['ROUTER_IP'],
              *('dhcp-host=%s,%s,%s,1440m\n' % tuple(lease) for lease in leases)]))
 
+
+class RouterIsTheGateway(GatewayRouter):
     def test_plan_and_verify_change_nothing(self):
         run = self.hw('plan', '--after', '172.16.9.7')
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -234,6 +236,69 @@ class RouterIsTheGateway(FakeRouter):
                 run = self.hw('plan')
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn(message, run.stderr)
+
+
+class RouterWithALink(GatewayRouter):
+    """link: one switch port is the network between the boats, as it runs now and as it starts."""
+    LINK = "link: {port: 5, address: 10.9.0.10, netmask: 255.255.255.0, routes: '10.0.2.0/24=10.9.0.20', fallback: 10.9.0.2}"
+
+    def setUp(self):
+        super().setUp()
+        self.use_profile(self.LAN, self.WAN, self.LINK)
+
+    def good(self):
+        super().good()
+        link = (ROOT / 'devices/router/ddwrt.link').read_text()
+        for name, value in (('PORT', '5'), ('ADDRESS', '10.9.0.10'), ('NETMASK', '255.255.255.0'),
+                            ('ROUTES', '10.0.2.0/24=10.9.0.20'), ('FALLBACK', '10.9.0.2')):
+            link = link.replace('@%s@' % name, value)
+        link = ''.join(line for line in link.splitlines(True) if not line.startswith('#'))
+        (self.tmp / 'nv/boat_link').write_text(link)
+        (self.tmp / 'nv/rc_startup').write_text('eval "$(nvram get boat_link)"\n')
+        self.switch('0t 2 3 4', '0t 5')
+        self.addresses('10.9.0.10/24', '10.0.2.0/24 via 10.9.0.20 dev vlan3')
+
+    def tool(self, name, text):
+        (self.tmp / 'router' / name).write_text('#!/bin/sh\n%s\n' % text)
+        (self.tmp / 'router' / name).chmod(0o755)
+
+    def switch(self, lan, link):
+        self.tool('swconfig', 'case "$*" in *"vlan 1 get"*) echo "%s ";; *"vlan 3 get"*) echo "%s ";; esac' % (lan, link))
+
+    def addresses(self, address, route):
+        self.tool('ip', 'case "$*" in *vlan3) echo "    inet %s brd 10.9.0.255 scope global vlan3";; '
+                        '*) echo "default via 172.16.9.1 dev vlan2 "; echo "%s ";; esac' % (address, route))
+
+    def test_verify_refuses_a_link_that_is_not_the_profiles(self):
+        nv = self.tmp / 'nv'
+        cases = {'port still in the LAN: the boats merge': (lambda: self.switch('0t 2 3 4 5', '0t 5'), 'still in the LAN'),
+                 'another port': (lambda: self.switch('0t 2 3 5', '0t 4'), "ports '0t 4', not on 5"),
+                 'not running': (lambda: self.switch('0t 2 3 4 5', ''), "ports '', not on 5"),
+                 'no address': (lambda: self.addresses('10.9.0.11/24', '10.0.2.0/24 via 10.9.0.20 dev vlan3'), 'does not hold'),
+                 'no route': (lambda: self.addresses('10.9.0.10/24', '10.0.2.0/24 via 10.9.0.20 dev vlan2'), 'no route to 10.0.2.0/24'),
+                 'gone after a restart': (lambda: (nv / 'rc_startup').write_text('\n'), 'gone after a restart'),
+                 'another script': (lambda: (nv / 'boat_link').write_text('p=5 true\n'), "not this profile's")}
+        for name, (spoil, message) in cases.items():
+            with self.subTest(name):
+                self.good()
+                spoil()
+                run = self.hw('verify')
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(message, run.stderr)
+
+    def test_the_link_does_not_need_the_wan(self):
+        ip = self.tmp / 'router/ip'
+        ip.write_text(ip.read_text().replace('172.16.9.1 dev vlan2', '10.9.0.2 dev vlan3 metric 500'))
+        run = self.hw('verify')
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_an_unnamed_port_is_the_one_the_router_uses(self):
+        self.use_profile(self.LAN, self.WAN, self.LINK.replace('port: 5, ', ''))
+        run = self.hw('plan')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('switch port 5, 10.9.0.10', run.stdout)
+        run = self.hw('verify')
+        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == '__main__':

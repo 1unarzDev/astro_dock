@@ -1,0 +1,15 @@
+# The boats' link network on one LAN jack of a DD-WRT router (Atheros switch: Archer C7 v4 and v5): the jack leaves
+# the LAN bridge for a VLAN of its own, with a fixed address and static routes to the other boats' LANs. No DHCP, NAT
+# or firewall on it, and nothing here reads the WAN state. ddwrt.sh stores this text in NVRAM (boat_link) with
+# the @ names filled in; rc_startup runs it at every start. It can be run again. No single quotes in this file.
+p=@PORT@ s="swconfig dev switch0" l=
+for x in $($s vlan 1 get ports); do [ "$x" = "$p" ] || l="$l $x"; done
+$s vlan 1 set ports "${l# }"
+$s vlan 3 set vid 3
+$s vlan 3 set ports "0t $p"
+$s set apply
+[ -d /sys/class/net/vlan3 ] || vconfig add eth0 3
+ifconfig vlan3 @ADDRESS@ netmask @NETMASK@ up
+for r in @ROUTES@; do ip route replace ${r%=*} via ${r#*=} dev vlan3; done
+# Used only while the WAN port has no default route: internet, if any, then comes from the shore computer.
+[ -z "@FALLBACK@" ] || ip route replace default via @FALLBACK@ dev vlan3 metric 500

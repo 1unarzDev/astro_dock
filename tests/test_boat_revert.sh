@@ -121,6 +121,49 @@ echo "router revert ok"
 ) || exit 1
 echo "router as the gateway ok"
 
+# link: one switch port becomes the boats' link network. Its script is stored in NVRAM and starts with the router,
+# in the unconfirmed start too; confirm keeps it beside the owner's startup script, and the revert removes it.
+printf '#!/bin/sh\necho "$0 $*" | sed "s,^[^ ]*/,," >>"$NV/../switch"\ncase "$*" in *"vlan 1 get ports") echo "0t 2 3 4 5 ";; esac\n' >"$tmp/bin/swconfig"
+for tool in vconfig ifconfig ip; do printf '#!/bin/sh\necho "$0 $*" | sed "s,^[^ ]*/,," >>"$NV/../switch"\n' >"$tmp/bin/$tool"; done
+chmod +x "$tmp/bin"/*
+(
+    export HW_LINK_PORT=5 HW_LINK_ADDRESS=10.9.0.10 HW_LINK_NETMASK=255.255.255.0 HW_LINK_ROUTES="10.0.2.0/24=10.9.0.20 10.0.3.0/24=10.9.0.30" HW_LINK_FALLBACK=10.9.0.2
+    router_settings --state-dir "$tmp/state"; trap - EXIT
+    ADMIN_PASSWORD=secretpw WIFI_PASSWORD=wifipass1 RADIOS=(wl0) PUBLIC_KEY="ssh-ed25519 AAAA"
+    validate_settings || fail "link settings"
+    want='swconfig dev switch0 vlan 1 get ports
+swconfig dev switch0 vlan 1 set ports 0t 2 3 4
+swconfig dev switch0 vlan 3 set vid 3
+swconfig dev switch0 vlan 3 set ports 0t 5
+swconfig dev switch0 set apply
+vconfig add eth0 3
+ifconfig vlan3 10.9.0.10 netmask 255.255.255.0 up
+ip route replace 10.0.2.0/24 via 10.9.0.20 dev vlan3
+ip route replace 10.0.3.0/24 via 10.9.0.30 dev vlan3
+ip route replace default via 10.9.0.2 dev vlan3 metric 500'
+    fresh link; before=$(cd "$NV" && grep -r . . | sort)
+    apply || fail "link apply"
+    [[ $(nv boat_link) != *@* && $(nv boat_link) != *"'"* ]] || fail "link script not filled in"
+    : >"$tmp/switch"; boot boot-L
+    [[ $(<"$tmp/switch") == "$want" ]] || fail "link start: $(diff <(echo "$want") "$tmp/switch")"
+    [[ $(cd "$NV" && grep -r . . | sort) == "$before" ]] || fail "link revert"
+    fresh link2; apply; confirm_router >/dev/null || fail "link confirm"
+    line='eval "$(nvram get boat_link)"'
+    [[ $(nv rc_startup) == "owner-script"$'\n'"$line" ]] || fail "link startup: $(nv rc_startup)"
+    apply && confirm_router >/dev/null || fail "link apply again"
+    [[ $(nv rc_startup) == "owner-script"$'\n'"$line" ]] || fail "link startup twice: $(nv rc_startup)"
+    # Without link.port the router keeps the jack it uses; a router without a link needs it named.
+    LINK_PORT=''; link_port >/dev/null; [[ $LINK_PORT == 5 ]] || fail "kept port: $LINK_PORT"
+    LINK_PORT=''; fresh link3; out=$( (link_port) 2>&1 ) && fail "no port accepted"; grep -q "name the switch port" <<<"$out" || fail "no port: $out"
+    bad() { local out; out=$( (printf -v "$2" '%s' "$3"; router_settings; trap - EXIT; validate_settings) 2>&1 ) && fail "accepted: $2=$3"; grep -q "$1" <<<"$out" || fail "$2=$3: $out"; }
+    bad "LAN port of the switch" HW_LINK_PORT 1
+    bad "must not be the LAN" HW_LINK_ADDRESS "${ROUTER_IP%.*}.77"
+    bad "not reached over the link" HW_LINK_ROUTES "10.0.2.0/24=10.8.0.20"
+    bad "not reached over the link" HW_LINK_FALLBACK 10.0.1.2
+) || exit 1
+fresh nolink; apply; [[ $(nv boat_link) == "<unset>" && $(nv rc_startup) != *boat_link* ]] || fail "a profile without link touched the router's"
+echo "router link network ok"
+
 # Rollback: a valid backup is restored (differing keys only, never rc_startup) under the same timer.
 trust_host_key() { :; }
 authenticate() { AUTH_MODE=key; ssh_base_options; }
