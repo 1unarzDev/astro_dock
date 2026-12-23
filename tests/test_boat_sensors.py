@@ -142,3 +142,28 @@ def test_status_of_working_sensors():
 def test_status_is_not_good_when_any_part_is_not(rate, health, stills, words):
     said, good = status.lines(rate, health, stills)
     assert not good and words in '\n'.join(said)
+
+
+@pytest.mark.parametrize('silent, health, camera, ready', [
+    ((), HEALTH, True, True), (('stills',), HEALTH, True, False), (('lidar',), HEALTH, True, False),
+    (('camera',), HEALTH, True, False), (('health',), HEALTH, True, False), (('camera', 'health'), HEALTH, True, False),
+    (('camera',), DEAD, True, True), (('camera', 'lidar'), DEAD, True, False),
+    (('camera', 'health', 'stills'), HEALTH, False, True), (('lidar',), HEALTH, False, False)])
+def test_status_counts_only_when_ros_has_found_everybody(silent, health, camera, ready):
+    """Counted sooner, sensors that run were called NO CLOUDS and NOT RUNNING on the busy Jetson."""
+    seen = {'lidar': [1.0], 'camera': [1.0], 'health': [health], 'stills': [STILLS]}
+    assert status.heard({**seen, **{name: [] for name in silent}}, camera) is ready
+
+
+@pytest.mark.parametrize('after, clouds, takes', [(0.0, 15, 1.5), (2.2, 15, 3.7), (99.0, 0, 7.5)])
+def test_status_counts_a_whole_window_from_the_moment_everybody_is_heard(after, clouds, takes):
+    """The lidar is found AFTER seconds; until then its clouds are not missing, just not found."""
+    now, seen = [0.0], {'lidar': [], 'camera': [1.0], 'health': [HEALTH], 'stills': [STILLS]}
+
+    def spin():
+        now[0] += 0.1
+        seen['camera'].append(now[0])
+        if now[0] > after:
+            seen['lidar'].append(now[0])
+    status.listen(seen, True, spin, lambda: now[0])
+    assert abs(len(seen['lidar']) - clouds) <= 1 and abs(now[0] - takes) < 0.25

@@ -1,9 +1,10 @@
-"""What squirtle's sensors send now, in 4-8 s: boat-sensors status. Run in astro_dev: python3 - [old] (no camera then).
+"""What squirtle's sensors send now, in about 10 s: boat-sensors status. Run in astro_dev: python3 - [old] (no camera then).
 Exit 1 when the lidar or the camera's pictures are missing, the picture is bad, or nobody checks it."""
 import json
 import sys
 import time
 
+FIND_S = 6.0                          # who has not been heard by then is missing (ROS may need over 3 s to find all)
 WINDOW_S, SLOW, FAST = 1.5, 0.5, 1.5  # listen this long; what is outside this share of the normal rate is said
 RATES = {'lidar': 10.0, 'camera': 15.0}
 
@@ -38,6 +39,23 @@ def lines(rate, health, stills, camera=True):
     return out, good
 
 
+def heard(seen, camera=True):
+    """Has everybody been heard who can be? No use waiting for the pictures that camera_health misses too."""
+    missing = [name for name, messages in seen.items() if not messages and (camera or name == 'lidar')]
+    return not missing or missing == ['camera'] and seen['health'][-1]['alarm']
+
+
+def listen(seen, camera, spin, clock=time.monotonic):
+    """Find everybody, then count the clouds and the pictures afresh for WINDOW_S."""
+    end = clock() + FIND_S
+    while clock() < end and not heard(seen, camera):
+        spin()
+    seen['lidar'], seen['camera'] = [], []
+    end = clock() + WINDOW_S
+    while clock() < end:
+        spin()
+
+
 def main():
     import rclpy
     from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -54,14 +72,7 @@ def main():
     for name, topic in (('health', '/front_camera/health'), ('stills', '/images/status')):
         node.create_subscription(String, topic, lambda m, n=name: seen[n].append(json.loads(m.data)), latched)
     camera = 'old' not in sys.argv[1:]
-    begin = start = time.monotonic()
-    while time.monotonic() - start < WINDOW_S:
-        rclpy.spin_once(node, timeout_sec=0.1)
-        now = time.monotonic()
-        # The window opens when everybody has been heard, or after 2 s: a silent one is missing.
-        if start == begin and (all(seen.values()) or now - begin > 2.0):
-            start = now
-            seen['lidar'], seen['camera'] = [], []
+    listen(seen, camera, lambda: rclpy.spin_once(node, timeout_sec=0.1))
     rate = {name: len(seen[name]) / WINDOW_S for name in RATES}
     out, good = lines(rate, (seen['health'] or [None])[-1], (seen['stills'] or [None])[-1], camera)
     print('\n'.join(out))
