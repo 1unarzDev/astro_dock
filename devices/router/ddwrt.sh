@@ -1,11 +1,14 @@
 # shellcheck shell=bash
-# DD-WRT flat-LAN router from the profile's router.yaml: DHCP (with reservations), DNS and WPA2 Wi-Fi,
-# router WAN/NAT off, clients' default gateway = the forwarding host. apply is one NVRAM transaction
-# that restores the previous values revert_seconds after the next boot unless verification confirms it.
+# DD-WRT router from the profile's router.yaml: DHCP (with reservations), DNS and WPA2 Wi-Fi. Two modes:
+# wan.proto disabled (the default, also without a wan: key): a flat LAN, router WAN/NAT off, clients'
+# default gateway = the forwarding host (lan.gateway). wan.proto dhcp: the router is the LAN's gateway
+# itself; its WAN port is a DHCP client with NAT behind it (wan.firewall, wan.ssh; lan.gateway = lan.address).
+# apply is one NVRAM transaction that restores the previous values revert_seconds after the next boot
+# unless verification confirms it.
 
 driver_usage() {
     cat <<EOF
-Usage: $HW_PROGRAM $HW_KIND status|plan|apply|verify|rollback|key [--host ADDRESS] [--identity FILE] [--state-dir DIR]
+Usage: $HW_PROGRAM $HW_KIND status|plan|apply|verify|rollback|key [--host ADDRESS] [--after ADDRESS] [--identity FILE] [--state-dir DIR]
 
 status    Read-only: firmware, radios and the LAN/DHCP/Wi-Fi NVRAM values.
 plan      Connect, inspect and preview the configuration; changes nothing on the router.
@@ -16,7 +19,8 @@ rollback  Restore a saved NVRAM backup (you pick it and type RESTORE): refused u
           is KEY<TAB>VALUE and lan_ipaddr is an IPv4. Only differing keys are set, under the same
           timed revert as apply, confirmed once the router answers at the restored lan_ipaddr.
 key       Print the per-router public key for DD-WRT's Authorized Keys.
---host is the router's current address (default: lan.address). State (key, known_hosts, backups):
+--host is the router's current address (default: lan.address); --after is where apply finds it again
+after the reboot (default: lan.address; from outside the LAN, name its WAN address). State (key, known_hosts, backups):
 the ignored router_setup_state/ when present, else ~/.local/state/astro_dock/router.
 status, plan and verify write nothing to the router; locally they may create the router key and
 add its host key to known_hosts (after you accept the fingerprint).
@@ -30,11 +34,15 @@ router_settings() {
     STATE_DIR=$HW_ROOT/router_setup_state
     [[ -d $STATE_DIR ]] || STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/astro_dock/router
     IDENTITY='' SSH_PORT=22
-    ROUTER_IP=$(cfg lan.address) NETMASK=$(cfg lan.netmask) LAPTOP_IP=$(cfg lan.gateway)
-    HOST=$ROUTER_IP
+    ROUTER_IP=$(cfg lan.address) NETMASK=$(cfg lan.netmask) CLIENT_GATEWAY=$(cfg lan.gateway)
+    WAN_PROTO=$(cfg wan.proto) WAN_PROTO=${WAN_PROTO:-disabled}
+    WAN_FIREWALL=$(cfg wan.firewall) WAN_FIREWALL=${WAN_FIREWALL:-true}
+    WAN_SSH=$(cfg wan.ssh) WAN_SSH=${WAN_SSH:-false}
+    HOST=$ROUTER_IP AFTER=$ROUTER_IP
     while (($#)); do
         case $1 in
             --host) (($# >= 2)) || die "--host requires a value"; HOST=$2; shift ;;
+            --after) (($# >= 2)) || die "--after requires a value"; AFTER=$2; shift ;;
             --identity) (($# >= 2)) || die "--identity requires a value"; IDENTITY=$2; shift ;;
             --state-dir) (($# >= 2)) || die "--state-dir requires a value"; STATE_DIR=$2; shift ;;
             *) die "Unknown option: $1" ;;
@@ -100,11 +108,11 @@ ask_secret() {
 
 validate_settings() {
     local value start_ip end_host
-    for value in HOST ROUTER_IP NETMASK LAPTOP_IP DNS_PRIMARY DNS_SECONDARY; do
+    for value in HOST AFTER ROUTER_IP NETMASK CLIENT_GATEWAY DNS_PRIMARY DNS_SECONDARY; do
         is_ipv4 "${!value}" || die "$value is not a valid IPv4 address: ${!value}"
     done
     netmask_to_int "$NETMASK" >/dev/null || die "NETMASK is not contiguous: $NETMASK"
-    same_subnet "$ROUTER_IP" "$LAPTOP_IP" "$NETMASK" || die "Router and gateway must be on the same LAN subnet"
+    same_subnet "$ROUTER_IP" "$CLIENT_GATEWAY" "$NETMASK" || die "Router and gateway must be on the same LAN subnet"
     [[ $DHCP_START =~ ^[0-9]+$ && $DHCP_COUNT =~ ^[0-9]+$ && $LEASE_MINUTES =~ ^[0-9]+$ ]] \
         || die "DHCP start/count/lease_minutes must be integers"
     (( DHCP_START >= 2 && DHCP_START <= 254 && DHCP_COUNT >= 1 )) || die "Invalid DHCP range"
@@ -112,7 +120,12 @@ validate_settings() {
     (( end_host <= 254 )) || die "DHCP range ends beyond host 254"
     start_ip=${ROUTER_IP%.*}.$DHCP_START
     same_subnet "$ROUTER_IP" "$start_ip" "$NETMASK" || die "DHCP range is outside the LAN subnet"
-    [[ $ROUTER_IP != "$LAPTOP_IP" ]] || die "Router and gateway addresses must differ"
+    [[ $WAN_FIREWALL =~ ^(true|false)$ && $WAN_SSH =~ ^(true|false)$ ]] || die "wan.firewall and wan.ssh must be true or false"
+    case $WAN_PROTO in
+        disabled) [[ $ROUTER_IP != "$CLIENT_GATEWAY" ]] || die "Router and gateway addresses must differ (wan.proto dhcp makes the router the gateway)" ;;
+        dhcp) [[ $ROUTER_IP == "$CLIENT_GATEWAY" ]] || die "With wan.proto dhcp the router is the gateway: lan.gateway must be lan.address, not $CLIENT_GATEWAY" ;;
+        *) die "wan.proto must be disabled or dhcp, not '$WAN_PROTO'" ;;
+    esac
     # The post-reboot wait is two minutes; the revert must not fire before it can be confirmed.
     [[ $REVERT_SECONDS =~ ^[0-9]+$ ]] && ((REVERT_SECONDS >= 240)) || die "revert_seconds must be at least 240"
     [[ -n $ROUTER_NAME && -n $SSID && -n $ADMIN_USER && -n $TIME_ZONE ]] || die "name and time_zone cannot be empty"
@@ -316,22 +329,38 @@ build_apply_script() {
         merged_keys=$PUBLIC_KEY
     fi
     # Explicitly advertise the LAN mask as well as the gateway. With a correct connected route,
-    # clients reach the DD-WRT UI directly while sending only off-subnet traffic to the forwarding
-    # host. Options are tagged br0: DD-WRT's own dhcp-option=br0,3,<router> outranks untagged ones.
-    dns_options="dhcp-option=br0,1,$NETMASK"$'\n'"dhcp-option=br0,3,$LAPTOP_IP"$'\n'"dhcp-option=br0,6,$DNS_PRIMARY,$DNS_SECONDARY"
+    # clients reach the DD-WRT UI directly while sending only off-subnet traffic to the
+    # gateway. Options are tagged br0: DD-WRT's own dhcp-option=br0,3,<router> outranks untagged ones.
+    dns_options="dhcp-option=br0,1,$NETMASK"$'\n'"dhcp-option=br0,3,$CLIENT_GATEWAY"$'\n'"dhcp-option=br0,6,$DNS_PRIMARY,$DNS_SECONDARY"
     for lease in $STATIC_LEASES; do
         static_leases+="$lease=$LEASE_MINUTES "
         ((static_count += 1))
     done
 
-    script+=$(nvset_line wan_proto disabled)$'\n'
-    script+=$(nvset_line wk_mode router)$'\n'
+    script+=$(nvset_line wan_proto "$WAN_PROTO")$'\n'
+    if [[ $WAN_PROTO == dhcp ]]; then
+        # At boot DD-WRT takes the WAN port out of br0 by itself whenever wan_proto is not disabled (its
+        # start_lan sets wan_ifname and skips that port); a leftover vlan2_bridged=1 is not read then.
+        # NAT, and the ssh forward from the WAN side, need wk_mode gateway.
+        script+=$(nvset_line wk_mode gateway)$'\n'
+        script+=$(nvset_line wan_ipaddr 0.0.0.0)$'\n'
+        script+=$(nvset_line wan_gateway 0.0.0.0)$'\n'
+        script+=$(nvset_line filter "$([[ $WAN_FIREWALL == true ]] && echo on || echo off)")$'\n'
+        script+=$(nvset_line block_wan "$([[ $WAN_FIREWALL == true ]] && echo 1 || echo 0)")$'\n'
+        script+=$(nvset_line remote_mgt_ssh "$([[ $WAN_SSH == true ]] && echo 1 || echo 0)")$'\n'
+        script+=$(nvset_line sshd_forwarding "$([[ $WAN_SSH == true ]] && echo 1 || echo 0)")$'\n'
+        script+=$(nvset_line lan_gateway 0.0.0.0)$'\n'
+    else
+        script+=$(nvset_line wk_mode router)$'\n'
+        script+=$(nvset_line spi_firewall 0)$'\n'
+        script+=$(nvset_line remote_mgt_ssh 0)$'\n'
+        script+=$(nvset_line lan_gateway "$CLIENT_GATEWAY")$'\n'
+    fi
     # On DD-WRT lan_proto=dhcp is "DHCP Type: DHCP Server"; static drops dhcp-range
     # and dhcp-host from dnsmasq.conf. The router's own address is lan_ipaddr.
     script+=$(nvset_line lan_proto dhcp)$'\n'
     script+=$(nvset_line lan_ipaddr "$ROUTER_IP")$'\n'
     script+=$(nvset_line lan_netmask "$NETMASK")$'\n'
-    script+=$(nvset_line lan_gateway "$LAPTOP_IP")$'\n'
     script+=$(nvset_line router_name "$ROUTER_NAME")$'\n'
     script+=$(nvset_line wan_hostname "$ROUTER_NAME")$'\n'
     script+=$(nvset_line dhcp_start "$DHCP_START")$'\n'
@@ -349,9 +378,7 @@ build_apply_script() {
     script+=$(nvset_line sv_localdns "$DNS_PRIMARY")$'\n'
     script+=$(nvset_line dnsmasq_options "$dns_options")$'\n'
     script+=$(nvset_line ipv6_enable 0)$'\n'
-    script+=$(nvset_line spi_firewall 0)$'\n'
     script+=$(nvset_line remote_management 0)$'\n'
-    script+=$(nvset_line remote_mgt_ssh 0)$'\n'
     script+=$(nvset_line remote_mgt_telnet 0)$'\n'
     script+=$(nvset_line telnetd_enable 0)$'\n'
     script+=$(nvset_line upnp_enable 0)$'\n'
@@ -414,6 +441,12 @@ confirm_router() {
     info "Verified; auto-revert cancelled."
 }
 
+wan_summary() {
+    [[ $WAN_PROTO == dhcp ]] || { printf 'disabled'; return; }
+    printf 'WAN port is a DHCP client, NAT on; firewall %s, ssh from the WAN side %s' \
+        "$([[ $WAN_FIREWALL == true ]] && echo on || echo off)" "$([[ $WAN_SSH == true ]] && echo on || echo off)"
+}
+
 show_preview() {
     cat <<EOF
 
@@ -421,12 +454,13 @@ Configuration preview
 ---------------------
 Target/current host : $HOST
 Router LAN address  : $ROUTER_IP / $NETMASK
-Client gateway      : $LAPTOP_IP (the forwarding host)
+Client gateway      : $CLIENT_GATEWAY ($([[ $WAN_PROTO == dhcp ]] && printf 'this router' || printf 'the forwarding host'))
 Client LAN route    : ${ROUTER_IP%.*}.0 / $NETMASK (router UI remains directly reachable)
 Client DNS          : $DNS_PRIMARY, $DNS_SECONDARY
 DHCP pool           : ${ROUTER_IP%.*}.$DHCP_START - ${ROUTER_IP%.*}.$((DHCP_START + DHCP_COUNT - 1))
 Reservations        : ${STATIC_LEASES:-none}
-WAN / router NAT    : disabled
+WAN / router NAT    : $(wan_summary)
+After the reboot    : checked at $AFTER
 DHCP server         : enabled (static router LAN address)
 Router name / SSID  : $ROUTER_NAME / $SSID
 Time zone           : $TIME_ZONE
@@ -435,9 +469,9 @@ NVRAM backup        : $([[ $BACKUP_ENCODING == none ]] && printf 'unavailable on
 Wi-Fi security      : WPA2-Personal / AES
 Web-admin user      : $ADMIN_USER
 SSH login           : $SSH_USER, generated key retained, password login enabled
-Services            : DHCP/DNSMasq/NTP/SSH on; WAN admin/Telnet/UPnP/WPS/IPv6 off
+Services            : DHCP/DNSMasq/NTP/SSH on; WAN web admin/Telnet/UPnP/WPS/IPv6 off
 Auto-revert         : ${REVERT_SECONDS}s after boot unless verified
-Physical topology   : gateway host and clients connect through normal LAN ports
+Physical topology   : $([[ $WAN_PROTO == dhcp ]] && printf 'uplink in the WAN port, clients in the LAN ports' || printf 'gateway host and clients connect through normal LAN ports')
 EOF
     # An if, not &&: a false test as the last command would end the caller under set -e.
     if [[ $ADMIN_PASSWORD == "$WIFI_PASSWORD" ]]; then printf 'Shared passwords      : yes (values hidden)\n'; fi
@@ -447,7 +481,7 @@ EOF
 # two-minute limit keeps confirmation well inside the auto-revert.
 wait_for_router() {
     local old_boot=$1 old_host=$HOST boot deadline=$((SECONDS + 120))
-    HOST=$ROUTER_IP
+    HOST=$AFTER
     AUTH_MODE=key
     ssh_base_options
     info "Waiting for DD-WRT to reboot at $HOST..."
@@ -460,40 +494,53 @@ wait_for_router() {
         sleep 4
     done
     HOST=$old_host
-    die "Router did not reboot and return within two minutes; it restores its previous settings ${REVERT_SECONDS}s after boot. Check $ROUTER_IP manually."
+    die "Router did not reboot and return within two minutes; it restores its previous settings ${REVERT_SECONDS}s after boot. Check $AFTER manually."
 }
 
 verify_router() {
-    local result lease mac ip
-    result=$(router_ssh "printf 'lan='; nvram get lan_ipaddr; printf 'gateway='; nvram get lan_gateway; printf 'wan='; nvram get wan_proto; printf 'lan_proto='; nvram get lan_proto; printf 'dhcp='; nvram get dhcpd_enable; printf 'dnsmasq='; nvram get dnsmasq_enable; printf 'dnsmasq_process='; pidof dnsmasq >/dev/null 2>&1 && echo yes || echo no; printf 'route='; ip route 2>/dev/null | sed -n '/^default /{p;q}'; cat /tmp/dnsmasq.conf 2>/dev/null; for f in \$(sed -n 's/^dhcp-hostsfile=//p' /tmp/dnsmasq.conf 2>/dev/null); do cat \"\$f\"; done" </dev/null) \
+    local result lease mac ip wan_if gateway=$CLIENT_GATEWAY
+    [[ $WAN_PROTO != dhcp ]] || gateway=0.0.0.0
+    result=$(router_ssh "printf 'lan='; nvram get lan_ipaddr; printf 'gateway='; nvram get lan_gateway; printf 'wan='; nvram get wan_proto; printf 'mode='; nvram get wk_mode; printf 'filter='; nvram get filter; printf 'wan_ssh='; nvram get remote_mgt_ssh; printf 'wan_if='; nvram get wan_ifname; ls /sys/class/net/br0/brif 2>/dev/null | sed 's/^/bridged=/'; printf 'lan_proto='; nvram get lan_proto; printf 'dhcp='; nvram get dhcpd_enable; printf 'dnsmasq='; nvram get dnsmasq_enable; printf 'dnsmasq_process='; pidof dnsmasq >/dev/null 2>&1 && echo yes || echo no; printf 'route='; ip route 2>/dev/null | sed -n '/^default /{p;q}'; echo; cat /tmp/dnsmasq.conf 2>/dev/null; for f in \$(sed -n 's/^dhcp-hostsfile=//p' /tmp/dnsmasq.conf 2>/dev/null); do cat \"\$f\"; done" </dev/null) \
         || die "Router verification failed"
     grep -qx "lan=$ROUTER_IP" <<<"$result" || die "Router LAN address verification failed"
-    grep -qx "gateway=$LAPTOP_IP" <<<"$result" || die "Router gateway verification failed"
-    grep -qx 'wan=disabled' <<<"$result" || die "WAN-disable verification failed"
+    grep -qx "gateway=$gateway" <<<"$result" || die "Router gateway verification failed"
+    if [[ $WAN_PROTO == dhcp ]]; then
+        grep -qx 'wan=dhcp' <<<"$result" || die "WAN verification failed: the WAN port is not a DHCP client"
+        grep -qx 'mode=gateway' <<<"$result" || die "Router mode verification failed: without wk_mode gateway the LAN gets no NAT"
+        grep -qx "filter=$([[ $WAN_FIREWALL == true ]] && echo on || echo off)" <<<"$result" || die "Firewall verification failed"
+        grep -qx "wan_ssh=$([[ $WAN_SSH == true ]] && echo 1 || echo 0)" <<<"$result" || die "WAN-side ssh verification failed"
+        wan_if=$(sed -n 's/^wan_if=//p' <<<"$result")
+        [[ -n $wan_if ]] || die "The router names no WAN interface; its WAN port is still part of the LAN"
+        ! grep -qx "bridged=$wan_if" <<<"$result" \
+            || die "The WAN port ($wan_if) is still bridged into the LAN: this router would answer DHCP on the uplink's network"
+        grep -qE "^route=default .*dev $wan_if( |\$)" <<<"$result" \
+            || warn "No default route on the WAN port ($wan_if): nothing is plugged into it, or it got no lease."
+    else
+        grep -qx 'wan=disabled' <<<"$result" || die "WAN-disable verification failed"
+        grep -q "^route=.*via $CLIENT_GATEWAY" <<<"$result" \
+            || warn "DD-WRT saved LAN gateway $CLIENT_GATEWAY but did not expose a matching default route yet."
+    fi
     grep -qx 'lan_proto=dhcp' <<<"$result" || die "Router DHCP server type is not set"
     grep -qx 'dhcp=1' <<<"$result" || die "DHCP-server enable verification failed"
     grep -qx 'dnsmasq=1' <<<"$result" || die "DNSMasq enable verification failed"
     grep -qx 'dnsmasq_process=yes' <<<"$result" || die "DHCP was enabled in NVRAM, but DNSMasq did not start after reboot"
     grep -q '^dhcp-range=' <<<"$result" || die "dnsmasq.conf serves no DHCP range"
-    if ! grep -q "^route=.*via $LAPTOP_IP" <<<"$result"; then
-        warn "DD-WRT saved LAN gateway $LAPTOP_IP but did not expose a matching default route yet."
-    fi
     # NVRAM is not what dnsmasq serves: check the generated config as well.
-    grep -qx "dhcp-option=br0,3,$LAPTOP_IP" <<<"$result" \
+    grep -qx "dhcp-option=br0,3,$CLIENT_GATEWAY" <<<"$result" \
         || warn "dnsmasq.conf lacks the tagged gateway option; fall back to dhcp-option=tag:boat,3 with set:boat on the reservations."
     for lease in $STATIC_LEASES; do
         IFS== read -r mac _ ip <<<"$lease"
         # Some builds write reservations to a dhcp-hostsfile instead of dhcp-host lines.
         grep -qiE "^(dhcp-host=)?[^=]*$mac.*$ip" <<<"$result" || die "dnsmasq serves no reservation for $lease"
     done
-    info "Core NVRAM settings verified. On one client, check 'nmcli -f DHCP4 device show' reports routers = $LAPTOP_IP."
+    info "Core NVRAM settings verified. On one client, check 'nmcli -f DHCP4 device show' reports routers = $CLIENT_GATEWAY."
 }
 
 driver_status() {
     router_settings "$@"
     connect
     probe_router
-    router_ssh 'for k in lan_ipaddr lan_netmask lan_gateway wan_proto lan_proto dhcp_start dhcp_num static_leasenum router_name wl_ssid time_zone; do printf "%s=" "$k"; nvram get "$k"; done; printf "uptime="; cut -d" " -f1 /proc/uptime' </dev/null
+    router_ssh 'for k in lan_ipaddr lan_netmask lan_gateway wan_proto wan_ifname wan_ipaddr wk_mode filter remote_mgt_ssh lan_proto dhcp_start dhcp_num static_leasenum router_name wl_ssid time_zone; do printf "%s=" "$k"; nvram get "$k"; done; printf "uptime="; cut -d" " -f1 /proc/uptime' </dev/null
 }
 
 driver_plan() {
@@ -626,6 +673,7 @@ driver_rollback() {
     info "Restore committed. Rebooting DD-WRT; it returns to the pre-restore values ${REVERT_SECONDS}s"
     info "after boot unless it answers at $restore_ip."
     router_ssh 'reboot' </dev/null >/dev/null 2>&1 || true
+    [[ $AFTER != "$ROUTER_IP" ]] || AFTER=$restore_ip       # unless --after named another way in
     ROUTER_IP=$restore_ip
     wait_for_router "$boot"
     [[ $(router_ssh 'nvram get lan_ipaddr' </dev/null) == "$restore_ip" ]] \

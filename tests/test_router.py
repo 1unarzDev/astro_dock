@@ -2,6 +2,7 @@
 import base64
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,12 +12,14 @@ PROFILES = ROOT / 'tests/data/profiles'                 # the fixture fleet, ves
 ENV = dict(line.split('=', 1) for line in (PROFILES / 'a/network.env').read_text().splitlines()
            if line[:1].isalpha())
 
-# Drops ssh options, logs the command and runs it with the fake nvram first on PATH.
+# Drops ssh options, logs the command and runs it with the fake nvram first on PATH; the router files the
+# driver reads (dnsmasq.conf, the bridge's ports) come from $FAKE, never from this computer.
 FAKE_SSH = r'''#!/usr/bin/env bash
 while [[ $1 == -* ]]; do [[ $1 == -[poi] ]] && shift; shift; done
 shift
 printf '%s\n' "$*" >>"$FAKE/ssh.log"
-PATH="$FAKE/router:$PATH" exec sh -c "$*"
+cmd=${*//\/tmp\/dnsmasq.conf/$FAKE/dnsmasq.conf}
+PATH="$FAKE/router:$PATH" exec sh -c "${cmd//\/sys\/class\/net/$FAKE/net}"
 '''
 FAKE_NVRAM = r'''#!/bin/sh
 case $1 in
@@ -27,7 +30,9 @@ esac
 '''
 
 
-class Router(unittest.TestCase):
+class FakeRouter(unittest.TestCase):
+    profiles = PROFILES
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -47,17 +52,28 @@ class Router(unittest.TestCase):
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
         (state / 'known_hosts').write_text('%s %s' % (ENV['ROUTER_IP'], (self.tmp / 'hostkey.pub').read_text()))
 
-    def hw(self, verb, stdin=''):
+    def hw(self, verb, *args, stdin=''):
         env = {**os.environ, 'PATH': '%s:%s' % (self.tmp / 'bin', os.environ['PATH']), 'FAKE': str(self.tmp),
-               'ASTRO_PROFILES': str(PROFILES), 'ASTRO_VESSEL': 'a', 'ASTRO_SECRETS': '/nonexistent', 'ROUTER_ADMIN_PASSWORD': 'adminpass',
+               'ASTRO_PROFILES': str(self.profiles), 'ASTRO_VESSEL': 'a', 'ASTRO_SECRETS': '/nonexistent', 'ROUTER_ADMIN_PASSWORD': 'adminpass',
                'BOAT_WIFI_PASSWORD': 'wifipass1', 'ROUTER_PASSWORD': ''}
-        return subprocess.run(['bash', str(ROOT / 'hw.sh'), 'router', verb, '--state-dir', str(self.tmp / 'state')],
+        return subprocess.run(['bash', str(ROOT / 'hw.sh'), 'router', verb, '--state-dir', str(self.tmp / 'state'), *args],
                               input=stdin, env=env, capture_output=True, text=True, timeout=60)
 
     def writes(self):
         path = self.tmp / 'writes'
         return path.read_text() if path.exists() else ''
 
+    def use_profile(self, *lines):
+        """The fixture fleet with its router.yaml's lan: line (and any extra top-level lines) replaced."""
+        self.profiles = self.tmp / 'profiles'
+        shutil.copytree(PROFILES, self.profiles, dirs_exist_ok=True)
+        file = self.profiles / 'fleet/router.yaml'
+        kept = [line for line in (PROFILES / 'fleet/router.yaml').read_text().splitlines()
+                if not line.startswith('lan:')]
+        file.write_text('\n'.join([*kept, *lines]) + '\n')
+
+
+class Router(FakeRouter):
     def test_status_plan_and_verify_change_nothing(self):
         run = self.hw('status')
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -125,6 +141,93 @@ class Router(unittest.TestCase):
                 self.assertNotIn('restored', run.stdout + run.stderr)
                 self.assertFalse((self.tmp / 'ssh.log').exists())
                 self.assertEqual(self.writes(), '')
+
+    def test_a_gateway_that_is_the_router_itself_needs_wan_dhcp(self):
+        self.use_profile('lan: {address: $ROUTER_IP, netmask: $NETMASK, gateway: $ROUTER_IP}')
+        run = self.hw('plan')
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('Router and gateway addresses must differ', run.stderr)
+
+
+class RouterIsTheGateway(FakeRouter):
+    """wan.proto dhcp: the router's own WAN port is the LAN's way out."""
+    LAN = 'lan: {address: $ROUTER_IP, netmask: $NETMASK, gateway: $ROUTER_IP}'
+    WAN = 'wan: {proto: dhcp, firewall: false, ssh: true}'
+
+    def setUp(self):
+        super().setUp()
+        self.use_profile(self.LAN, self.WAN)
+        self.good()
+
+    def good(self):
+        """A router that took this mode."""
+        for key, value in {'lan_gateway': '0.0.0.0', 'wan_proto': 'dhcp', 'wk_mode': 'gateway', 'filter': 'off',
+                           'remote_mgt_ssh': '1', 'wan_ifname': 'vlan2', 'lan_proto': 'dhcp', 'dhcpd_enable': '1',
+                           'dnsmasq_enable': '1'}.items():
+            (self.tmp / 'nv' / key).write_text(value + '\n')
+        (self.tmp / 'nv/lan_ipaddr').write_text(ENV['ROUTER_IP'] + '\n')
+        shutil.rmtree(self.tmp / 'net', ignore_errors=True)
+        for port in ('vlan1', 'wlan0'):
+            (self.tmp / 'net/br0/brif' / port).mkdir(parents=True)
+        for name, text in (('pidof', 'exit 0'), ('ip', 'echo default via 172.16.9.1 dev vlan2')):
+            (self.tmp / 'router' / name).write_text('#!/bin/sh\n%s\n' % text)
+            (self.tmp / 'router' / name).chmod(0o755)
+        leases = [lease.split('=') for lease in ENV['STATIC_LEASES'].strip('"').split()]
+        (self.tmp / 'dnsmasq.conf').write_text(''.join(
+            ['dhcp-range=br0,10.0.1.100,10.0.1.149,255.255.255.0,1440m\n',
+             'dhcp-option=br0,3,%s\n' % ENV['ROUTER_IP'],
+             *('dhcp-host=%s,%s,%s,1440m\n' % tuple(lease) for lease in leases)]))
+
+    def test_plan_and_verify_change_nothing(self):
+        run = self.hw('plan', '--after', '172.16.9.7')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('Client gateway      : %s (this router)' % ENV['ROUTER_IP'], run.stdout)
+        self.assertIn('WAN port is a DHCP client, NAT on; firewall off, ssh from the WAN side on', run.stdout)
+        self.assertIn('After the reboot    : checked at 172.16.9.7', run.stdout)
+        run = self.hw('verify')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn('WARN', run.stderr)
+        self.assertEqual(self.writes(), '')
+
+    def test_verify_refuses_every_setting_that_would_break_this_mode(self):
+        cases = {'wan_proto': ('disabled', 'not a DHCP client'), 'wk_mode': ('router', 'no NAT'),
+                 'filter': ('on', 'Firewall'), 'remote_mgt_ssh': ('0', 'WAN-side ssh'),
+                 'lan_gateway': (ENV['GATEWAY_IP'], 'gateway'), 'wan_ifname': ('', 'no WAN interface')}
+        for key, (value, message) in cases.items():
+            with self.subTest(key=key):
+                self.good()
+                (self.tmp / 'nv' / key).write_text(value + '\n')
+                run = self.hw('verify')
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(message, run.stderr)
+
+    def test_verify_refuses_a_wan_port_still_bridged_into_the_lan(self):
+        (self.tmp / 'net/br0/brif/vlan2').mkdir()
+        run = self.hw('verify')
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('vlan2) is still bridged into the LAN', run.stderr)
+
+    def test_verify_passes_with_a_warning_when_nothing_is_plugged_into_the_wan_port(self):
+        (self.tmp / 'router/ip').write_text('#!/bin/sh\n')
+        run = self.hw('verify')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('No default route on the WAN port (vlan2)', run.stderr)
+
+    def test_the_two_modes_never_verify_each_other(self):
+        self.profiles = PROFILES
+        run = self.hw('verify')
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_a_forwarding_host_or_an_unknown_mode_is_refused(self):
+        host = 'lan: {address: $ROUTER_IP, netmask: $NETMASK, gateway: $GATEWAY_IP}'
+        for lines, message in (((host, self.WAN), 'lan.gateway must be lan.address'),
+                               ((self.LAN, 'wan: {proto: pppoe}'), 'must be disabled or dhcp'),
+                               ((self.LAN, 'wan: {proto: dhcp, firewall: maybe}'), 'true or false')):
+            with self.subTest(message=message):
+                self.use_profile(*lines)
+                run = self.hw('plan')
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(message, run.stderr)
 
 
 if __name__ == '__main__':

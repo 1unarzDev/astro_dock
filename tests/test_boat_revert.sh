@@ -86,6 +86,41 @@ echo boot-C >"$tmp/boot_id"
 [[ $(nv rc_startup) == owner-script && $(nv astro_prev_rc_startup) == "<unset>" ]] || fail "confirm state"
 echo "router revert ok"
 
+# Without a wan: key the router stays a flat LAN behind the forwarding host.
+[[ $(nv wan_proto) == disabled && $(nv wk_mode) == router && $(nv remote_mgt_ssh) == 0 ]] || fail "flat LAN mode"
+[[ $(nv lan_gateway) == "$(cfg lan.gateway)" && $(nv lan_gateway) != "$ROUTER_IP" ]] || fail "flat LAN gateway"
+[[ $(nv filter) == "<unset>" ]] || fail "flat LAN mode touched the firewall key"
+
+# wan.proto dhcp: the router is the gateway, reached after the reboot at --after; the revert returns every
+# key to the flat LAN, including those only this mode sets.
+(
+    HW_WAN_PROTO=dhcp HW_WAN_FIREWALL=false HW_WAN_SSH=true HW_LAN_GATEWAY=$ROUTER_IP
+    router_settings --state-dir "$tmp/state" --after 172.16.9.7
+    trap - EXIT
+    ADMIN_PASSWORD=secretpw WIFI_PASSWORD=wifipass1
+    validate_settings || fail "wan settings"
+    fresh wan
+    printf disabled >"$NV/wan_proto"; printf router >"$NV/wk_mode"; printf 1 >"$NV/vlan2_bridged"
+    before=$(cd "$NV" && grep -r . . | sort)
+    RADIOS=(wl0) PUBLIC_KEY="ssh-ed25519 AAAA"
+    apply || fail "wan apply"
+    for want in wan_proto=dhcp wk_mode=gateway filter=off block_wan=0 remote_mgt_ssh=1 sshd_forwarding=1 \
+        lan_gateway=0.0.0.0 remote_management=0 "lan_ipaddr=$ROUTER_IP"; do
+        [[ $(nv "${want%%=*}") == "${want#*=}" ]] || fail "wan apply: $want, not $(nv "${want%%=*}")"
+    done
+    grep -qx "dhcp-option=br0,3,$ROUTER_IP" "$NV/dnsmasq_options" || fail "wan clients' gateway"
+    boot boot-W
+    [[ $(cd "$NV" && grep -r . . | sort) == "$before" ]] || fail "wan revert: $(diff <(echo "$before") <(cd "$NV" && grep -r . . | sort))"
+    # The new boot is looked for at --after, not at the LAN address.
+    fresh wan2; apply || fail "wan apply 2"
+    router_ssh() { [[ $HOST == 172.16.9.7 ]] && echo boot-X; }
+    wait_for_router boot-A >/dev/null || fail "wait at --after"
+    [[ $HOST == 172.16.9.7 ]] || fail "host after the reboot"
+    HW_WAN_FIREWALL='' HW_WAN_SSH=''; router_settings; trap - EXIT
+    [[ $WAN_FIREWALL == true && $WAN_SSH == false ]] || fail "wan defaults: firewall on, ssh off"
+) || exit 1
+echo "router as the gateway ok"
+
 # Rollback: a valid backup is restored (differing keys only, never rc_startup) under the same timer.
 trust_host_key() { :; }
 authenticate() { AUTH_MODE=key; ssh_base_options; }
