@@ -47,13 +47,28 @@ RUN mkdir -p /tmp/zed_ws/src && cd /tmp/zed_ws/src && git init -q wrapper && cd 
       --packages-up-to zed_wrapper --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
       -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
     && rm -rf /tmp/zed_ws /tmp/zed-wrapper5.patch
+# Foxy's DDS layer rebuilt so that it can share a domain with Jazzy: without this, programs here die at start on domain
+# 43, and the Jazzy side gets node announcements it can't read. rmw_dds_common 1.0.3 and rmw_fastrtps 1.3.2, as in apt.
+ARG RMW_DDS_COMMON_REF=39d01cf8b174ffbd09e9601893f82390a770525a
+ARG RMW_FASTRTPS_REF=7da03b330655d0cdad08e60c7536e85526b62b12
+COPY foxy-jazzy-node-ids.patch /tmp/node-ids.patch
+RUN fetch() { git init -q "/tmp/rmw_ws/src/$1" && git -C "/tmp/rmw_ws/src/$1" fetch -q --depth 1 \
+        "https://github.com/ros2/$1.git" "$2" && git -C "/tmp/rmw_ws/src/$1" checkout -q FETCH_HEAD; } \
+    && fetch rmw_dds_common "${RMW_DDS_COMMON_REF}" && fetch rmw_fastrtps "${RMW_FASTRTPS_REF}" \
+    && git -C /tmp/rmw_ws/src/rmw_dds_common apply /tmp/node-ids.patch \
+    && source /opt/ros/foxy/setup.bash && cd /tmp/rmw_ws \
+    && MAKEFLAGS=-j3 nice -n 19 colcon build --merge-install --install-base /opt/zed_ros2 --executor sequential \
+      --packages-select rmw_dds_common rmw_fastrtps_shared_cpp rmw_fastrtps_cpp \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    && rm -rf /tmp/rmw_ws /tmp/node-ids.patch
 COPY configure-zed-access.sh /usr/local/sbin/configure-zed-access
 COPY image-user.sh /usr/local/sbin/image-user
 COPY normalize-python-permissions.sh /usr/local/sbin/normalize-python-permissions
 COPY dev.bashrc /etc/astro/dev.bashrc
 # The base image's Python packages are readable by root only, and ros2 reads them all.
 RUN /usr/local/sbin/normalize-python-permissions && /usr/local/sbin/image-user \
-    && sudo -u roboboat bash -c 'source /opt/ros/foxy/setup.bash; source /opt/zed_ros2/setup.bash; ros2 pkg prefix zed_wrapper'
+    && sudo -u roboboat bash -c 'source /opt/ros/foxy/setup.bash; source /opt/zed_ros2/setup.bash; ros2 pkg prefix zed_wrapper; \
+        ldd /opt/zed_ros2/lib/librmw_fastrtps_cpp.so | grep -q /opt/zed_ros2/lib/librmw_dds_common.so'
 USER roboboat
 WORKDIR /home/roboboat
 CMD ["sleep", "infinity"]

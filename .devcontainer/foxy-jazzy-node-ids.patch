@@ -1,0 +1,46 @@
+rmw_dds_common 1.0.3 (Foxy): node announcements that Jazzy can read, and the other way round.
+Every ROS program announces its nodes to the others on its domain with the ids of their topics. Foxy sends and expects
+24 bytes an id, Jazzy 16 (the last 8 of Foxy's are always 0). So a Foxy program on a domain with Jazzy nodes reads
+nonsense lengths and can die at start: std::bad_alloc in the ZED's container, 2026-12-23. This makes it 16.
+
+diff --git a/rmw_dds_common/msg/Gid.msg b/rmw_dds_common/msg/Gid.msg
+index 97d1a4c..0e95550 100644
+--- a/rmw_dds_common/msg/Gid.msg
++++ b/rmw_dds_common/msg/Gid.msg
+@@ -1 +1 @@
+-char[24] data
++char[16] data
+diff --git a/rmw_dds_common/src/gid_utils.cpp b/rmw_dds_common/src/gid_utils.cpp
+index 4e6a516..e960a51 100644
+--- a/rmw_dds_common/src/gid_utils.cpp
++++ b/rmw_dds_common/src/gid_utils.cpp
+@@ -61,7 +61,7 @@ rmw_dds_common::convert_gid_to_msg(
+ {
+   assert(nullptr != gid);
+   assert(nullptr != msg_gid);
+-  std::memcpy(&msg_gid->data, gid->data, RMW_GID_STORAGE_SIZE);
++  std::memcpy(&msg_gid->data, gid->data, msg_gid->data.size());
+ }
+ 
+ void
+@@ -71,5 +71,6 @@ rmw_dds_common::convert_msg_to_gid(
+ {
+   assert(nullptr != msg_gid);
+   assert(nullptr != gid);
+-  std::memcpy(const_cast<uint8_t *>(gid->data), &msg_gid->data, RMW_GID_STORAGE_SIZE);
++  std::memset(gid->data, 0, RMW_GID_STORAGE_SIZE);
++  std::memcpy(gid->data, &msg_gid->data, msg_gid->data.size());
+ }
+diff --git a/rmw_dds_common/src/graph_cache.cpp b/rmw_dds_common/src/graph_cache.cpp
+index 5ef8843..6d4bd73 100644
+--- a/rmw_dds_common/src/graph_cache.cpp
++++ b/rmw_dds_common/src/graph_cache.cpp
+@@ -448,7 +448,7 @@ __find_name_and_namespace_from_entity_gid(
+       gid_seq.begin(),
+       gid_seq.end(),
+       [&](const rmw_dds_common::msg::Gid & gid) -> bool {
+-        return 0u == std::memcmp(gid.data.data(), entity_gid.data, RMW_GID_STORAGE_SIZE);
++        return 0u == std::memcmp(gid.data.data(), entity_gid.data, gid.data.size());
+       }
+     );
+     if (gid_seq.end() != it) {
