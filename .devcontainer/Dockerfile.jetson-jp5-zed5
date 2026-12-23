@@ -3,7 +3,7 @@
 # Built on the Jetson: docker compose -f docker-compose.zed5.yml build
 ARG BASE_IMAGE=stereolabs/zed:5.2.3-devel-l4t-r35.4@sha256:23f8083a79859fa3ec3fd842acefbedb058f54040807e9997ad27358e7b280d3
 FROM ${BASE_IMAGE}
-# v5.2.2, the last wrapper that builds on Foxy (newer ones need rclcpp::TypeAdapter).
+# v5.2.2, the last wrapper for SDK 5.2; later ones refuse Foxy (they need rclcpp::TypeAdapter).
 ARG ZED_WRAPPER_REF=b47c72779add6d58a4dba9c888b9ea529f6ae448
 # 5.7.0, as in the Jazzy image that reads the messages (lunarzdev/astro:core 8ea21a39).
 ARG ZED_MSGS_REF=a748f01d9d6cebba9eb772368da0ed35da61740e
@@ -37,7 +37,7 @@ RUN fetch() { git init -q "/tmp/zed_ws/src/$1" && git -C "/tmp/zed_ws/src/$1" fe
     && MAKEFLAGS=-j3 nice -n 19 colcon build --merge-install --install-base /opt/zed_ros2 --executor sequential \
       --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
     && rm -rf /tmp/zed_ws
-# Two changes to the wrapper, explained in the patch: v5.2.2 alone sends no detections from our model.
+# What the patch changes is written in it: v5.2.2 alone neither compiles on Foxy nor sends detections from our model.
 COPY zed-wrapper5.patch /tmp/zed-wrapper5.patch
 RUN mkdir -p /tmp/zed_ws/src && cd /tmp/zed_ws/src && git init -q wrapper && cd wrapper \
     && git fetch -q --depth 1 https://github.com/stereolabs/zed-ros2-wrapper.git "${ZED_WRAPPER_REF}" \

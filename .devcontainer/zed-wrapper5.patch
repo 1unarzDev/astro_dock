@@ -1,8 +1,50 @@
-zed-ros2-wrapper v5.2.2 for SDK 5.2.3 on Foxy (GCC 9), two changes:
-1. zed_components/src/zed_camera: upstream's commit 63059a9, "Fix Custom Object Detection pipeline
-   (CUSTOM_YOLOLIKE_BOX_OBJECTS)". Without it v5.2.2 never publishes a custom model's objects on SDK 5.2.3.
-2. sl_tools.cpp: includes <filesystem>, which newer ROS versions' headers bring in and Foxy's don't.
+zed-ros2-wrapper v5.2.2 for ZED SDK 5.2.3 on ROS 2 Foxy.
+1. Our own buoy model: upstream's commit 63059a9, "Fix Custom Object Detection pipeline
+   (CUSTOM_YOLOLIKE_BOX_OBJECTS)". Without it v5.2.2 never publishes a custom model's objects on SDK 5.2.3
+   (their finding, not tried here without it).
+2. Foxy: its README still lists it, but v5.2.2 doesn't compile there. rclcpp calls Foxy lacks are written the older
+   way (topic name expansion, two QoS settings, <filesystem>); the component for single-lens cameras
+   (ZedCameraOne) is left out; the camera is closed by the node's destructor, for want of a pre-shutdown callback.
 
+diff --git a/zed_components/CMakeLists.txt b/zed_components/CMakeLists.txt
+index df6b8fa..b55e95f 100644
+--- a/zed_components/CMakeLists.txt
++++ b/zed_components/CMakeLists.txt
+@@ -280,7 +280,10 @@ ament_target_dependencies(zed_camera_component
+ rclcpp_components_register_nodes(zed_camera_component "stereolabs::ZedCamera")
+ set(node_plugins "${node_plugins}stereolabs::ZedCamera;$<TARGET_FILE:zed_camera_component>\n")
+ 
+-# ZED Camera One Component
++# ZED Camera One Component (not on Foxy, which it does not compile on)
++set(ZED_COMPONENTS zed_camera_component)
++if(NOT "${FOUND_ROS2_DISTRO}" STREQUAL "foxy")
++list(APPEND ZED_COMPONENTS zed_camera_one_component)
+ add_library(zed_camera_one_component SHARED
+     ${SL_TOOLS_INC}
+     ${SL_TOOLS_SRC}
+@@ -306,9 +309,10 @@ ament_target_dependencies(zed_camera_one_component
+ 
+ rclcpp_components_register_nodes(zed_camera_one_component "stereolabs::ZedCameraOne")
+ set(node_plugins "${node_plugins}stereolabs::ZedCameraOne;$<TARGET_FILE:zed_camera_one_component>\n")
++endif()
+ 
+ # Install components
+-install(TARGETS zed_camera_component zed_camera_one_component
++install(TARGETS ${ZED_COMPONENTS}
+   ARCHIVE DESTINATION lib
+   LIBRARY DESTINATION lib
+   RUNTIME DESTINATION lib/${PROJECT_NAME}
+@@ -324,9 +328,6 @@ install(DIRECTORY
+ )
+ 
+ ament_export_include_directories(include)
+-ament_export_libraries(
+-    zed_camera_component
+-    zed_camera_one_component
+-)
++ament_export_libraries(${ZED_COMPONENTS})
+ ament_export_dependencies(${DEPENDENCIES})
+ ament_package()
 diff --git a/zed_components/src/tools/src/sl_tools.cpp b/zed_components/src/tools/src/sl_tools.cpp
 index c287438..d17cc24 100644
 --- a/zed_components/src/tools/src/sl_tools.cpp
@@ -15,6 +57,45 @@ index c287438..d17cc24 100644
  #include <sstream>
  #include <vector>
  
+diff --git a/zed_components/src/zed_camera/src/zed_camera_component_main.cpp b/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
+index 05def07..b046087 100644
+--- a/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
++++ b/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
+@@ -217,6 +217,7 @@ void ZedCamera::initNode()
+   // This is used to stop the camera when the node is destroyed
+   // and to stop the timers
+ 
++#ifndef FOUND_FOXY   // Foxy has no such callback: there the destructor closes the camera
+   // Close camera callback before shutdown
+   using rclcpp::contexts::get_global_default_context;
+   get_global_default_context()->add_pre_shutdown_callback(
+@@ -225,6 +226,7 @@ void ZedCamera::initNode()
+       deInitNode();
+       DEBUG_COMM("ZED Component is shutting down - done");
+     });
++#endif
+ 
+   // Dynamic parameters callback
+   mParamChangeCallbackHandle = add_on_set_parameters_callback(
+@@ -2307,8 +2309,7 @@ void ZedCamera::initPublishers()
+         " * Advertised on topic: " << mPubSvoStatus->get_topic_name());
+     }
+     if (mUseSvoTimestamp && mPublishSvoClock) {
+-      auto clock_qos = rclcpp::ClockQoS();
+-      clock_qos.reliability(rclcpp::ReliabilityPolicy::Reliable); // REQUIRED
++      auto clock_qos = rclcpp::QoS(1).reliable(); // REQUIRED
+       mPubClock =
+         create_publisher<rosgraph_msgs::msg::Clock>("/clock", clock_qos, mPubOpt);
+       RCLCPP_INFO_STREAM(
+@@ -2546,7 +2547,7 @@ void ZedCamera::initPublishers()
+       auto qos = mQos;
+       if (!mUsingIPC) {
+         // Use TRANSIENT_LOCAL durability if not using intra-process comms
+-        qos = qos.durability(rclcpp::DurabilityPolicy::TransientLocal);
++        qos = qos.transient_local();
+       }
+       mPubCamImuTransf = create_publisher<geometry_msgs::msg::TransformStamped>(
+         cam_imu_tr_topic, qos, mPubOpt);
 diff --git a/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp b/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp
 index 46b6e6b..892dfd7 100644
 --- a/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp
@@ -57,9 +138,40 @@ index 46b6e6b..892dfd7 100644
    if (objDetRes != sl::ERROR_CODE::SUCCESS) {
      RCLCPP_WARN_STREAM(
 diff --git a/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp b/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
-index 49e7401..273df09 100644
+index 49e7401..e10c0e1 100644
 --- a/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
 +++ b/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
+@@ -44,7 +44,7 @@ void ZedCamera::initVideoDepthPublishers()
+     [&](const std::string & sensor, const std::string & color_mode, const std::string & rect_raw,
+       const std::string & type) {
+       std::string topic = mTopicRoot + sensor + color_mode + rect_raw + type;
+-      return get_node_topics_interface()->resolve_topic_name(topic);
++      return rclcpp::expand_topic_or_service_name(topic, get_name(), get_namespace());
+     };
+ 
+   // Image topics
+@@ -72,15 +72,15 @@ void ZedCamera::initVideoDepthPublishers()
+   if (mOpenniDepthMode) {
+     RCLCPP_INFO(get_logger(), "OpenNI depth mode activated -> Units: mm, Encoding: MONO16");
+   }
+-  mDisparityTopic = get_node_topics_interface()->resolve_topic_name(mDisparityTopic);
+-  mDepthTopic = get_node_topics_interface()->resolve_topic_name(mDepthTopic);
+-  mDepthInfoTopic = get_node_topics_interface()->resolve_topic_name(mDepthInfoTopic);
+-  mConfMapTopic = get_node_topics_interface()->resolve_topic_name(mConfMapTopic);
+-  mPointcloudTopic = get_node_topics_interface()->resolve_topic_name(mPointcloudTopic);
++  mDisparityTopic = rclcpp::expand_topic_or_service_name(mDisparityTopic, get_name(), get_namespace());
++  mDepthTopic = rclcpp::expand_topic_or_service_name(mDepthTopic, get_name(), get_namespace());
++  mDepthInfoTopic = rclcpp::expand_topic_or_service_name(mDepthInfoTopic, get_name(), get_namespace());
++  mConfMapTopic = rclcpp::expand_topic_or_service_name(mConfMapTopic, get_name(), get_namespace());
++  mPointcloudTopic = rclcpp::expand_topic_or_service_name(mPointcloudTopic, get_name(), get_namespace());
+ 
+   // ROI mask topic
+   mRoiMaskTopic = mTopicRoot + "roi_mask/image";
+-  mRoiMaskTopic = get_node_topics_interface()->resolve_topic_name(mRoiMaskTopic);
++  mRoiMaskTopic = rclcpp::expand_topic_or_service_name(mRoiMaskTopic, get_name(), get_namespace());
+ 
+   // ----> Camera publishers
+   auto qos = mQos.get_rmw_qos_profile();
 @@ -945,7 +945,12 @@ bool ZedCamera::isDepthRequired()
      (mPosTrkMode != sl::POSITIONAL_TRACKING_MODE::GEN_3);
  #endif
