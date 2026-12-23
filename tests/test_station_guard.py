@@ -8,6 +8,8 @@ hostnames, MACs, addresses and commands (nmcli, ip, arping, sudo); this machine'
 hw.sh station take and release: tests/test_field.py Station."""
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -177,6 +179,28 @@ class SetupStages(Base):
                      '+ipv4.addresses 10.0.1.2/24 ', 'arping -D -c 2 -w 3 -I "$dev" 10.0.1.2'):
             self.assertIn(line, hook)
         self.assertIn('sudo /etc/NetworkManager/dispatcher.d/90-astro-gateway eth9 up', calls)
+
+
+    def test_the_gateway_address_may_be_on_the_link_network(self):
+        """The hook claims it on the link network's interface; sharing the internet stays about the boat LAN."""
+        tree = self.tmp / 'profiles'
+        shutil.copytree(PROFILES, tree, symlinks=True)
+        env = next(tree.glob('**/a/network.env'))
+        text = re.sub('(?m)^GATEWAY_IP=.*', 'GATEWAY_IP=10.0.9.2', env.read_text())
+        env.write_text(text + '\nLINK_SUBNET=10.0.9.0/24\n')
+        run, _ = self.setup('gateway', ASTRO_PROFILES=str(tree))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        hook = (self.tmp / 'installed/90-astro-gateway').read_text()
+        self.assertIn('to 10.0.9.0/24 ', hook)
+        self.assertIn('+ipv4.addresses 10.0.9.2/24 ', hook)
+        unit = (self.tmp / 'installed/astro-gateway.service').read_text()
+        self.assertIn('-s 10.0.1.0/24 ! -o docker0', unit)
+        self.assertNotIn('10.0.9', unit)
+        env.write_text(text)
+        run, calls = self.setup('gateway', ASTRO_PROFILES=str(tree))
+        self.assertEqual(run.returncode, 2)
+        self.assertIn('GATEWAY_IP 10.0.9.2 is in neither LAN_SUBNET nor LINK_SUBNET', run.stderr)
+        self.assertEqual(calls, '')
 
 
 # The hook's commands: nmcli keeps connection u1's addresses in FAKE_DIR/addrs; ip answers whether the link is

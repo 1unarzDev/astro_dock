@@ -522,7 +522,7 @@ station_take() {
     field_init
     subnet=$(net_value LAN_SUBNET)
     [[ -n $subnet ]] || die "$ASTRO_NETWORK_ENV has no LAN_SUBNET"
-    link=$(field_py link "$subnet") || exit 1
+    link=$(field_py link "$subnet" "$(net_value LINK_SUBNET)") || exit 1
     eval "$link"
     python3 -I "$HW_ROOT/devices/profile.py" roles "$ASTRO_REGISTRY" | grep -qx rtk_base && roles+=(rtk_base)
     file=$(cfg station_file)          # under XDG_CONFIG_HOME on each host
@@ -530,7 +530,7 @@ station_take() {
     boat=$(field_hosts)
     body=$(printf '# hw.sh station take: this vessel'"'"'s operator station.\noperator: %s\nsince: %s\nroles: [%s]\n' \
         "$ME" "$(date -Iseconds)" "$(IFS=,; echo "${roles[*]}" | sed 's/,/, /g')")
-    log "station $ME for $ASTRO_VESSEL: boat link $BOAT_IFACE ($BOAT_ADDR in $subnet), internet ${UPLINK_IFACE:-none}"
+    log "station $ME for $ASTRO_VESSEL: boat link $BOAT_IFACE ($BOAT_ADDR in $BOAT_NET), internet ${UPLINK_IFACE:-none}"
     [[ -n $UPLINK_IFACE ]] || warn "No default route besides $BOAT_IFACE: the boat gets no internet through this station"
     log "roles ${roles[*]}: setup's clock (ASTRO_NTP_ALLOW=operator) and gateway stages"
     log "operator key $KEY -> $(cut -d' ' -f1 <<<"$boat" | tr '\n' ' ')and the dev container"
@@ -654,7 +654,7 @@ station_gateway_release() {
     local hook=${HW_NM_DISPATCHER:-/etc/NetworkManager/dispatcher.d}/90-astro-gateway
     local unit=${HW_SYSTEMD_SYSTEM:-/etc/systemd/system}/astro-gateway.service
     local sysctl=${HW_SYSCTL_D:-/etc/sysctl.d}/90-astro-gateway.conf
-    local address='' subnet='' uuid addrs dev table chain rule spec sudo=${HW_SUDO:-sudo} installed=false
+    local address='' subnet='' lan uuid addrs dev table chain rule spec sudo=${HW_SUDO:-sudo} installed=false
     # release_do WHAT CMD...: run CMD with sudo (log WHAT), or only log it in a dry run.
     release_do() {
         local what=$1; shift
@@ -666,6 +666,8 @@ station_gateway_release() {
         subnet=$(sed -n 's/.* to \([0-9.]*\/[0-9]*\) .*/\1/p' "$hook" | head -n1)
     fi
     [[ -n $subnet ]] || subnet=$(net_value LAN_SUBNET)
+    # The rules are for the boat LAN, which the unit names; the hook's subnet is the link's when the station has one.
+    lan=$(sed -n 's/^Description=.*(\([0-9.]*\/[0-9]*\))$/\1/p' "$unit" 2>/dev/null)
     [[ -n $address ]] || { address=$(net_value GATEWAY_IP); [[ -z $address || -z $subnet ]] || address+=/${subnet#*/}; }
     [[ ! -f $hook && ! -f $unit ]] || installed=true
     if [[ -f $hook ]]; then found=true; release_do "remove the gateway hook $hook" rm -f -- "$hook"; fi
@@ -682,6 +684,7 @@ station_gateway_release() {
             [[ -z $dev ]] || release_do "reapply $dev" nmcli device reapply "$dev"
         done < <(nmcli -g UUID connection show 2>/dev/null)
     fi
+    [[ -z $lan ]] || subnet=$lan
     if [[ -f $unit ]]; then
         found=true
         release_do "stop and disable astro-gateway.service" $SYSTEMCTL disable --now astro-gateway.service
@@ -716,7 +719,7 @@ station_gateway_release() {
 # for it on the LAN (ping, then its MAC from ip neigh; a warning when that is a robot computer's). Fails on a
 # warning.
 station_status() {
-    local gw robot hook=no line dev mac reply rc=0 sw=${HW_NM_DISPATCHER:-/etc/NetworkManager/dispatcher.d}/90-astro-gateway
+    local gw robot answers=no hook=no line dev mac reply rc=0 sw=${HW_NM_DISPATCHER:-/etc/NetworkManager/dispatcher.d}/90-astro-gateway
     [[ -z ${1:-} ]] || die "Usage: $HW_PROGRAM station status"
     field_init
     gw=$(net_value GATEWAY_IP)
@@ -742,9 +745,10 @@ station_status() {
         esac
         return $rc
     fi
-    ping -c 1 -W 1 "$gw" >/dev/null 2>&1
+    ping -c 1 -W 1 "$gw" >/dev/null 2>&1 && answers=yes
     mac=$(ip neigh show "$gw" 2>/dev/null | sed -n 's/.* lladdr \([0-9a-fA-F:]*\).*/\1/p' | head -n1 | tr 'A-F' 'a-f')
-    if [[ -z $mac ]]; then log "gateway $gw: no computer answers for it"
+    if [[ -z $mac && $answers == yes ]]; then log "gateway $gw: answers through the router (the link network between the boats and the shore)"
+    elif [[ -z $mac ]]; then log "gateway $gw: no computer answers for it"
     elif [[ $(station_who "$mac") == *'a robot computer'* ]]; then
         warn "gateway $gw is answered by $(station_who "$mac"): it clashes with the operator laptop; run $HW_PROGRAM station release there"
         rc=1

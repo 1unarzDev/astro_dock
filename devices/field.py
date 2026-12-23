@@ -1,7 +1,7 @@
 """Pure logic of hw.sh hot and station take (devices/field.sh): the boat link from `ip` output and
 the build plan of a hot patch. Reads, never changes anything.
 
-  field.py link SUBNET          BOAT_IFACE, BOAT_ADDR and UPLINK_IFACE as shell assignments
+  field.py link SUBNET [LINK]   BOAT_IFACE, BOAT_ADDR, BOAT_NET and UPLINK_IFACE as shell assignments
   field.py plan REPO            stdin: `git diff --name-status` lines; out: the packages to build (line
                                 one, may be empty), then why, one line each
   field.py packages REPO        stdin: repo-relative paths; out: NAME<TAB>DIR of the packages holding
@@ -58,19 +58,23 @@ def uplinks(lines):
     return out
 
 
-def boat_link(addr_lines, route_lines, subnet):
-    """The one interface with an address in the vessel subnet, that address, and the default-route
-    interface that is not it (the internet side; empty when there is none)."""
-    net = ipaddress.ip_network(subnet, strict=False)
-    found = [(dev, a) for dev, a in addresses(addr_lines) if a.ip in net]
+def boat_link(addr_lines, route_lines, subnet, link=''):
+    """The one interface with an address in the vessel subnet (else in LINK, the network between the boats and
+    the shore), that address, and the default-route interface that is not it (the internet side; empty when
+    there is none)."""
+    for net in [ipaddress.ip_network(n, strict=False) for n in (subnet, link) if n]:
+        found = [(dev, a) for dev, a in addresses(addr_lines) if a.ip in net]
+        if found:
+            break
     devs = list(dict.fromkeys(dev for dev, _ in found))
     if not devs:
-        raise Error(f'no interface has an address in {net}: connect this computer to the boat LAN '
-                    f'(cable or the boat Wi-Fi), wait for its address, then rerun')
+        raise Error(f'no interface has an address in {" or ".join(n for n in (subnet, link) if n)}: connect this '
+                    f'computer to the boat LAN (cable or the boat Wi-Fi), wait for its address, then rerun')
     if len(devs) > 1:
         raise Error(f'several interfaces are on {net} ({" ".join(devs)}): disconnect all but one, then rerun')
     up = [dev for dev in uplinks(route_lines) if dev != devs[0]]
-    return {'BOAT_IFACE': devs[0], 'BOAT_ADDR': str(found[0][1].ip), 'UPLINK_IFACE': up[0] if up else ''}
+    return {'BOAT_IFACE': devs[0], 'BOAT_ADDR': str(found[0][1].ip), 'BOAT_NET': str(net),
+            'UPLINK_IFACE': up[0] if up else ''}
 
 
 def package_of(repo, path):
@@ -138,7 +142,7 @@ def pick(title, path):
 def main(command, *args):
     if command == 'link':
         found = boat_link(ip_lines('HW_IP_ADDR', '-o', '-4', 'addr', 'show'),
-                          ip_lines('HW_IP_ROUTE', '-o', '-4', 'route', 'show', 'default'), args[0])
+                          ip_lines('HW_IP_ROUTE', '-o', '-4', 'route', 'show', 'default'), *args)
         print('\n'.join(f'{k}={shlex.quote(v)}' for k, v in found.items()))
     elif command == 'plan':
         packages, reasons = plan(sys.stdin.read().splitlines(), args[0])
@@ -149,7 +153,7 @@ def main(command, *args):
     elif command == 'pick':
         print(pick(*args) or '', end='', file=open(3, 'w', closefd=False))
     else:
-        raise Error('usage: field.py link SUBNET | plan REPO | packages REPO | pick TITLE FILE')
+        raise Error('usage: field.py link SUBNET [LINK_SUBNET] | plan REPO | packages REPO | pick TITLE FILE')
 
 
 if __name__ == '__main__':

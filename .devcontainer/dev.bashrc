@@ -99,7 +99,7 @@ fi
 
 ros_net() {
   [[ -z "${ASTRO_RUN_MANAGED:-}" ]] || return 0
-  local profile="$ROS_WS/config/fastdds.xml" subnet address pinned transport override peers host lan run="${XDG_RUNTIME_DIR:-/tmp}"
+  local profile="$ROS_WS/config/fastdds.xml" subnet address pinned transport override peers host lan link run="${XDG_RUNTIME_DIR:-/tmp}"
   __astro_network_env >/dev/null    # here, not in a subshell, so the export reaches this shell
   if [[ ! -d "$run" || ! -w "$run" ]]; then
     # World-writable /tmp: use a private per-user directory, and only if it is ours, a real directory, 0700.
@@ -109,7 +109,8 @@ ros_net() {
   fi
   [[ "${ROS_DISTRO:-jazzy}" == jazzy && -f "$profile" ]] || return 0
   # The robot's network env as profile.py reads it (data, never run as shell): its subnet, the first
-  # reservation's address, then the gateway and every reserved address.
+  # reservation's address, then the gateway and every reserved address, then the link network between the
+  # boats and the shore (LINK_SUBNET, may be absent): a station there reaches the robot through its router.
   mapfile -t lan < <(python3 -I -c '
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("astro_profile", sys.argv[1])
@@ -117,8 +118,9 @@ profile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(profile)
 env = profile.network(sys.argv[2])
 leased = [address for _, _, address in profile.leases(env)]
-print(env.get("LAN_SUBNET", ""), (leased or [""])[0], " ".join([env.get("GATEWAY_IP", ""), *leased]), sep="\n")' "$ROS_WS/devices/profile.py" "$(__astro_network_env)" 2>/dev/null)
+print(env.get("LAN_SUBNET", ""), (leased or [""])[0], " ".join([env.get("GATEWAY_IP", ""), *leased]), env.get("LINK_SUBNET", ""), sep="\n")' "$ROS_WS/devices/profile.py" "$(__astro_network_env)" 2>/dev/null)
   subnet="${ASTRO_DDS_SUBNET:-${lan[0]:-}}"
+  link="${lan[3]:-}"; [[ -z "${ASTRO_DDS_SUBNET:-}" ]] || link=
   # A user-set ASTRO_DDS_ADDRESS wins; the address ros_net itself exported
   # (remembered in __ASTRO_DDS_AUTO) is not an override and is detected again.
   # Otherwise the kernel's source address toward the robot
@@ -131,23 +133,23 @@ print(env.get("LAN_SUBNET", ""), (leased or [""])[0], " ".join([env.get("GATEWAY
   [[ "$override" != "${__ASTRO_DDS_AUTO:-}" ]] || override=
   address="${override:-$(python3 -c '
 import fcntl, ipaddress, socket, struct, sys
-net = ipaddress.ip_network(sys.argv[1], strict=False)
+nets = [ipaddress.ip_network(a, strict=False) for a in sys.argv[1:4:2] if a]
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try:
     s.connect((sys.argv[2], 9))
     ip = ipaddress.ip_address(s.getsockname()[0])
-    if ip in net:
+    if any(ip in net for net in nets):
         print(ip); sys.exit()
 except (OSError, ValueError):
     pass
-for _, name in socket.if_nameindex():
+for net, (_, name) in ((net, i) for net in nets for i in socket.if_nameindex()):
     try:
         raw = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))
     except OSError:
         continue
     ip = ipaddress.ip_address(socket.inet_ntoa(raw[20:24]))
     if ip in net:
-        print(ip); break' "$subnet" "$transport" 2>/dev/null)}"
+        print(ip); break' "$subnet" "$transport" "$link" 2>/dev/null)}"
   # Loopback stays allowed so localhost-only discovery, whose peers are 127.0.0.1,
   # still works; Fast DDS never announces loopback beside a whitelisted address.
   if [[ -n "$address" ]]; then

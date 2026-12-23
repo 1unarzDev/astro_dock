@@ -728,7 +728,7 @@ stage_clock() {
 }
 
 stage_gateway() {
-    local subnet gateway_ip unit hook device markers
+    local subnet link gateway_ip unit hook device markers
     needs_profile gateway || return 0
     robot_guard "the gateway stage (claiming the gateway address)"
     network_env >/dev/null || exit 1
@@ -740,6 +740,11 @@ stage_gateway() {
     echo "(arping -D) and never on a robot computer; ./hw.sh station release undoes the stage."
     [[ "$subnet" =~ ^[0-9.]+/[0-9]+$ ]] || { echo "Invalid LAN_SUBNET in $(network_env): $subnet" >&2; exit 2; }
     [[ "$gateway_ip" =~ ^[0-9.]+$ ]] || { echo "Invalid GATEWAY_IP in $(network_env): $gateway_ip" >&2; exit 2; }
+    # The network the address is claimed on: the boat LAN, or the link network behind the boats' routers.
+    link="$(python3 -I -c 'import ipaddress, sys
+print(next((n for n in sys.argv[2:] if n and ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(n, strict=False)), ""))' \
+        "$gateway_ip" "$subnet" "$(net LINK_SUBNET)" 2>/dev/null)"
+    [[ -n "$link" ]] || { echo "GATEWAY_IP $gateway_ip is in neither LAN_SUBNET nor LINK_SUBNET of $(network_env)" >&2; exit 2; }
     approve "Share this host's internet with $subnet?" || { SKIPPED+=(gateway); return; }
     # The hook's duplicate-address check needs iputils arping (another arping's -D means something else).
     if ! arping -V 2>&1 | grep -q iputils; then
@@ -754,7 +759,7 @@ stage_gateway() {
         # The robot markers the hook checks at each link-up (profile.py robot --markers: shell assignments).
         markers="$(python3 -I "$SCRIPT_DIR/devices/profile.py" robot "$SCRIPT_DIR" --markers)" || exit 1
         eval "$markers"
-        sed -e "s|@SUBNET@|$subnet|g" -e "s|@GATEWAY@|$gateway_ip|g" -e "s|@PREFIX@|${subnet#*/}|g" \
+        sed -e "s|@SUBNET@|$link|g" -e "s|@GATEWAY@|$gateway_ip|g" -e "s|@PREFIX@|${link#*/}|g" \
             -e "s|@ROBOT_HOSTS@|$ROBOT_HOSTS|" -e "s|@ROBOT_MACS@|$ROBOT_MACS|" -e "s|@ROBOT_ADDRS@|$ROBOT_ADDRS|" \
             -e "s|@ROBOT_NAMES@|$ROBOT_NAMES|" "$SCRIPT_DIR/devices/gateway-hook.sh" > "$hook"
         run sudo install -m 0755 "$hook" /etc/NetworkManager/dispatcher.d/90-astro-gateway

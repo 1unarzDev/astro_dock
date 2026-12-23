@@ -46,6 +46,16 @@ check "a user's static peers win" "$(peers FAKE_SRC=10.0.1.2 ROS_STATIC_PEERS=10
 off="$(env -i PATH="$PATH" HOME="$tmp" PYTHONPATH="$tmp" XDG_RUNTIME_DIR="$tmp" ROS_WS="$root" ASTRO_NETWORK_ENV="$net" FAKE_PEER="$tmp/peer" \
   FAKE_SRC=10.0.1.2 bash -c 'ros2() { :; }; . "$1"; ros_net; ASTRO_DDS_SUBNET=10.9.0.0/16; ros_net; echo "${ROS_STATIC_PEERS-unset}"' _ "$tmp/ros_net.sh")"
 check "off the vessel subnet the derived peers are dropped" "$off" unset
+# A station on the link network between boats and shore (LINK_SUBNET), beyond the robot's router: its link address
+# is announced, and every robot host is a peer. The LAN wins where both are there, and another subnet is no link.
+{ cat "$net"; echo LINK_SUBNET=10.9.0.0/24; } >"$tmp/link.env"
+net="$tmp/link.env"
+check "a link address is used" "$(ros_net FAKE_SRC=10.9.0.2)" 10.9.0.2
+check "the robot's hosts are its peers" "$(peers FAKE_SRC=10.9.0.50)" "10.0.1.2;10.0.1.10;10.0.1.11"
+check "no route to the robot: the LAN address before the link's" "$(ros_net FAKE_NO_ROUTE=1 FAKE_SRC=10.9.0.2)" 10.0.1.157
+check "a subnet set by hand is no link" "$(ros_net ASTRO_DDS_SUBNET=10.7.0.0/16 FAKE_SRC=10.9.0.2)" ""
+net="$root/tests/data/profiles/a/network.env"
+check "without LINK_SUBNET a link address is not used" "$(ros_net FAKE_SRC=10.9.0.2)" 10.0.1.157
 grep -q '<leaseDuration><sec>60</sec>' "$root/config/fastdds.xml" || { echo "FAIL: fastdds.xml lease"; exit 1; }
 
 # A checkout without profiles: generic mode, quiet (no warning in ros_net -v or a person's shell), and

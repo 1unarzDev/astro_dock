@@ -82,7 +82,7 @@ case "$*" in
 esac
 ''',
     'iptables': '#!/usr/bin/env bash\necho "iptables $*" >> "$FAKE_SSH_LOG"\n',
-    'ping': '#!/bin/sh\nexit 1\n',
+    'ping': '#!/bin/sh\nexit ${FAKE_PING:-1}\n',
     'arping': '''#!/bin/sh
 [ "$1" = -V ] && { echo "arping from iputils 20250605"; exit 0; }
 echo "arping $*" >> "$FAKE_SSH_LOG"
@@ -121,9 +121,20 @@ def namespaces_work():
 class Logic(unittest.TestCase):
     def test_boat_link_is_the_interface_on_the_vessel_subnet(self):
         found = field.boat_link(ADDR.splitlines(), [ROUTE], '10.0.1.0/24')
-        self.assertEqual(found, {'BOAT_IFACE': 'enx9', 'BOAT_ADDR': '10.0.1.104', 'UPLINK_IFACE': 'wlx0'})
+        self.assertEqual(found, {'BOAT_IFACE': 'enx9', 'BOAT_ADDR': '10.0.1.104', 'BOAT_NET': '10.0.1.0/24',
+                                 'UPLINK_IFACE': 'wlx0'})
         alone = field.boat_link(ADDR.splitlines(), ['default via 10.0.1.1 dev enx9'], '10.0.1.0/24')
         self.assertEqual(alone['UPLINK_IFACE'], '')
+
+    def test_boat_link_is_the_link_network_s_interface_when_none_is_on_the_lan(self):
+        shore = '3: enx9    inet 10.0.9.2/24 scope global enx9'
+        found = field.boat_link(shore.splitlines(), [ROUTE], '10.0.1.0/24', '10.0.9.0/24')
+        self.assertEqual(found, {'BOAT_IFACE': 'enx9', 'BOAT_ADDR': '10.0.9.2', 'BOAT_NET': '10.0.9.0/24',
+                                 'UPLINK_IFACE': 'wlx0'})
+        both = ADDR + '\n4: eth1    inet 10.0.9.2/24 scope global eth1'
+        self.assertEqual(field.boat_link(both.splitlines(), [ROUTE], '10.0.1.0/24', '10.0.9.0/24')['BOAT_IFACE'], 'enx9')
+        with self.assertRaisesRegex(field.Error, 'no interface has an address in 10.8.0.0/24 or 10.9.0.0/24'):
+            field.boat_link(ADDR.splitlines(), [ROUTE], '10.8.0.0/24', '10.9.0.0/24')
 
     def test_boat_link_refuses_none_or_several(self):
         with self.assertRaisesRegex(field.Error, 'no interface has an address in 10.9.0.0/16'):
@@ -300,6 +311,21 @@ class Station(unittest.TestCase):
         self.assertIn('this is a robot computer (hostname a-pc has a lease', run.stdout)
         self.assertIn(f'ASTRO_NTP_ALLOW=lan {ROOT}/setup.linux.sh --components clock', run.stdout)   # a-pc: time_server
 
+    def test_release_of_a_station_on_the_link_network(self):
+        """The hook claims the address on the link; the service's rules are for the boat LAN."""
+        def files(tmp):
+            env = self.installed(tmp, 'op')
+            hook = tmp / 'dispatcher/90-astro-gateway'
+            hook.write_text(OLD_HOOK.replace('10.0.1.0/24', '10.0.9.0/24'))
+            (tmp / 'system/astro-gateway.service').write_text(
+                "[Unit]\nDescription=Share this host's internet with the boat LAN (10.0.1.0/24)\n")
+            return env
+        run, calls, _ = self.release(host='op', files=files)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('iptables -t filter -D FORWARD -s 10.0.1.0/24 ! -o docker0 -j ACCEPT\n', calls)
+        self.assertNotIn('10.0.9.0/24', calls)
+        self.assertIn('ip rule del priority 9000 to 10.0.1.0/24 lookup main', calls)
+
     def test_release_on_the_laptop_keeps_its_route_guard_and_other_stations_files(self):
         run, calls, _ = self.release(host='op', station='other')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -335,6 +361,11 @@ class Station(unittest.TestCase):
                                       FAKE_NEIGH=neigh, HW_ADDRS=addr.split()[3])
                 self.assertEqual(run.returncode, rc, run.stdout + run.stderr)
                 self.assertIn(line, run.stdout + run.stderr)
+        # Behind a router the gateway answers ping without a neighbour entry here.
+        run, _, _ = self.take(verb='status', ASTRO_VESSEL='a', HW_HOSTNAME='laptop', FAKE_IP_ADDR=laptop,
+                              FAKE_NEIGH='', FAKE_PING='0', HW_ADDRS='10.0.1.104/24')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('gateway 10.0.1.2: answers through the router', run.stdout)
         # The 12-20 clash: the laptop holds the address and a boat computer answers for it too.
         run, calls, _ = self.take(verb='status', ASTRO_VESSEL='a', HW_HOSTNAME='op', FAKE_IP_ADDR=here,
                                   FAKE_REPLY='02:AA:00:00:00:01', HW_ADDRS='10.0.1.2/24')
