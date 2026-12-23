@@ -5,6 +5,8 @@ zed-ros2-wrapper v5.2.2 for ZED SDK 5.2.3 on ROS 2 Foxy.
 2. Foxy: its README still lists it, but v5.2.2 doesn't compile there. rclcpp calls Foxy lacks are written the older
    way (topic name expansion, two QoS settings, <filesystem>); the component for single-lens cameras
    (ZedCameraOne) is left out; the camera is closed by the node's destructor, for want of a pre-shutdown callback.
+3. Foxy: the launch file hands the settings over as values, because Foxy's launch silently ignores the parameter files
+   of a component (the camera then ran at 15/s with other models); and the settings appear in the log again.
 
 diff --git a/zed_components/CMakeLists.txt b/zed_components/CMakeLists.txt
 index df6b8fa..b55e95f 100644
@@ -45,6 +47,20 @@ index df6b8fa..b55e95f 100644
 +ament_export_libraries(${ZED_COMPONENTS})
  ament_export_dependencies(${DEPENDENCIES})
  ament_package()
+diff --git a/zed_components/src/tools/include/sl_tools.hpp b/zed_components/src/tools/include/sl_tools.hpp
+index f5ddc83..676294f 100644
+--- a/zed_components/src/tools/include/sl_tools.hpp
++++ b/zed_components/src/tools/include/sl_tools.hpp
+@@ -362,7 +362,8 @@ void getParam(
+     if (dynamic) {
+       ss << " [DYNAMIC]";
+     }
+-    RCLCPP_INFO_STREAM(node->get_logger(), ss.str());
++    const std::string line = ss.str();  // Foxy's macro has an `ss` of its own
++    RCLCPP_INFO_STREAM(node->get_logger(), line);
+   }
+ }
+ // Validate and assign a dynamic parameter within [minVal, maxVal].
 diff --git a/zed_components/src/tools/src/sl_tools.cpp b/zed_components/src/tools/src/sl_tools.cpp
 index c287438..d17cc24 100644
 --- a/zed_components/src/tools/src/sl_tools.cpp
@@ -186,3 +202,30 @@ index 49e7401..e10c0e1 100644
  }
  
  void ZedCamera::applyDepthSettings()
+diff --git a/zed_wrapper/launch/zed_camera.launch.py b/zed_wrapper/launch/zed_camera.launch.py
+index d2469bb..71f6e77 100644
+--- a/zed_wrapper/launch/zed_camera.launch.py
++++ b/zed_wrapper/launch/zed_camera.launch.py
+@@ -151,6 +151,13 @@ def _get_disable_nitros_from_file(file_path):
+     except Exception:
+         return None
+ 
++def _file_parameters(path, context):
++    """A parameter file as a dict: Foxy loads a component's files without looking past their `/**: ros__parameters:`."""
++    path = path if isinstance(path, str) else path.perform(context)
++    with open(path, 'r', encoding='utf-8') as yaml_file:
++        return yaml.safe_load(yaml_file)['/**']['ros__parameters']
++
++
+ def launch_setup(context, *args, **kwargs):
+     return_array = []
+ 
+@@ -396,6 +403,8 @@ def launch_setup(context, *args, **kwargs):
+ 
+     if( ros_params_override_path_val != ''):
+         node_parameters.append(ros_params_override_path)
++    if os.environ['ROS_DISTRO'] == 'foxy':
++        node_parameters = [_file_parameters(path, context) for path in node_parameters]
+ 
+     node_parameters.append( 
+             # Launch arguments must override the YAML files values
