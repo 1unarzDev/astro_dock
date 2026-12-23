@@ -767,7 +767,7 @@ class Stacks(unittest.TestCase):
         robot = mock.Mock(astro=self.SECTION)
         states = {'sensors': (False, {}), 'camera': (True, {}), 'drive': (False, {})}
         out = io.StringIO()
-        with mock.patch.object(stacks, 'states_and_hand', return_value=(states, set())), \
+        with mock.patch.object(stacks, 'states_and_hand', return_value=(states, {})), \
                 mock.patch.object(stacks, 'outside_all', side_effect=self.by_outside), \
                 mock.patch.object(stacks, 'outside', return_value=('down', {}, [])), \
                 mock.patch.object(stacks, 'stop_stacks', return_value=[]) as down, mock.patch.object(stacks, 'up', return_value=0) as up, \
@@ -793,11 +793,11 @@ class Stacks(unittest.TestCase):
                        'with': {'pool': 'preset:=pool', 'ladder_04': 'preset:=ladder_04',
                                 'ladder_06': 'preset:=ladder_06'}}}}
 
-    def boat(self, world, outside=None, start_fails=(), delay=0.0, hand=()):
+    def boat(self, world, outside=None, start_fails=(), delay=0.0, hand=None):
         """Patches that run up/down/ensure against WORLD ({stack: its run line} of astro's running copies, changed
         by starts and stops): states from it, start and stop scripts acting on it, probes answering at once.
-        OUTSIDE: {stack: classify} of copies started elsewhere (their publishers); HAND: those the process check
-        finds. Returns (patches, calls [(verb, stack, line)])."""
+        OUTSIDE: {stack: classify} of copies started elsewhere (their publishers); HAND: {stack: left_over's rows} of
+        those the process check finds. Returns (patches, calls [(verb, stack, line)])."""
         import contextlib
         import threading
         import time as clock_time
@@ -829,9 +829,9 @@ class Stacks(unittest.TestCase):
             clock_time.sleep(delay)
             return {t: 10.0 for t in stack.ready} if stack.name in world else {}
         stack = contextlib.ExitStack()
-        for name, value in (('states_and_hand', lambda *a, **kw: (states_of(*a, **kw), set(hand))), ('run_on', run_on), ('probe', probe),
+        for name, value in (('states_and_hand', lambda *a, **kw: (states_of(*a, **kw), dict(hand or {}))), ('run_on', run_on), ('probe', probe),
                             ('start_script', lambda name, line, data, env=None: f'START {name} {line}'),
-                            ('stop_script', lambda name, data, run=None: f'STOP {name} -'),
+                            ('stop_script', lambda name, data, left='': f'STOP {name} -'),
                             ('host_of', lambda robot, st: st.host), ('clean_shm', lambda *a: None),
                             ('outside_all', lambda robot, found, *a: {s.name: outside.get(s.name, 'down') for s in found}),
                             ('outside', lambda robot, st, *a: (outside.get(st.name, 'up' if st.name in world else 'down'),
@@ -869,13 +869,20 @@ class Stacks(unittest.TestCase):
         import io
         from unittest import mock
         from astro import stacks
-        ran, other = 'astro-proc 9 12 L nav', 'astro-proc 9 34 L nav x'
+        ran, other = 'astro-proc 12 L nav', 'astro-proc 34 L nav x'
+        lost, drives, nobodys = (f'astro-prog {pid} {launch} {whose} /ws/lib/p/{name} --ros-args' for pid, launch, whose, name in (
+            (56, 'lost', 'navigation', 'planner'), (78, 'lost', 'drive', 'thruster'), (90, 'lost', '-', 'odd')))
         for sim, lines, code, words in ((False, ['astro-stack down', 'astro-looked'], 0, '  down  '),
                                         (False, ['astro-stack stopped 1 2 l', 'astro-looked'], 0, '  stopped  '),
                                         (False, ['astro-stack down', ran, other, 'astro-looked'], 1,
                                          'astro on boat kill -INT 12 34'),
                                         (False, ['astro-stack stopped 1 2 l', ran, 'astro-looked'], 1, 'STILL RUNNING'),
-                                        (False, ['astro-stack down'], 1, 'NOT CHECKED'),       # no ps, or cut off
+                                        (False, ['astro-stack down', lost, 'astro-looked'], 1,        # its launch was killed
+                                         'astro on boat kill -TERM 56'),
+                                        (False, ['astro-stack stopped 1 2 l', lost, 'astro-looked'], 1, 'STILL RUNNING'),
+                                        (False, ['astro-stack down', drives, 'astro-looked'], 0, '  down  '),
+                                        (False, ['astro-stack down', nobodys, 'astro-looked'], 1, 'NOT CHECKED'),
+                                        (False, ['astro-stack down'], 1, 'NOT CHECKED'),       # no python, or cut off
                                         (False, [], 1, '  unreachable  '),
                                         (True, ['astro-stack down'], 0, '  down  ')):
             asked, out = [], io.StringIO()
@@ -929,6 +936,22 @@ class Stacks(unittest.TestCase):
                      'bash -c ros2 launch nav bringup.launch.py layers:=drive', 'ros2 topic echo /x', ''):
             self.assertEqual([n for n, s in found.items() if stacks.runs(s, found, args)], [], args)
 
+    def test_a_stacks_program_counts_under_any_launch_but_its_other_owners(self):
+        from unittest import mock
+        from astro import config, stacks
+        with mock.patch.object(config, 'find'), mock.patch.object(config, 'load_yaml', return_value=self.LAYERS):
+            found = stacks.parse({'stacks_file': 'nav/layers.yaml'})
+        for launch, whose, rows in (
+                ('nav bringup.launch.py layers:=drive', 'drive', ['7 INT']),                   # its own: listed once
+                ('mine all.launch.py', 'drive', ['7 INT']),                                    # the launch ends it
+                ('nav mapping.launch.py', 'drive', ['7 INT']),
+                ('nav mapping.launch.py', 'drive,mapping', []), ('nav mapping.launch.py', 'mapping', []),
+                (None, 'drive,mapping', ['8 TERM'])):
+            lines = [f'astro-proc 7 python3 /opt/ros2 launch {launch}'] if launch else []
+            lines += [f'astro-prog 8 {7 if launch else "-"} {whose} /ws/lib/p/x', 'astro-looked']
+            got, unsure = stacks.left_over(found['drive'], found, lines)
+            self.assertEqual(([f'{pid} {by}' for pid, _, by in got], unsure), (rows, []), (launch, whose))
+
     def test_a_command_does_not_start_beside_a_conflict_that_was_started_by_hand(self):
         import contextlib
         import io
@@ -936,15 +959,153 @@ class Stacks(unittest.TestCase):
         from astro import stacks
         for world, left, code in (({}, ['drive'], 1), ({}, [], 0), ({'drive': 'L drive'}, [], 0),
                                   ({'drive': 'L drive'}, ['drive'], 1)):
-            patches, calls = self.boat(dict(world), hand=left)
+            patches, calls = self.boat(dict(world), hand={n: [('7', 'x', 'INT')] for n in left})
             out = io.StringIO()
             with patches, contextlib.redirect_stdout(out), \
                     mock.patch.object(stacks, 'stop_stacks', return_value=left) as stopped:
                 got = stacks.ensure(mock.Mock(astro=self.BOAT), '/d', 'thrusters', ['localization'], ['drive'])
             self.assertEqual(got, code, (world, left))
             self.assertEqual(stopped.called, bool(world or left))
-            self.assertEqual('thrusters not started: drive still runs' in out.getvalue(), bool(code))
+            self.assertEqual('thrusters not started: drive may still run' in out.getvalue(), bool(code))
             self.assertEqual(any(verb == 'START' for verb, *_ in calls), not code)    # nothing starts either
+
+    def test_a_command_does_not_start_beside_a_conflicts_programs_or_when_it_could_not_look(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from astro import stacks
+        prog = 'astro-prog 56 lost {} /ws/lib/p/thruster --ros-args'
+        for lines, code, words in (
+                (['astro-looked'], 0, ''),
+                ([prog.format('drive'), 'astro-looked'], 1, 'STILL RUNNING'),                 # its launch was killed
+                ([prog.format('navigation'), 'astro-looked'], 0, ''),
+                ([prog.format('-'), 'astro-looked'], 1, 'NOT CHECKED'),
+                ([], 1, 'NOT CHECKED'),                                                       # could not look
+                (None, 1, 'unreachable')):
+            def run_on(robot, stack, script, *a, **kw):
+                return 0, [] if lines is None else ['astro-ps drive down', 'astro-stack down'] + lines
+            out = io.StringIO()
+            with mock.patch.object(stacks, 'run_on', side_effect=run_on), \
+                    mock.patch.object(stacks, 'host_of', return_value='boat'), mock.patch.object(stacks.log, 'write'), \
+                    contextlib.redirect_stdout(out):
+                got = stacks.ensure(mock.Mock(astro=self.BOAT, is_sim=False, instance=0), '/d', 'thrusters', [], ['drive'])
+            self.assertEqual(got, code, lines)
+            self.assertIn(words, out.getvalue())
+            self.assertEqual('thrusters not started: drive may still run' in out.getvalue(), bool(code))
+
+    def test_up_neither_uses_nor_doubles_a_hand_started_stack_that_gives_nothing(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from astro import stacks
+        robot = mock.Mock(astro=self.BOAT)
+        launch, program = [('7', 'ros2 launch x', 'INT')], [('8', '/ws/lib/p/thruster --ros-args', 'TERM')]
+        for run in (lambda: stacks.up(robot, '/d', ['drive'], []), lambda: stacks.ensure(robot, '/d', 'move', ['drive'])):
+            for left, kill in ((launch, 'kill -INT 7'), (program, 'kill -TERM 8')):
+                for publishes in (False, True):
+                    world = self.all_up()
+                    del world['drive']
+                    patches, calls = self.boat(world, outside={'drive': 'external'} if publishes else {}, hand={'drive': left})
+                    out = io.StringIO()
+                    with patches, contextlib.redirect_stdout(out):
+                        self.assertEqual(run(), 0 if publishes else 1, out.getvalue())
+                    self.assertEqual([c for c in calls if c[0] != 'other'], [])               # nothing started or stopped
+                    self.assertEqual('already running (started outside astro)' in out.getvalue(), publishes)
+                    self.assertEqual(kill in out.getvalue() and 'gives none of /pwm' in out.getvalue(), not publishes)
+                    self.assertNotIn('starting drive', out.getvalue())
+        world = self.all_up()
+        del world['drive']
+        patches, calls = self.boat(world, hand={'drive': launch})
+        with patches, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(stacks.up(robot, '/d', ['drive'], [], force=True), 0)
+        self.assertIn(('START', 'drive', 'L drive'), calls)
+
+    def test_programs_are_told_apart_by_the_launch_files_that_name_them(self):
+        import tempfile
+        from astro import look
+        with tempfile.TemporaryDirectory() as tmp:
+            install, proc = Path(tmp, 'ws/install'), Path(tmp, 'proc')
+            for name, text in (
+                    ('share/hw/launch/drive.launch.py', "PACKAGE = 'hw'\n[Node(package=PACKAGE, executable='pwm'), 'mux']"),
+                    ('share/nav/launch/nav.launch.py', "from nav.servers import S\n['mgr', 'manager', 'mgr_nav', '/launch/sub.launch.py']"),
+                    ('share/nav/launch/sub.launch.py', "Node(package='maps', executable='slam')"),
+                    ('share/nav/launch/see.launch.py', "['mgr', 'manager', 'mgr_see']"),
+                    ('lib/python3.12/site-packages/nav/servers.py', "S = [('plan', 'planner')]")):
+                Path(install, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(install, name).write_text(text)
+
+            def process(pid, args, parent=1, group=500, session=500, cgroup='0::/'):
+                Path(proc, str(pid)).mkdir(parents=True)
+                Path(proc, str(pid), 'stat').write_text(f'{pid} (a) b) S {parent} {group} {session} 0 0')
+                Path(proc, str(pid), 'cmdline').write_bytes(args.replace(' ', '\0').encode() + b'\0')
+                Path(proc, str(pid), 'cgroup').write_text(cgroup)
+            lib, ros, bash = f'{install}/lib', ' --ros-args -r __node:=x', 'python3 /opt/ros/bin/ros2'
+            process(1, 'init', 0, 1, 1)
+            process(20, 'bash', 1, 20, 20)
+            process(21, f'python3 {lib}/hw/pwm{ros}')                                 # its launch was killed
+            process(22, f'{lib}/hw/mux', 20, 22, 20)                                  # typed as a single program
+            process(30, f'{bash} run hw bench', 20, 30, 20)                           # the bench tool of the same package
+            process(31, f'python3 {lib}/hw/bench', 30, 30, 20)
+            process(32, f'python3 {lib}/hw/bench wiring')                             # and one that lost its ros2 run
+            process(40, f'{bash} launch other its.launch.py', 20, 40, 20)
+            process(41, f'{lib}/plan/planner{ros}', 40, 40, 20)                       # named in a module it imports
+            process(42, f'{lib}/other/thing{ros}', 40, 40, 20)                        # its launch lives
+            process(50, f'{lib}/maps/slam{ros}')                                      # in a launch file it includes
+            process(51, f'{lib}/mgr/manager --ros-args -r __node:=mgr_see')           # two stacks start this one
+            process(52, f'{lib}/other/thing{ros}')
+            process(60, f'{lib}/hw/pwm{ros}', cgroup='0::/../docker-' + 'a' * 64 + '.scope')    # another container's
+            process(70, f'{lib}/hw/pwm{ros}', 69, 69, 69)                             # astro's own
+            process('self', 'python3 -', 20, 20, 20)
+            launches = {'drive': ['hw/drive.launch.py'], 'nav': ['nav/nav.launch.py'], 'see': ['nav/see.launch.py'],
+                        'gone': ['no/such.launch.py']}
+            got = look.look({69}, ['L drive'], launches, str(proc))
+            self.assertEqual([' '.join(row.split()[:4]) for row in got if row.startswith('astro-prog')],
+                             ['astro-prog 21 lost drive', 'astro-prog 22 - drive', 'astro-prog 41 40 nav',
+                              'astro-prog 50 lost nav', 'astro-prog 51 lost see', 'astro-prog 52 lost -'])
+            self.assertEqual([row.split()[1] for row in got if row.startswith('astro-proc')], ['40'])
+            self.assertEqual(got[-1], 'astro-looked')
+
+    def test_down_names_a_program_whose_launch_was_killed(self):
+        import contextlib
+        import io
+        import subprocess
+        import tempfile
+        from unittest import mock
+        from astro import stacks
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (('share/hw_x/launch/d.launch.py', "Node(package='hw_x', executable='pwm')"),
+                               ('lib/hw_x/pwm', 'import time; time.sleep(60)'), ('lib/hw_x/bench', 'import time; time.sleep(60)')):
+                Path(tmp, 'install', name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, 'install', name).write_text(text)
+            section = {'data': f'{tmp}/data', 'stacks': {
+                'drive': {'host': 'boat', 'run': 'ros2 launch hw_x d.launch.py'},
+                'map': {'host': 'boat', 'run': 'ros2 launch hw_x m.launch.py'}}}
+
+            def run_on(robot, stack, script, *a, **kw):
+                done = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60,
+                                      env=dict(os.environ, ROS_WS=tmp))
+                return done.returncode, done.stdout.splitlines()
+
+            def down(name):
+                out = io.StringIO()
+                with mock.patch.object(stacks, 'run_on', side_effect=run_on), contextlib.redirect_stdout(out), \
+                        mock.patch.object(stacks, 'host_of', return_value='boat'), mock.patch.object(stacks.log, 'write'):
+                    return stacks.down(mock.Mock(astro=section, is_sim=False, instance=0), tmp, [name]), out.getvalue()
+            pids = []
+            try:
+                for name, code, words in (('bench', 0, 'drive  down  boat'), ('pwm', 1, 'drive  STILL RUNNING  boat')):
+                    # the shell that starts it ends at once, as a killed launch
+                    done = subprocess.run(['setsid', 'bash', '-c', f'python3 "$0" --args > /dev/null 2>&1 & echo $!',
+                                           f'{tmp}/install/lib/hw_x/{name}'], capture_output=True, text=True, timeout=30)
+                    pids.append(int(done.stdout))
+                    time.sleep(0.5)
+                    got = down('drive')
+                    self.assertEqual((got[0], words in got[1]), (code, True), got[1])
+                self.assertIn(f'kill -TERM {pids[1]}\n', got[1])
+                self.assertEqual(down('map')[0], 0)                       # another stack's program
+            finally:
+                for pid in pids:
+                    os.kill(pid, 9)
 
     def test_a_restart_for_an_option_keeps_what_needs_it_up_with_its_options(self):
         import contextlib
@@ -1040,15 +1201,14 @@ class Stacks(unittest.TestCase):
         self.assertEqual([c for c in calls if c[0] != 'other'], [('START', 'sensors@cam', 'L sensors')])
         world = dict(self.all_up(), drive='L drive controller:=true')   # the same, started there by hand: the
         del world['sensors@cam']                                        # process check finds it, nothing starts
-        patches, calls = self.boat(world, hand=['sensors@cam'])
+        patches, calls = self.boat(world, outside={'sensors@cam': 'external'},
+                                   hand={'sensors@cam': [('7', 'L sensors', 'INT')]})
         out = io.StringIO()
         with patches, contextlib.redirect_stdout(out):
             self.assertEqual(stacks.ensure(robot, '/d', 'trial line', ['localization', 'drive+controller',
                                                                        'navigation']), 0)
-            probed = stacks.outside_all.call_args_list
         self.assertEqual(calls, [])
         self.assertEqual(out.getvalue().splitlines(), ['sensors@cam already running (started outside astro); using it'])
-        self.assertEqual([s.name for c in probed for s in c.args[1]], [])   # no ROS probe for it
 
     def test_a_copy_started_by_hand_with_the_run_line_is_found_by_its_process(self):
         import subprocess
@@ -1117,7 +1277,7 @@ class Stacks(unittest.TestCase):
         states = {'sensors': (False, {}), 'camera': (False, {}), 'drive': (False, {})}
         where = {'sensors': ('external', hand, []), 'drive': ('down', {}, [])}
         out = io.StringIO()
-        with mock.patch.object(stacks, 'states_and_hand', return_value=(states, set())), \
+        with mock.patch.object(stacks, 'states_and_hand', return_value=(states, {})), \
                 mock.patch.object(stacks, 'outside_all', side_effect=self.by_outside), \
                 mock.patch.object(stacks, 'outside', side_effect=lambda v, s: where[s.name]), \
                 mock.patch.object(stacks, 'up', return_value=0) as up, contextlib.redirect_stdout(out):
@@ -1129,7 +1289,7 @@ class Stacks(unittest.TestCase):
         out = io.StringIO()                                 # astro up refuses it unless --force
         with mock.patch.object(stacks, 'outside_all', side_effect=self.by_outside), \
                 mock.patch.object(stacks, 'outside', return_value=('external', hand, [])), \
-                mock.patch.object(stacks, 'states_and_hand', return_value=({'sensors': (False, {})}, set())), \
+                mock.patch.object(stacks, 'states_and_hand', return_value=({'sensors': (False, {})}, {})), \
                 mock.patch.object(stacks, 'run_on') as run_on, mock.patch.object(stacks, 'host_of', return_value='h'), \
                 mock.patch.object(stacks.clock, 'guard', return_value=True), \
                 mock.patch.object(stacks.log, 'write'), contextlib.redirect_stdout(out):
@@ -1143,7 +1303,7 @@ class Stacks(unittest.TestCase):
         with mock.patch.object(stacks, 'outside_all', side_effect=self.by_outside), \
                 mock.patch.object(stacks, 'outside', side_effect=lambda v, s: next(drive) if s.name == 'drive'
                                else ('external', hand, [])), \
-                mock.patch.object(stacks, 'states_and_hand', return_value=({'sensors': (False, {}), 'drive': (False, {})}, set())), \
+                mock.patch.object(stacks, 'states_and_hand', return_value=({'sensors': (False, {}), 'drive': (False, {})}, {})), \
                 mock.patch.object(stacks, 'run_on', return_value=(0, ['astro-stack started'])) as run_on, \
                 mock.patch.object(stacks, 'host_of', return_value='h'), mock.patch.object(stacks, 'clean_shm'), \
                 mock.patch.object(stacks, 'probe', return_value={'/odom': 9.0}), \
@@ -1160,7 +1320,7 @@ class Stacks(unittest.TestCase):
         with mock.patch.object(stacks, 'outside_all', side_effect=self.by_outside), \
                 mock.patch.object(stacks, 'outside', side_effect=lambda v, s: ('up', hand, []) if s.name == 'drive'
                                else ('external', hand, [])), \
-                mock.patch.object(stacks, 'states_and_hand', return_value=({'drive': (True, {})}, set())), \
+                mock.patch.object(stacks, 'states_and_hand', return_value=({'drive': (True, {})}, {})), \
                 mock.patch.object(stacks, 'run_on', return_value=(0, ['astro-stack started'])) as run_on, \
                 mock.patch.object(stacks, 'host_of', return_value='h'), mock.patch.object(stacks, 'clean_shm'), \
                 mock.patch.object(stacks, 'probe', return_value={'/odom': 9.0}), \
@@ -1331,7 +1491,7 @@ class Stacks(unittest.TestCase):
                 ok = clock.guard(robot, ['main', 'cam'], measure_one=lambda h: found[h])
             self.assertEqual((ok, out.getvalue().splitlines()), (code == 0, lines), name)
         with mock.patch.object(clock, 'guard', return_value=False), mock.patch.object(stacks, 'run_on') as run_on, \
-                mock.patch.object(stacks, 'states_and_hand', return_value=({}, set())), \
+                mock.patch.object(stacks, 'states_and_hand', return_value=({}, {})), \
                 mock.patch.object(stacks, 'host_of', side_effect=lambda v, st: st.host):
             self.assertEqual(stacks.up(robot, '/d', [], []), 1)         # refused: nothing started
         run_on.assert_not_called()
@@ -1511,7 +1671,7 @@ class Stacks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp, 'bin')                     # the tools the scripts use, but no tmux: setsid
             bin_dir.mkdir()
-            for tool in ('bash', 'mkdir', 'date', 'cat', 'ps', 'tr', 'setsid', 'sleep', 'tail', 'sed', 'rm', 'tee', 'grep', 'awk'):
+            for tool in ('bash', 'mkdir', 'date', 'cat', 'ps', 'tr', 'setsid', 'sleep', 'tail', 'sed', 'rm', 'tee', 'grep', 'python3'):
                 (bin_dir / tool).symlink_to(shutil.which(tool))
             data, env = repr(tmp), {'PATH': str(bin_dir), 'HOME': tmp}
             def sh(script):
@@ -1535,23 +1695,23 @@ class Stacks(unittest.TestCase):
             line = f'sleep 31.{os.getpid()}'
             def found(out):                                # (a real ros2 launch may run here meanwhile)
                 return [pid for pid, args in stacks.looked(out.splitlines()) if line in args]
-            self.assertEqual(found(sh(stacks.stop_script('s', data, line))), [])
+            self.assertEqual(found(sh(stacks.stop_script('s', data, stacks.look_script([line])))), [])
             hand = subprocess.Popen(['bash', '-c', f'{line} 0; :'], start_new_session=True)
             try:
-                out = sh(stacks.stop_script('s', data, line))
+                out = sh(stacks.stop_script('s', data, stacks.look_script([line])))
                 self.assertIn('astro-stack down', out)
                 self.assertIn(str(hand.pid), found(out))
                 self.assertIn('astro-stack started', sh(stacks.start_script('s', line, data)))
-                out = sh(stacks.stop_script('s', data, line))   # astro's own is stopped, the other one named
+                out = sh(stacks.stop_script('s', data, stacks.look_script([line])))   # astro's own is stopped, the other one named
                 self.assertIn('astro-stack stopped', out)
                 self.assertIn(str(hand.pid), found(out))
             finally:
                 os.killpg(hand.pid, 9)
                 hand.wait()
             self.assertIn('astro-stack started', sh(stacks.start_script('long', line + ' 0', data)))
-            out = sh(stacks.stop_script('s', data, line))
+            out = sh(stacks.stop_script('s', data, stacks.look_script([line])))
             self.assertEqual((out.split('\n')[0], found(out)), ('astro-stack down', []))
-            self.assertEqual(sh(stacks.stop_script('long', data, line + ' 0')).split()[:2], ['astro-stack', 'stopped'])
+            self.assertEqual(sh(stacks.stop_script('long', data, stacks.look_script([line + ' 0']))).split()[:2], ['astro-stack', 'stopped'])
             out = sh(stacks.start_script('bad', 'echo boom; exit 3', data))
             self.assertIn('astro-stack exited', out)
             self.assertIn('astro-log boom', out)
