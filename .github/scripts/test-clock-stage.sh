@@ -15,7 +15,7 @@ sources="$etc/astro-sources"
 # chronyd exists and timesyncd is inactive, so the chrony branch is taken; sudo runs the
 # command as this user, and the clock reports synchronized.
 printf '#!/bin/sh\nexit 0\n' > "$stubs/chronyd"
-printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\nexit 0\n' > "$stubs/systemctl"
+printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\n[ "$1 $3" = "is-enabled boat-clock" ] && exit "${BOAT_CLOCK:-1}"\nexit 0\n' > "$stubs/systemctl"
 printf '#!/bin/sh\nexec "$@"\n' > "$stubs/sudo"
 printf '#!/bin/sh\necho yes\n' > "$stubs/timedatectl"
 chmod +x "$stubs"/*
@@ -98,8 +98,7 @@ grep -q 'Prefers' <<<"$out" || fail "dry run polling message missing"
 [[ ! -e "$sources/boat.sources" && -e "$sources/boat-serve.conf" ]] || fail "dry run wrote files"
 
 # Where boat-clock keeps the clock the stage writes nothing.
-touch "$tmp/boat-clock"
-out="$(ASTRO_BOAT_CLOCK="$tmp/boat-clock" ASTRO_NTP_ALLOW=lan clock)" || fail "stage fails beside boat-clock"
+out="$(BOAT_CLOCK=0 ASTRO_NTP_ALLOW=lan clock)" || fail "stage fails beside boat-clock"
 grep -q 'boat-clock keeps this computer' <<<"$out" || fail "boat-clock not noticed"
 [[ ! -e "$sources/boat.sources" && ! -e "$sources/astro.conf" && ! -s "$etc/chrony.conf" ]] || fail "stage wrote settings beside boat-clock"
 
@@ -120,6 +119,7 @@ cat > "$stubs/systemctl" <<EOF
 echo "systemctl \$*" >> "$log"
 case "\$1:\$*" in
     list-unit-files:*) echo systemd-timesyncd.service enabled ;;
+    is-enabled:*boat-clock) exit 1 ;;
     is-active:*|is-enabled:*) [ -e "$state/timesyncd" ] && exit 0; exit 3 ;;
     disable:*timesyncd*) rm -f "$state/timesyncd" ;;
 esac
@@ -157,17 +157,17 @@ for mode in lan time.google.com; do
 done
 rm -f "$stubs"/{pacman,apt-get,dnf}
 printf '#!/bin/sh\nexit 0\n' > "$stubs/chronyd"
-printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\nexit 0\n' > "$stubs/systemctl"
+printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\n[ "$1 $3" = "is-enabled boat-clock" ] && exit "${BOAT_CLOCK:-1}"\nexit 0\n' > "$stubs/systemctl"
 
 # Without chrony (timesyncd active) the chrony polling message is not printed.
-printf '#!/bin/sh\n[ "$1" = list-unit-files ] && echo systemd-timesyncd.service enabled\nexit 0\n' > "$stubs/systemctl"
+printf '#!/bin/sh\n[ "$1" = list-unit-files ] && echo systemd-timesyncd.service enabled\n[ "$1 $3" = "is-enabled boat-clock" ] && exit 1\nexit 0\n' > "$stubs/systemctl"
 out="$(ASTRO_NTP_SERVER=time.google.com clock --dry-run)"
 ! grep -q 'Prefers' <<<"$out" || fail "polling message on the timesyncd path"
 grep -q 'timesyncd.conf.d/60-astro.conf' <<<"$out" || fail "timesyncd path not taken"
 
 # The retired astro_clock container is removed once when the host runs chrony, never on a dry run.
 printf '#!/bin/sh\nexit 0\n' > "$stubs/chronyd"
-printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\nexit 0\n' > "$stubs/systemctl"
+printf '#!/bin/sh\n[ "$1" = is-active ] && exit 3\n[ "$1 $3" = "is-enabled boat-clock" ] && exit "${BOAT_CLOCK:-1}"\nexit 0\n' > "$stubs/systemctl"
 echo astro:clock-local > "$legacy" && : > "$dlog"
 clock --dry-run >/dev/null
 ! grep -q 'rm -f' "$dlog" && [[ -e "$legacy" ]] || fail "dry run removed the legacy container"

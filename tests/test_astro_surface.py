@@ -409,6 +409,30 @@ class Clock(unittest.TestCase):
         self.assertNotIn('docker', ' '.join(argv))
         self.assertIn('sudo -n date -u -s', argv[-1])
 
+    def test_fix_hands_the_time_to_boat_clock_and_never_sets_the_clock_beside_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (('sudo', '[ "$1" = -n ] && shift; exec "$@"'), ('date', f'[ "$1" != -u ] || touch {tmp}/date-set; echo 5'),
+                               ('chronyc', f'[ "$1" != makestep ] || touch {tmp}/stepped'),
+                               ('boat-clock', f'echo "$*" > {tmp}/asked; cat {tmp}/says')):
+                Path(tmp, name).write_text(f'#!/bin/sh\n{text}\n')
+                Path(tmp, name).chmod(0o755)
+            for says, words in (('', 'set'), ('clock set by +90.000 s\n', 'clock set by +90.000 s'),
+                                ('not set: ros2 bag record runs\n', 'not set: ros2 bag record runs')):
+                Path(tmp, 'says').write_text(says)
+                script = clock.SET.replace(clock.BOAT_CLOCK, f'{tmp}/boat-clock')
+                out = subprocess.run(['bash', '-c', script], input='1700000000.5\n', text=True, capture_output=True,
+                                     env={'PATH': f'{tmp}:/usr/bin:/bin'}).stdout.splitlines()
+                found = clock.parse(out, dict.fromkeys(range(20), 0))
+                self.assertEqual((found['fixed'], found['boat_clock']), ('boat-clock', words))
+                self.assertEqual(Path(tmp, 'asked').read_text(), 'set 1700000000.5\n')
+                self.assertFalse(Path(tmp, 'date-set').exists() or Path(tmp, 'stepped').exists())
+                before = {**clock.parse(['astro-clock 910'], {0: 1000}), 'error': ''}
+                with mock.patch.object(clock, 'measure', side_effect=lambda *a, fix=False: found if fix else before), \
+                        mock.patch.object(clock, 'local_sync', return_value=''), contextlib.redirect_stdout(io.StringIO()) as printed:
+                    code = clock.main(Robot(), 'station', fix=True)
+                self.assertIn(f'boat-main: boat-clock: {words} (was -90.0 s)', printed.getvalue())
+                self.assertEqual(code, int(words.startswith('not')))
+
 
 if __name__ == '__main__':
     unittest.main()

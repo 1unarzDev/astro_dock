@@ -1220,15 +1220,20 @@ class Stacks(unittest.TestCase):
         robot.hosts.return_value = hosts
         synced = ['astro-chrony', 'astro-src ^,*,10.0.0.1,2,6,377']
 
-        def answer(at, sources=synced, sudo=True):
-            return clock.parse([f'astro-clock {1000 + at}'] + sources + (['astro-sudo'] if sudo else []),
-                               {0: 1000})
+        def answer(at, sources=synced, sudo=True, boat_clock=False):
+            return clock.parse([f'astro-clock {1000 + at}'] + sources + (['astro-boat-clock'] if boat_clock else [])
+                               + (['astro-sudo'] if sudo else []), {0: 1000})
         cases = {   # name: (the hosts' answers, up's exit code, lines)
             'in range': ({'main': answer(0.3), 'cam': answer(0.9), '': answer(0)}, 0, []),
             'too far': ({'main': answer(0), 'cam': answer(-29967723, sudo=False), '': answer(0)}, 1,
                         ['clock: cam is -346 d 20 h from main (more than 1 s); fix: on cam (no passwordless sudo), '
                          'as its owner: sudo chronyc makestep, or setup.linux.sh --components clock',
                          'not starting: stacks on hosts whose clocks differ stamp their data wrongly (astro clock shows all)']),
+            'boat-clock keeps it': ({'main': answer(0), 'cam': answer(-90, sudo=False, boat_clock=True), '': answer(0)}, 1,
+                                    ['clock: cam is -90.0 s from main (more than 1 s); fix: none needed within a minute, unless '
+                                     'something records or drives there; /usr/local/sbin/boat-clock status on cam says what it '
+                                     'waits for. Without internet or the shore laptop: astro clock --fix',
+                                     'not starting: stacks on hosts whose clocks differ stamp their data wrongly (astro clock shows all)']),
             'home off from here': ({'main': answer(-29967723), 'cam': answer(-29967723), '': answer(0)}, 1,
                                    ['clock: main is -346 d 20 h from this machine (more than 1 s); fix: astro clock --fix',
                                     'not starting: stacks on hosts whose clocks differ stamp their data wrongly (astro clock shows all)']),

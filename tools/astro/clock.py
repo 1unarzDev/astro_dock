@@ -5,7 +5,9 @@ clock): `date +%s.%N` and `chronyc -n -c sources`. The offset is its time minus 
 answer arrives, so it is good to the one-way ssh latency (tens of ms on a LAN), plenty to see a host that
 booted days behind. --fix sets each robot host (every ssh host without the operator role) that is off by
 more than FIX_S from this machine's clock (`sudo -n date -u -s @EPOCH; sudo -n chronyc makestep`) and says
-what it did; chrony keeps a host right only while it reaches its source, which is why the source is shown."""
+what it did; chrony keeps a host right only while it reaches its source, which is why the source is shown.
+Where the boats' boat-clock keeps the time, --fix hands it the time instead: it also sets the boat's second
+computer, and neither while something records."""
 import concurrent.futures
 import select
 import subprocess
@@ -24,11 +26,14 @@ ASK = ('echo "astro-clock $(date +%s.%N)"; '
        'chronyc -n -c sources 2>/dev/null | sed "s/^/astro-src /"; fi; '
        'if [ -e /run/systemd/timesync/synchronized ]; then echo "astro-timesyncd synced"; '
        'elif [ -d /run/systemd/timesync ]; then echo "astro-timesyncd unsynced"; fi')
-GUARD = ASK + '; sudo -n true 2>/dev/null && echo astro-sudo'
+BOAT_CLOCK = '/usr/local/sbin/boat-clock'
+GUARD = ASK + f'; [ ! -x {BOAT_CLOCK} ] || echo astro-boat-clock; sudo -n true 2>/dev/null && echo astro-sudo'
 # Waits for this machine's epoch on stdin, so the time sent is taken when the host is ready for it.
 SET = ('echo astro-ready; read -r e; '
+       f'if [ -x {BOAT_CLOCK} ]; then s=; sudo -n true 2>/dev/null && s="sudo -n"; '
+       f'r="$($s {BOAT_CLOCK} set "$e" 2>&1 | tail -n 1)"; echo "astro-fixed boat-clock ${{r:-set}}"; else '
        'if sudo -n date -u -s "@$e" >/dev/null 2>&1; then r=set; else r=no-sudo; fi; '
-       'sudo -n chronyc makestep >/dev/null 2>&1 || true; echo "astro-fixed $r"; ' + ASK)
+       'sudo -n chronyc makestep >/dev/null 2>&1 || true; echo "astro-fixed $r"; fi; ' + ASK)
 
 
 def hosts(robot, me=''):
@@ -93,7 +98,8 @@ def offset_text(seconds):
 def parse(lines, received):
     """{offset, sources, chrony, fixed} from a host's tagged lines; RECEIVED maps a line index to this
     machine's time when that line arrived."""
-    out = {'offset': None, 'sources': [], 'chrony': False, 'fixed': None, 'timesyncd': None, 'sudo': False}
+    out = {'offset': None, 'sources': [], 'chrony': False, 'fixed': None, 'timesyncd': None, 'sudo': False,
+           'boat_clock': None}
     raw = []
     for i, line in enumerate(lines):
         if line.startswith('astro-clock '):
@@ -107,10 +113,14 @@ def parse(lines, received):
             raw.append(line[len('astro-src '):])
         elif line.startswith('astro-fixed '):
             out['fixed'] = line.split()[1]
+            if out['fixed'] == 'boat-clock':
+                out['boat_clock'] = line.split(None, 2)[2]
         elif line.startswith('astro-timesyncd '):
             out['timesyncd'] = line.split()[1]
         elif line == 'astro-sudo':
             out['sudo'] = True
+        elif line == 'astro-boat-clock':
+            out['boat_clock'] = 'keeps the time'
     out['sources'] = parse_sources(raw)
     return out
 
@@ -202,6 +212,9 @@ def guard(robot, hosts, measure_one=None):
     ok = True
 
     def fix(name):
+        if found[name]['boat_clock']:
+            return (f'none needed within a minute, unless something records or drives there; {BOAT_CLOCK} status on '
+                    f'{name} says what it waits for. Without internet or the shore laptop: astro clock --fix')
         return ('astro clock --fix' if found[name]['sudo'] else
                 f'on {name} (no passwordless sudo), as its owner: sudo chronyc makestep, or setup.linux.sh --components clock')
     if ref and synced(here) and abs(base['offset']) > limit:
@@ -257,6 +270,10 @@ def main(robot, me, fix=False):
             print(f'  {name}: {offset_text(before)}, left as is')
             continue
         after = measure(robot, name, spec, fix=True)
+        if after['fixed'] == 'boat-clock':       # its words: what it did, or why not
+            print(f'  {name}: boat-clock: {after["boat_clock"]} (was {offset_text(before)})')
+            failed += not after['boat_clock'].startswith(('set', 'clock set', 'goes with'))
+            continue
         if after['fixed'] != 'set':
             print(f'  {name}: NOT set ({"sudo -n refused: needs passwordless sudo for date" if after["fixed"] == "no-sudo" else after["error"] or "no answer"})')
             failed += 1
