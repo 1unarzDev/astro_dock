@@ -61,7 +61,7 @@ The `astro` command. `tools/bin/astro` puts `tools/` on the path and calls `astr
 - `config.py`: resolves the robot (`--robot`, `ASTRO_ROBOT`, else this machine's registry host) and loads the
   `astro:` section of its profile, which points at team files (tests, bag presets, state file, state check).
 - `stacks.py`: `astro up|down|logs`; each long-running stack starts on its own host, detached from the ssh
-  session.
+  session. `look.py`, sent there, finds what runs outside astro, also the programs a killed launch left.
 - `remote.py`: `astro on NAME` and `astro sim`; where a command runs (ssh then `docker exec`, or locally for a
   simulated robot).
 - `status.py`, `health.py`, `probe.py`: the `astro status` page, per-subsystem health and topic rates.
