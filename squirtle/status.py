@@ -41,13 +41,14 @@ def lines(rate, health, stills, camera=True):
 def main():
     import rclpy
     from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-    from sensor_msgs.msg import CameraInfo, PointCloud2
+    from sensor_msgs.msg import CompressedImage, PointCloud2
     from std_msgs.msg import String
     rclpy.init()
     node = rclpy.create_node('boat_sensors_status')
     seen = {'lidar': [], 'camera': [], 'health': [], 'stills': []}
+    # The pictures themselves: their camera_info goes on, at up to 30/s, while nobody asks for a picture.
     for name, kind, topic in (('lidar', PointCloud2, '/points'),
-                              ('camera', CameraInfo, '/front/zed_node/rgb/color/rect/camera_info')):
+                              ('camera', CompressedImage, '/front/zed_node/rgb/color/rect/image/compressed')):
         node.create_subscription(kind, topic, lambda _, n=name: seen[n].append(time.monotonic()), qos_profile_sensor_data)
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     for name, topic in (('health', '/front_camera/health'), ('stills', '/images/status')):
