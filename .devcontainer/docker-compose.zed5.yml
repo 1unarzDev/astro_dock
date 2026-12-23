@@ -20,9 +20,6 @@ services:
     ipc: host
     pid: host
     user: roboboat
-    # Eight times the usual share of a full CPU. At the usual one, recording `sensors` beside the perception layer
-    # cut the pictures from 14/s to 8/s; with it they stay, and lidar and overlay lose nothing.
-    cpu_shares: 8192
     group_add: ["44", "103"]
     environment:
       ROS_DOMAIN_ID: "43"
