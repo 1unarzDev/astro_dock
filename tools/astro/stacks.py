@@ -174,11 +174,13 @@ def kept(stack, present, asked):
 
 def data_expr(section, instance=0):
     """The data root as the host's shell sees it: astro.data (workspace-relative: under $ROS_WS), else
-    $ASTRO_DATA, else ~/.local/state/astro. A sim instance N >= 1 has its own <astro.data>/iN (as
-    config.Robot.data_root), so its stacks' pid and state files never mix with another world's."""
+    $ASTRO_DATA, else the workspace's bags, as config.Robot.data_root. That last one must be where up's full
+    shell puts it: a light script (down, logs) has no $ASTRO_DATA in a container made before the compose file
+    set it, and looking elsewhere it finds no pid file and calls a running stack down. A sim instance N >= 1
+    has its own <astro.data>/iN, so its stacks' pid and state files never mix with another world's."""
     data = section.get('data')
     if not data:
-        return '"${ASTRO_DATA:-$HOME/.local/state/astro}"'
+        return '"${ASTRO_DATA:-${ROS_WS:-$PWD}/bags}"'
     data = str(data) + (f'/i{instance}' if instance else '')
     if data.startswith('~/'):
         return '"$HOME"/' + shlex.quote(data[2:])

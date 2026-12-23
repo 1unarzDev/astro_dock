@@ -1440,6 +1440,12 @@ class Stacks(unittest.TestCase):
             self.assertIn('astro-ps s up', sh(stacks.ps_script(['s'], data)))
             self.assertIn('astro-stack stopped', sh(stacks.stop_script('s', data)))  # SIGINT reaches it
             self.assertIn('astro-ps s down', sh(stacks.ps_script(['s'], data)))
+            # down's light shell in an older container has no ASTRO_DATA, up's full one has: both use one place
+            root = stacks.data_expr({})
+            env.update(ROS_WS=tmp, ASTRO_DATA=f'{tmp}/bags')
+            self.assertIn('astro-stack started', sh(stacks.start_script('s', 'sleep 30', root)))
+            del env['ASTRO_DATA']
+            self.assertIn('astro-stack stopped', sh(stacks.stop_script('s', root)))
             out = sh(stacks.start_script('bad', 'echo boom; exit 3', data))
             self.assertIn('astro-stack exited', out)
             self.assertIn('astro-log boom', out)
