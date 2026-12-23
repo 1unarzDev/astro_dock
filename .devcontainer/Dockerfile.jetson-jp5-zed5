@@ -1,0 +1,51 @@
+# squirtle-jetson's camera (Xavier NX, JetPack 5): the newest ZED SDK for L4T R35 with ROS 2 Foxy and the ZED wrapper,
+# publishing the same zed_msgs topics as blastoise's Jazzy wrapper. Dockerfile.jetson-jp5 is the old SDK 4 image.
+# Built on the Jetson: docker compose -f docker-compose.zed5.yml build
+ARG BASE_IMAGE=stereolabs/zed:5.2.3-devel-l4t-r35.4@sha256:23f8083a79859fa3ec3fd842acefbedb058f54040807e9997ad27358e7b280d3
+FROM ${BASE_IMAGE}
+# v5.2.2, the last wrapper that builds on Foxy (newer ones need rclcpp::TypeAdapter).
+ARG ZED_WRAPPER_REF=b47c72779add6d58a4dba9c888b9ea529f6ae448
+# 5.7.0, as in the Jazzy image that reads the messages (lunarzdev/astro:core 8ea21a39).
+ARG ZED_MSGS_REF=a748f01d9d6cebba9eb772368da0ed35da61740e
+# 0.1.5, the last with the ZED 2i lens frames 10 mm behind camera_link, which mhseals_nav's description counts on
+# (zed_lens_x); 0.2.0 and 0.3.x moved them.
+ARG ZED_DESCRIPTION_REF=449eef9566a49461cc37d6ac13230fe2886ff2be
+ENV DEBIAN_FRONTEND=noninteractive ROS_DISTRO=foxy \
+    ROS_WS=/home/roboboat/roboboat_ws SHELL=/bin/bash LANG=C.UTF-8
+LABEL org.astro.jetpack="5" org.astro.ros="foxy" org.astro.role="camera"
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# Foxy is past its end of life, so its apt repository no longer changes: these versions stay as they are.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg2 git sudo python3-pip \
+    && curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+       | gpg --dearmor -o /usr/share/keyrings/ros-archive-keyring.gpg \
+    && echo 'deb [arch=arm64 signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu focal main' \
+      > /etc/apt/sources.list.d/ros2.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      ros-foxy-ros-base python3-colcon-common-extensions nlohmann-json3-dev \
+      ros-foxy-ament-cmake-auto ros-foxy-backward-ros ros-foxy-compressed-image-transport \
+      ros-foxy-cv-bridge ros-foxy-diagnostic-updater ros-foxy-geographic-msgs ros-foxy-image-transport \
+      ros-foxy-nmea-msgs ros-foxy-robot-localization ros-foxy-robot-state-publisher ros-foxy-shape-msgs \
+      ros-foxy-stereo-msgs ros-foxy-tf2-geometry-msgs ros-foxy-visualization-msgs ros-foxy-xacro \
+    && rm -rf /var/lib/apt/lists/*
+# v5.2.2 publishes no custom-model detections with SDK 5.2.3: the patch is upstream's fix, 63059a9.
+COPY zed-wrapper5-custom-objects.patch /tmp/custom-objects.patch
+RUN fetch() { git init -q "/tmp/zed_ws/src/$1" && git -C "/tmp/zed_ws/src/$1" fetch -q --depth 1 \
+        "https://github.com/stereolabs/$1.git" "$2" && git -C "/tmp/zed_ws/src/$1" checkout -q FETCH_HEAD; } \
+    && fetch zed-ros2-wrapper "${ZED_WRAPPER_REF}" \
+    && fetch zed-ros2-interfaces "${ZED_MSGS_REF}" \
+    && fetch zed-ros2-description "${ZED_DESCRIPTION_REF}" \
+    && git -C /tmp/zed_ws/src/zed-ros2-wrapper apply /tmp/custom-objects.patch \
+    && source /opt/ros/foxy/setup.bash && cd /tmp/zed_ws \
+    && MAKEFLAGS=-j3 CMAKE_BUILD_PARALLEL_LEVEL=3 nice -n 19 colcon build --merge-install \
+      --install-base /opt/zed_ros2 --executor sequential --packages-up-to zed_wrapper \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+      -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+    && rm -rf /tmp/zed_ws /tmp/custom-objects.patch
+COPY configure-zed-access.sh /usr/local/sbin/configure-zed-access
+COPY image-user.sh /usr/local/sbin/image-user
+COPY dev.bashrc /etc/astro/dev.bashrc
+RUN /usr/local/sbin/image-user
+USER roboboat
+WORKDIR /home/roboboat
+CMD ["sleep", "infinity"]

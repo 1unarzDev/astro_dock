@@ -1,32 +1,63 @@
-"""Read the ZED and the buoy detector for 10 s: rates, a picture (/tmp/camera.jpg) and depth (/tmp/depth.png)."""
+"""Read the camera (astro_zed5) for 10 s from astro_dev, as the boat's software does: rates and ages of the pictures,
+the buoy detector's messages and the camera_info relay, whether the picture is live, and one picture in /tmp/camera.jpg."""
 import sys, time
-import numpy as np, cv2, rclpy
-from rclpy.qos import QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image, Imu, CompressedImage
-from zed_interfaces.msg import ObjectsStamped
-rclpy.init(); node = rclpy.create_node('check_camera'); got = {}
-Z = '/front/zed_node'; best = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
-def take(key):
-    def f(m): got.setdefault(key, []).append(m); got[key][:-1] = [None] * (len(got[key]) - 1)
-    return f
-for key, kind, topic in (('rgb', Image, Z + '/rgb/image_rect_color'), ('depth', Image, Z + '/depth/depth_registered'),
-                         ('boxes', ObjectsStamped, Z + '/obj_det/custom_boxes'), ('objects', ObjectsStamped, Z + '/obj_det/objects'), ('imu', Imu, Z + '/imu/data')):
-    node.create_subscription(kind, topic, take(key), best)
-end = time.monotonic() + 60
-while not ('rgb' in got and 'boxes' in got) and time.monotonic() < end: rclpy.spin_once(node, timeout_sec=0.2)
-got.clear(); start = time.monotonic()
-while time.monotonic() - start < 10: rclpy.spin_once(node, timeout_sec=0.2)
-rate = {k: len(got.get(k, [])) / 10 for k in ('rgb', 'depth', 'boxes', 'objects', 'imu')}
-print('camera:', ', '.join(f'{k} {v:.1f}/s' for k, v in rate.items()))
-if 'rgb' in got:
-    m = got['rgb'][-1]; img = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.step)[:, :m.width * 4].reshape(m.height, m.width, 4)[:, :, :3]
-    print(f'picture {m.width}x{m.height} {m.encoding}, brightness mean {img.mean():.0f} spread {img.std():.0f}'); cv2.imwrite('/tmp/camera.jpg', img)
-    if img.mean() < 40: print('dark: camera-bright.jpg is stretched to be seen')
-    lo, hi = np.percentile(img, (1, 99.7)); cv2.imwrite('/tmp/camera-bright.jpg', cv2.medianBlur(np.uint8(np.clip((img.astype(np.float32) - lo) / max(hi - lo, 1), 0, 1) ** 0.6 * 255), 5))
-if 'depth' in got:
-    m = got['depth'][-1]; d = np.frombuffer(bytes(m.data), '<f4').reshape(m.height, m.width); ok = np.isfinite(d)
-    if ok.any(): print(f'depth: {ok.mean() * 100:.0f}% of pixels, median {np.median(d[ok]):.2f} m, range {d[ok].min():.2f}-{d[ok].max():.2f} m')
-    cv2.imwrite('/tmp/depth.png', cv2.applyColorMap(np.uint8(np.where(ok, 255 - np.clip(d / 10, 0, 1) * 255, 0)), cv2.COLORMAP_JET))
-if 'imu' in got:
-    a = got['imu'][-1].linear_acceleration; print(f'imu: |a| {np.linalg.norm([a.x, a.y, a.z]):.2f} m/s2')
-if rate['rgb'] < 1.5 or rate['boxes'] < 1.5: sys.exit('camera: FAIL, picture or detector missing or under 1.5/s')
+import cv2, numpy as np, rclpy
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, CompressedImage, Imu
+from zed_msgs.msg import ObjectsStamped
+
+ZED, SECONDS = '/front/zed_node', 10
+TOPICS = {   # name: type, topic, the rate below which it fails (half the normal one)
+    'pictures': (CompressedImage, f'{ZED}/rgb/color/rect/image/compressed', 7.5),
+    'objects': (ObjectsStamped, f'{ZED}/obj_det/objects', 7.5),
+    'camera_info': (CameraInfo, '/front_camera/camera_info', 7.5),
+    'imu': (Imu, f'{ZED}/imu/data', 50)}
+rclpy.init(); node = rclpy.create_node('check_camera')
+got = {name: [] for name in TOPICS}   # (age, message)
+
+
+def take(name):
+    def add(message):
+        now = node.get_clock().now().nanoseconds * 1e-9
+        got[name].append((now - message.header.stamp.sec - message.header.stamp.nanosec * 1e-9, message))
+    return add
+
+
+def spin(seconds, done=lambda: False):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not done():
+        rclpy.spin_once(node, timeout_sec=0.2)
+
+
+for name, (kind, topic, _) in TOPICS.items():
+    node.create_subscription(kind, topic, take(name), qos_profile_sensor_data)
+spin(60, lambda: all(got.values()))
+for found in got.values():
+    found.clear()
+spin(SECONDS)
+bad = []
+for name, (_, _, least) in TOPICS.items():
+    rate, ages = len(got[name]) / SECONDS, [age for age, _ in got[name]]
+    print(f'{name}: {rate:.1f}/s' + (f', age {np.median(ages) * 1000:.0f} ms, worst {max(ages) * 1000:.0f}' if ages else ''))
+    if rate < least:
+        bad.append(f'{name} under {least:g}/s')
+seen = [o for _, message in got['objects'] for o in message.objects]
+print('detections:', ', '.join(sorted({f'{o.label} {o.confidence:.0f}%' for o in seen})) or 'none (no buoy in view, or too dark)')
+if len(got['pictures']) > 1:
+    first, last = (cv2.imdecode(np.frombuffer(bytes(m.data), np.uint8), cv2.IMREAD_COLOR)
+                   for m in (got['pictures'][0][1], got['pictures'][-1][1]))
+    change = cv2.absdiff(first, last).mean()
+    size = np.median([len(m.data) for _, m in got['pictures']]) / 1000
+    print(f'picture {last.shape[1]}x{last.shape[0]}, {size:.0f} kB, brightness {last.mean():.0f} of 255 '
+          f'(spread {last.std():.0f}), change in {SECONDS} s {change:.1f}')
+    if change < 0.2 or last.std() < 1:   # a live sensor is noisy even in the dark
+        bad.append('the picture is frozen or blank')
+    if last.mean() < 6:
+        bad.append('the picture is black (a dark room reads 10-20)')
+    elif last.mean() < 40:
+        print('dark: camera-bright.jpg is stretched to be seen')
+    low, high = np.percentile(last, (1, 99.7))
+    bright = np.clip((last.astype(np.float32) - low) / max(high - low, 1), 0, 1) ** 0.6 * 255
+    cv2.imwrite('/tmp/camera.jpg', last)
+    cv2.imwrite('/tmp/camera-bright.jpg', cv2.medianBlur(np.uint8(bright), 5))
+sys.exit('camera: FAIL, ' + '; '.join(bad) if bad else 0)

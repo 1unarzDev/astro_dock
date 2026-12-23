@@ -1,0 +1,119 @@
+From 63059a9492d4520c48dc552f930c457a5cea7023 Mon Sep 17 00:00:00 2001
+From: Highlanders Dev <dev@highlanders.co.jp>
+Date: Sun, 26 Apr 2026 03:40:27 +0000
+Subject: [PATCH] Fix Custom Object Detection pipeline
+ (CUSTOM_YOLOLIKE_BOX_OBJECTS)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Three independent bugs prevent /zed_node/obj_det/objects from publishing
+when the user selects detection_model: 'CUSTOM_YOLOLIKE_BOX_OBJECTS' on
+SDK 5.2.3. Each fix was verified in isolation; only the combination
+produces detections (verification matrix in PR body).
+
+1. isDepthRequired() did not consider OD subscribers
+   --------------------------------------------------
+   Without any depth/point_cloud/disparity subscriber, isDepthRequired()
+   returned false even when Object Detection was running. This caused
+   grab() to run with mRunParams.enable_depth = false, so the Custom OD
+   inference produced no output and Objects::is_new stayed false forever.
+
+   Fix: include `mObjDetRunning` in the depth-required condition.
+   Custom YOLO requires depth for 3D bounding box lifting from stereo,
+   so OD running implies depth is required.
+
+2. setCustomObjectDetectionRuntimeParameters() corrupts SDK state
+   --------------------------------------------------------------
+   On SDK 5.2.3, calling setCustomObjectDetectionRuntimeParameters()
+   appears to leave the Custom OD pipeline in a state where any
+   subsequent retrieveObjects() / retrieveCustomObjects() call returns
+   is_new=false. Verified empirically: both `set + retrieveObjects` and
+   `set + retrieveCustomObjects(rt)` fail with zero detections.
+
+   Fix: skip setCustomObjectDetectionRuntimeParameters() when in custom
+   OD mode. Per-class runtime parameters are passed via
+   retrieveCustomObjects(objects, rt) instead.
+
+3. retrieveObjects() does not pull custom OD results in this config
+   -----------------------------------------------------------------
+   Even with depth enabled and the set call removed, retrieveObjects()
+   never returns custom YOLO detections. Switching to
+   retrieveCustomObjects(objects, rt) — passing rt directly each call —
+   matches the canonical Custom OD sample shipped with the SDK
+   (samples/object detection/custom detector/python/onnx_yolo_internal/
+    custom_internal_detector.py) and produces detections at ~25 Hz.
+
+Verified on:
+   * Hardware: ZED Box Orin NX (Jetpack 6.4.4), ZED X GMSL camera
+   * SDK: 5.2.3
+   * Model: yolo26m.onnx (Ultralytics default, COCO 80)
+   * Result: bottle detected at 88-93% confidence, 25 Hz, dimensions
+     match physical PET bottle within ~5%.
+---
+ .../src/zed_camera_component_objdet.cpp       | 24 +++++++++++++++----
+ .../src/zed_camera_component_video_depth.cpp  |  7 +++++-
+ 2 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp b/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp
+index 46b6e6b..892dfd7 100644
+--- a/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp
++++ b/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp
+@@ -1086,17 +1086,31 @@ void ZedCamera::processDetectedObjects(rclcpp::Time t)
+       mZed->setObjectDetectionRuntimeParameters(objectTracker_parameters_rt);
+     }
+ #if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 50
+-    else {
+-      sl::CustomObjectDetectionRuntimeParameters custom_objectTracker_parameters_rt;
+-      custom_objectTracker_parameters_rt.object_class_detection_properties = mCustomOdProperties;
+-      mZed->setCustomObjectDetectionRuntimeParameters(custom_objectTracker_parameters_rt);
+-    }
++    // Custom OD: do NOT call setCustomObjectDetectionRuntimeParameters here.
++    // On SDK 5.2.3 calling this corrupts internal state so that any later
++    // retrieveObjects() or retrieveCustomObjects() returns is_new=false
++    // forever, blocking /obj_det/objects publication. Verified empirically:
++    // both "set + retrieveObjects" and "set + retrieveCustomObjects(rt)"
++    // fail; only passing rt to retrieveCustomObjects() *without* a prior set
++    // call produces detections. The canonical Custom OD sample also follows
++    // this pattern (see ZED SDK samples: object detection/custom detector/
++    //   python/onnx_yolo_internal/custom_internal_detector.py).
+ #endif
+     mObjDetRtParamsDirty = false;
+   }
+   // <---- Update runtime parameters only when changed
+ 
++#if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 50
++  if (mUsingCustomOd) {
++    sl::CustomObjectDetectionRuntimeParameters custom_rt;
++    custom_rt.object_class_detection_properties = mCustomOdProperties;
++    objDetRes = mZed->retrieveCustomObjects(objects, custom_rt);
++  } else {
++    objDetRes = mZed->retrieveObjects(objects);
++  }
++#else
+   objDetRes = mZed->retrieveObjects(objects);
++#endif
+ 
+   if (objDetRes != sl::ERROR_CODE::SUCCESS) {
+     RCLCPP_WARN_STREAM(
+diff --git a/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp b/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
+index 49e7401..273df09 100644
+--- a/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
++++ b/zed_components/src/zed_camera/src/zed_camera_component_video_depth.cpp
+@@ -945,7 +945,12 @@ bool ZedCamera::isDepthRequired()
+     (mPosTrkMode != sl::POSITIONAL_TRACKING_MODE::GEN_3);
+ #endif
+ 
+-  return tot_sub > 0 || depth_required_for_pos_trk;
++  // Object Detection (especially CUSTOM_YOLOLIKE_BOX_OBJECTS) needs depth for
++  // 3D bbox lifting. Without this, grab() runs with enable_depth=false and
++  // the Custom OD inference never produces output (is_new stays false forever).
++  bool depth_required_for_od = mObjDetRunning;
++
++  return tot_sub > 0 || depth_required_for_pos_trk || depth_required_for_od;
+ }
+ 
+ void ZedCamera::applyDepthSettings()
+-- 
+2.56.1
+
