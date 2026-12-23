@@ -598,6 +598,13 @@ stage_operator_key() {
 stage_clock() {
     local servers allow="${ASTRO_NTP_ALLOW:-}" server file config service lan_server lan_subnet peers=""
     local chrony=false lan=false local_servers=() sources=/etc/chrony/astro-sources operators=() stratum=true serve_lan=false
+    # The boats' computers: boat-clock decides whom chrony follows between the boats, with chrony settings of its own. This
+    # stage's would let a clock jump into a recording, and Ubuntu 20.04's chrony doesn't start with a confdir line.
+    if [[ -e "${ASTRO_BOAT_CLOCK:-/usr/local/sbin/boat-clock}" ]]; then
+        echo "boat-clock keeps this computer's clock (sudo systemctl status boat-clock): the clock stage changes nothing."
+        SKIPPED+=(clock)
+        return
+    fi
     # Serving the boat LAN as its operator laptop: never from a robot computer.
     [[ "$allow" != operator ]] || robot_guard "the operator time role (ASTRO_NTP_ALLOW=operator)"
     # "lan" names the vessel's time server (the registry's time_server role, TIME_SERVER_IP) and subnet

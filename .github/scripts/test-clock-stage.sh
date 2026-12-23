@@ -97,6 +97,12 @@ out="$(ASTRO_NTP_SERVER=10.1.2.3 clock --dry-run)"
 grep -q 'Prefers' <<<"$out" || fail "dry run polling message missing"
 [[ ! -e "$sources/boat.sources" && -e "$sources/boat-serve.conf" ]] || fail "dry run wrote files"
 
+# Where boat-clock keeps the clock the stage writes nothing.
+touch "$tmp/boat-clock"
+out="$(ASTRO_BOAT_CLOCK="$tmp/boat-clock" ASTRO_NTP_ALLOW=lan clock)" || fail "stage fails beside boat-clock"
+grep -q 'boat-clock keeps this computer' <<<"$out" || fail "boat-clock not noticed"
+[[ ! -e "$sources/boat.sources" && ! -e "$sources/astro.conf" && ! -s "$etc/chrony.conf" ]] || fail "stage wrote settings beside boat-clock"
+
 # Serving time installs chrony when missing and disables systemd-timesyncd, once: the stub package
 # managers create chronyd and the stub systemctl keeps timesyncd's state; PATH hides a real chronyd.
 safe="$tmp/safe" state="$tmp/state" log="$tmp/calls.log"
