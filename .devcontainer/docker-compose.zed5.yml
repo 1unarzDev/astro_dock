@@ -23,8 +23,6 @@ services:
     group_add: ["44", "103"]
     environment:
       ROS_DOMAIN_ID: "43"
-      # The boat network's address of this computer: DDS stays on it and loopback (squirtle/zed5_camera.launch.py).
-      ASTRO_DDS_ADDRESS: ${ASTRO_DDS_ADDRESS:-192.168.20.153}
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: all
       EGL_PLATFORM: surfaceless

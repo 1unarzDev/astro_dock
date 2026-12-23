@@ -7,6 +7,8 @@ zed-ros2-wrapper v5.2.2 for ZED SDK 5.2.3 on ROS 2 Foxy.
    (ZedCameraOne) is left out; the camera is closed by the node's destructor, for want of a pre-shutdown callback.
 3. Foxy: the launch file hands the settings over as values, because Foxy's launch silently ignores the parameter files
    of a component (the camera then ran at 15/s with other models); and the settings appear in the log again.
+4. After a dropout (CAMERA_REBOOTING) the camera process exits, for its launch to start it anew: SDK 5.2.3 "recovered"
+   on squirtle to blank green pictures at the full rate, reported as good.
 
 diff --git a/zed_components/CMakeLists.txt b/zed_components/CMakeLists.txt
 index df6b8fa..b55e95f 100644
@@ -74,7 +76,7 @@ index c287438..d17cc24 100644
  #include <vector>
  
 diff --git a/zed_components/src/zed_camera/src/zed_camera_component_main.cpp b/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
-index 05def07..b046087 100644
+index 05def07..51dd106 100644
 --- a/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
 +++ b/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
 @@ -217,6 +217,7 @@ void ZedCamera::initNode()
@@ -112,6 +114,21 @@ index 05def07..b046087 100644
        }
        mPubCamImuTransf = create_publisher<geometry_msgs::msg::TransformStamped>(
          cam_imu_tr_topic, qos, mPubOpt);
+@@ -4969,6 +4970,14 @@ void ZedCamera::threadFunc_zedGrab()
+ 
+       // ----> Grab errors?
+       // Note: disconnection are automatically handled by the ZED SDK
++      // but SDK 5.2.3 was seen to go on with blank green pictures and SUCCESS afterwards; a new process has real ones
++      static bool dropped_out = false;
++      dropped_out = dropped_out || mGrabStatus == sl::ERROR_CODE::CAMERA_REBOOTING;
++      if (dropped_out && mGrabStatus != sl::ERROR_CODE::CAMERA_REBOOTING) {
++        RCLCPP_ERROR(get_logger(), "The camera is back after a dropout: exiting, to be started anew");
++        mZed->close();
++        std::_Exit(EXIT_FAILURE);
++      }
+       if (mGrabStatus != sl::ERROR_CODE::SUCCESS) {
+         if (mSvoMode && mGrabStatus == sl::ERROR_CODE::END_OF_SVOFILE_REACHED) {
+           // ----> Check SVO status
 diff --git a/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp b/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp
 index 46b6e6b..892dfd7 100644
 --- a/zed_components/src/zed_camera/src/zed_camera_component_objdet.cpp

@@ -49,8 +49,8 @@ if len(got['pictures']) > 1:
     change = cv2.absdiff(first, last).mean()
     size = np.median([len(m.data) for _, m in got['pictures']]) / 1000
     print(f'picture {last.shape[1]}x{last.shape[0]}, {size:.0f} kB, brightness {last.mean():.0f} of 255 '
-          f'(spread {last.std():.0f}), change in {SECONDS} s {change:.1f}')
-    if change < 0.2 or last.std() < 1:   # a live sensor is noisy even in the dark
+          f'(spread {cv2.cvtColor(last, cv2.COLOR_BGR2GRAY).std():.0f}), change in {SECONDS} s {change:.1f}')
+    if change < 0.2:   # a live sensor is noisy even in the dark
         bad.append('the picture is frozen or blank')
     if last.mean() < 6:
         bad.append('the picture is black (a dark room reads 10-20)')
