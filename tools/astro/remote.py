@@ -349,7 +349,8 @@ def on(here, name, cmd):
             os.execvpe(argv[0], argv, env)
         return subprocess.call(argv)
     robot, host, spec = find_host(here, name)
-    return subprocess.call(ssh_command(robot, host, spec, cmd, tty))
+    argv, env = words(robot, host, spec, ' '.join(cmd or []), tty)     # typed on HOST itself: right here, no ssh
+    return subprocess.call(argv, env=env)
 
 
 def wake(root=config.WS, run=subprocess.call, who='astro'):

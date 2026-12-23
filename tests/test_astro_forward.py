@@ -398,6 +398,20 @@ class HereWords(unittest.TestCase):
                 self.assertEqual(argv[:2], ['docker', 'exec'])
                 self.assertIn('BASH_ENV=', argv)
 
+    def test_on_the_host_itself_on_runs_there_without_ssh(self):
+        """`astro on HOST kill -TERM PID`, as down prints it, typed on HOST: a computer has no ssh key to itself."""
+        spec = {'ssh': True, 'container': 'astro_dev', 'address': '10.0.0.2', 'user': 'u', 'via': '', 'roles': []}
+        robot = mock.Mock(astro={}, env=lambda: {}, hosts_kind={}, hosts=lambda: {'boat-main': spec})
+        for me, first in (('boat-main', 'docker'), ('laptop', 'ssh')):
+            with self.subTest(me=me), mock.patch.object(remote, '_members', return_value=[]), \
+                    mock.patch.object(remote.config, 'this_host', return_value=me), \
+                    mock.patch.object(remote, 'in_container', return_value=False), \
+                    mock.patch.object(remote.subprocess, 'call', return_value=0) as call:
+                self.assertEqual(remote.on(robot, 'boat-main', ['kill', '-TERM', '12']), 0)
+            argv = call.call_args[0][0]
+            self.assertEqual(argv[0], first)
+            self.assertIn('kill -TERM 12', argv[-1])
+
     def test_a_host_placed_stack_on_a_local_robot_execs_into_its_container(self):
         """astro up/down/logs stay on a host without ROS; the sim's stacks still reach its own container."""
         robot = mock.Mock(astro={}, env=lambda: {'ROS_DOMAIN_ID': '101'})
