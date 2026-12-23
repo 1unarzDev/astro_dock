@@ -49,8 +49,11 @@ RUN mkdir -p /tmp/zed_ws/src && cd /tmp/zed_ws/src && git init -q wrapper && cd 
     && rm -rf /tmp/zed_ws /tmp/zed-wrapper5.patch
 COPY configure-zed-access.sh /usr/local/sbin/configure-zed-access
 COPY image-user.sh /usr/local/sbin/image-user
+COPY normalize-python-permissions.sh /usr/local/sbin/normalize-python-permissions
 COPY dev.bashrc /etc/astro/dev.bashrc
-RUN /usr/local/sbin/image-user
+# The base image's Python packages are readable by root only, and ros2 reads them all.
+RUN /usr/local/sbin/normalize-python-permissions && /usr/local/sbin/image-user \
+    && sudo -u roboboat bash -c 'source /opt/ros/foxy/setup.bash; source /opt/zed_ros2/setup.bash; ros2 pkg prefix zed_wrapper'
 USER roboboat
 WORKDIR /home/roboboat
 CMD ["sleep", "infinity"]
