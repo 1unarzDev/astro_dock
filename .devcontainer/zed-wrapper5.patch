@@ -7,8 +7,11 @@ zed-ros2-wrapper v5.2.2 for ZED SDK 5.2.3 on ROS 2 Foxy.
    (ZedCameraOne) is left out; the camera is closed by the node's destructor, for want of a pre-shutdown callback.
 3. Foxy: the launch file hands the settings over as values, because Foxy's launch silently ignores the parameter files
    of a component (the camera then ran at 15/s with other models); and the settings appear in the log again.
-4. After a dropout (CAMERA_REBOOTING) the camera process exits, for its launch to start it anew: SDK 5.2.3 "recovered"
-   on squirtle to blank green pictures at the full rate, reported as good.
+4. Our ZED 2i is reset (its own module, 3 s) before each opening. Without that it sometimes gave no video stream at all
+   until reset, and after an ordinary stop and start it ignored the gamma it reported, so its pictures came out dark.
+5. After a dropout (CAMERA_REBOOTING) the camera process exits, because SDK 5.2.3 "recovered" to blank green pictures at
+   the full rate, reported as good. When that process ends, so does its launch, for squirtle/zed5_camera.launch.py to
+   start both again.
 
 diff --git a/zed_components/CMakeLists.txt b/zed_components/CMakeLists.txt
 index df6b8fa..b55e95f 100644
@@ -76,7 +79,7 @@ index c287438..d17cc24 100644
  #include <vector>
  
 diff --git a/zed_components/src/zed_camera/src/zed_camera_component_main.cpp b/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
-index 05def07..51dd106 100644
+index 05def07..307a50b 100644
 --- a/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
 +++ b/zed_components/src/zed_camera/src/zed_camera_component_main.cpp
 @@ -217,6 +217,7 @@ void ZedCamera::initNode()
@@ -114,7 +117,20 @@ index 05def07..51dd106 100644
        }
        mPubCamImuTransf = create_publisher<geometry_msgs::msg::TransformStamped>(
          cam_imu_tr_topic, qos, mPubOpt);
-@@ -4969,6 +4970,14 @@ void ZedCamera::threadFunc_zedGrab()
+@@ -2844,6 +2845,12 @@ bool ZedCamera::startCamera()
+   while (1) {
+     rclcpp::sleep_for(500ms);
+ 
++    if (!mSvoMode && !mSimMode && !mStreamMode) {
++      // Without it squirtle's ZED 2i had no video stream on 1 start in 7, and ignored the gamma it reported on the others
++      sl::ERROR_CODE reset = sl::Camera::reboot(mCamSerialNumber);
++      RCLCPP_INFO(get_logger(), "Camera module reset: %s", sl::toString(reset).c_str());
++      rclcpp::sleep_for(4s);  // back on USB after 3 s
++    }
+     mConnStatus = mZed->open(mInitParams);
+ 
+     if (mConnStatus == sl::ERROR_CODE::SUCCESS) {
+@@ -4969,6 +4976,14 @@ void ZedCamera::threadFunc_zedGrab()
  
        // ----> Grab errors?
        // Note: disconnection are automatically handled by the ZED SDK
@@ -220,10 +236,20 @@ index 49e7401..e10c0e1 100644
  
  void ZedCamera::applyDepthSettings()
 diff --git a/zed_wrapper/launch/zed_camera.launch.py b/zed_wrapper/launch/zed_camera.launch.py
-index d2469bb..71f6e77 100644
+index d2469bb..393a7ba 100644
 --- a/zed_wrapper/launch/zed_camera.launch.py
 +++ b/zed_wrapper/launch/zed_camera.launch.py
-@@ -151,6 +151,13 @@ def _get_disable_nitros_from_file(file_path):
+@@ -22,7 +22,8 @@ from launch import LaunchDescription
+ from launch.actions import (
+     DeclareLaunchArgument,
+     OpaqueFunction,
+-    LogInfo
++    LogInfo,
++    Shutdown
+ )
+ from launch.conditions import IfCondition
+ from launch.substitutions import (
+@@ -151,6 +152,13 @@ def _get_disable_nitros_from_file(file_path):
      except Exception:
          return None
  
@@ -237,7 +263,15 @@ index d2469bb..71f6e77 100644
  def launch_setup(context, *args, **kwargs):
      return_array = []
  
-@@ -396,6 +403,8 @@ def launch_setup(context, *args, **kwargs):
+@@ -381,6 +389,7 @@ def launch_setup(context, *args, **kwargs):
+                 executable=container_exec,
+                 arguments=arguments_val,
+                 output=node_log_effective,
++                on_exit=Shutdown(),
+                 composable_node_descriptions=[]
+         )
+         return_array.append(zed_container)
+@@ -396,6 +405,8 @@ def launch_setup(context, *args, **kwargs):
  
      if( ros_params_override_path_val != ''):
          node_parameters.append(ros_params_override_path)

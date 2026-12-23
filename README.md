@@ -25,6 +25,7 @@ Runtime images separate the host capabilities:
 | `cuda` | AMD64, Ubuntu 24.04, Jazzy, CUDA / ZED | NVIDIA desktop development and cameras |
 | `jetson-jp6-jazzy` | ARM64, JetPack 6 / L4T R36, Ubuntu 22.04, Jazzy, ZED 5.4 | Orin camera / GPU host |
 | `jetson-jp5-foxy` | ARM64, JetPack 5 / L4T R35, Ubuntu 20.04, Foxy, ZED 4.0 | Xavier NX camera / GPU host |
+| `astro:jetson-jp5-zed5`, built on the Jetson | ARM64, JetPack 5 / L4T R35, Ubuntu 20.04, Foxy, ZED 5.2.3 | squirtle's camera, beside `core`; see [`docker-compose.zed5.yml`](.devcontainer/docker-compose.zed5.yml) and [`boat-sensors`](squirtle/boat-sensors) |
 | `sitl` | AMD64, ArduPilot | Simulated FCU |
 
 Jetson images contain camera drivers; MAVROS is provided by `core` for a separate control host. JetPack 6 builds Jazzy from pinned sources because Jazzy's official Ubuntu packages target 24.04. Keep ROS apt repositories matched to the image's Ubuntu release. JetPack 4 / L4T R32 is unsupported, and Foxy is end-of-life.
