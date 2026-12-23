@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- DDS for the camera in astro_zed5: network only, on this Jetson's boat address and loopback.
+     1400 bytes a message, as config/fastdds.xml: without that limit its readers in astro_dev get no pictures at all.
      No shared memory: its readers in astro_dev (Jazzy, config/fastdds.xml) have none, and the two ROS versions'
      Fast DDS (2.1 here, 2.14 there) needn't share a memory layout. -->
 <dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
