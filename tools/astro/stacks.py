@@ -17,7 +17,8 @@ DATA/DATE/stacks/NAME.log.
 `astro.stacks_file: PKG/FILE.yaml` (package-relative) reads the stacks from a team file instead: its `stacks:`
 map, in the same keys (others in it are its other readers'), with its `run:` the line of every stack that has
 none; `astro.stacks` then changes or adds stacks over it, key by key. A run line's {name} and {host} are the
-stack's name and host as written. A stack whose host is a list runs on each, as NAME@HOST (its `ready` may map
+stack's name and host as written; a stack's `launch: PKG/FILE` there is the launch file its line ends up starting,
+read only to recognise one started by hand. A stack whose host is a list runs on each, as NAME@HOST (its `ready` may map
 each host to its topics); `astro up NAME` means all of them, and another stack's need of NAME the one on its
 own host when there is one.
 
@@ -32,6 +33,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -65,6 +67,7 @@ class Stack:
     options: dict = field(default_factory=dict)
     group: str = ''        # the name as written: NAME of NAME@HOST, else the name
     stop: str = ''         # how to stop a copy started outside astro (up restarts it to add --with options)
+    launch: str = ''       # PKG/FILE its line starts in the end (the stacks file's), to recognise one by hand
 
     def __post_init__(self):
         self.group = self.group or self.name
@@ -86,7 +89,7 @@ def raw_stacks(section):
     data = config.load_yaml(path)
     if not isinstance(data, dict) or not isinstance(data.get('stacks'), dict):
         raise config.Error(f'{path}: no stacks: map (astro.stacks_file)')
-    merged = {str(name): {k: v for k, v in (spec or {}).items() if k in KEYS} for name, spec in data['stacks'].items()}
+    merged = {str(name): {k: v for k, v in (spec or {}).items() if k in KEYS | {'launch'}} for name, spec in data['stacks'].items()}
     for name, spec in own.items():
         merged[str(name)] = {**merged.get(str(name), {}), **(spec or {})}
     return merged, str(data.get('run') or '')
@@ -110,7 +113,8 @@ def parse(section):
             out[here] = Stack(here, host, run, [str(t) for t in topics], [str(n) for n in spec.get('needs') or []],
                               spec.get('default', True) is not False,
                               {str(k): str(v) for k, v in (spec.get('with') or {}).items()}, str(name),
-                              str(spec.get('stop') or '').replace('{name}', str(name)).replace('{host}', host))
+                              str(spec.get('stop') or '').replace('{name}', str(name)).replace('{host}', host),
+                              str(spec.get('launch') or ''))
             groups.setdefault(str(name), []).append(here)
     for stack in out.values():
         needs = []
@@ -150,6 +154,61 @@ def select(stacks, names=()):
         if (name in names) if names else stacks[name].default:
             visit(name)
     return [stacks[n] for n in out]
+
+
+def launched(words, anywhere=False):
+    """(package, file, {argument: value}) when WORDS are a `ros2 launch` command, else None; package is '' for a
+    launch file given by its path. A process has ros2 first, or after its interpreter; ANYWHERE: a run line."""
+    at = next((i for i, w in enumerate(words if anywhere else words[:2]) if os.path.basename(w) == 'ros2'), None)
+    rest = [] if at is None else [w for w in words[at + 1:] if not w.startswith('-')]
+    if rest[:1] != ['launch'] or len(rest) < 2:
+        return None
+    path = rest[1].endswith(('.py', '.xml', '.yaml', '.yml'))
+    package, file, rest = ('', rest[1], rest[2:]) if path else (rest[1], (rest[2:] or [''])[0], rest[3:])
+    args, last = {}, ''
+    for word in rest:
+        if ':=' in word:
+            last, value = word.split(':=', 1)
+            args[last] = value
+        elif last:                        # ps shows layers:='a, b' without its quotes
+            args[last] += ' ' + word
+    return package, os.path.basename(file), args
+
+
+def runs(stack, stacks, args):
+    """Whether the process with command line ARGS (as ps shows it) runs STACK on the stack's own computer, however it
+    was started: the stack's own launch file, or the run line's with other arguments. There the argument that holds
+    the stack's name (layers:=drive) is a list, whose stacks start their needs too unless deps:=false, and without
+    it the default stacks start. Another kind of run line counts when it is in ARGS."""
+    try:
+        line = launched(shlex.split(stack.run), anywhere=True)
+    except ValueError:
+        line = None
+    words = args.split()
+    here = launched(words)
+    if not line:
+        return 'astro-' not in args and ' '.join(stack.run.split()) in ' '.join(words)
+    if not here:
+        return False
+    package, _, file = stack.launch.rpartition('/')
+    if file and here[1] == file and here[0] in ('', package):
+        return True
+    if here[1] != line[1] or here[0] not in ('', line[0]):
+        return False
+    given, asked = here[2], line[2]
+    if any(value == stack.host and key in given and stack.host not in re.split(r'[,\s]+', given[key])
+           for key, value in asked.items()):
+        return False                      # role:= another computer's
+    key = next((k for k, value in asked.items() if value == stack.group), None)
+    if key is None:                       # nothing names the stack: its file, or its arguments where others share it
+        shared = any(o.group != stack.group and (launched(o.run.split(), anywhere=True) or line)[:2] == line[:2]
+                     for o in stacks.values() if o.run)
+        return not shared or all(given.get(k) == value for k, value in asked.items())
+    names = [n for n in re.split(r'[,\s]+', given.get(key, '')) if n]
+    if given.get('deps', '').lower() in ('false', '0'):
+        return stack.group in names if names else stack.default
+    names = [n for n in names if named(stacks, n)] if names else [n for n, o in stacks.items() if o.default]
+    return bool(names) and stack.group in {o.group for o in select(stacks, names)}
 
 
 def command(stack, options=()):
@@ -242,16 +301,31 @@ python3 - {timeout:g} {window:g} "$p" 0 {words} || echo "astro-rates {{}}"
 '''
 
 
+def look_script(lines):
+    """Shell, after prelude: `astro-proc PGID PID ARGS` for each process that may run one of the run LINES outside
+    astro (runs() decides): every `ros2 launch`, and what holds a line, but nothing in the process group of a
+    pid file here. Then `astro-looked`, without which nothing is known (no ps or awk, the connection lost)."""
+    return f'''own=" "; for f in "$s"/*.pid; do f=${{f##*/}}; alive "${{f%.pid}}" && own="$own$p "; done
+ps -eww -o pgid=,pid=,args= 2>/dev/null | O="$own" P={shlex.quote(chr(10).join(lines))} awk \\
+  'BEGIN {{n = split(ENVIRON["P"], want, "\\n")}} index(ENVIRON["O"], " " $1 " ") {{next}}
+  {{hit = $0 ~ /^ *[0-9]+ +[0-9]+ +([^ ]+ +)?([^ ]*\\/)?ros2 +(-[^ ]+ +)*launch /
+   if (!hit && !index($0, "astro-")) for (i = 1; i <= n; i++) if (index($0, want[i])) hit = 1
+   if (hit) print "astro-proc " $0}} END {{if (NR) print "astro-looked"}}'
+'''
+
+
+def looked(lines):
+    """[(pid, command line)] from look_script's answer; None when it could not look."""
+    if 'astro-looked' not in lines:
+        return None
+    return [tuple(row.split(None, 2)[1:]) for row in tagged(lines, 'astro-proc') if len(row.split(None, 2)) == 3]
+
+
 def stop_script(name, data, run=None):
     """SIGINT to the process group, 20 s, then SIGTERM (5 s), then SIGKILL; prints `astro-stack ...`. With RUN
-    (the stack's run line) also `astro-left PID...`: what still runs it with no pid file here, started by hand
-    or under another data root. The process groups of the other stacks' pid files don't count, because one
-    stack's line can be the beginning of another's."""
-    left = '' if not run else f'''own=" "; for f in "$s"/*.pid; do f=${{f##*/}}; alive "${{f%.pid}}" && own="$own$p "; done
-left=$(ps -eo pgid=,pid=,args= 2>/dev/null | grep -vF astro- | P={shlex.quote(run)} O="$own" awk \
-  'index($0, ENVIRON["P"]) && !index(ENVIRON["O"], " " $1 " ") {{printf "%s ", $2}}')
-[ -z "$left" ] || echo "astro-left $left"
-'''
+    (the stack's run line) also look_script's answer: what may still run it with no pid file here, started by
+    hand or under another data root."""
+    left = look_script([run]) if run else ''
     return prelude(data) + f'''n={shlex.quote(name)}
 if ! alive "$n"; then echo "astro-stack down"
 {left}exit 0; fi
@@ -636,29 +710,42 @@ def dependents(stacks, names):
 
 
 def down(robot, root, names):
-    """Stop NAMES (none: every stack) and what needs them, dependents first. Returns 1 when a host was not
-    reached or a stack's run line still runs outside astro's pid files: named, not stopped, since it may be
-    somebody's own. A simulator's containers see each other's processes, so there only pid files count."""
-    stacks, code = parse(robot.astro), 0
+    """Stop NAMES (none: every stack) and what needs them, dependents first. Returns 1 when one may still run."""
+    return 1 if stop_stacks(robot, root, names) else 0
+
+
+def stop_stacks(robot, root, names):
+    """down's work; returns the names of the stacks that may still run: their host was not reached, or they run
+    outside astro's pid files (runs()), which is named and not stopped, since it may be somebody's own, or that
+    could not be looked up. A node whose `ros2 launch` was killed hard is not seen. A simulator's containers see
+    each other's processes, so there only pid files count."""
+    stacks, running = parse(robot.astro), []
     look = not getattr(robot, 'is_sim', False)
-    chosen = [s for s in (dependents(stacks, names) if names else stacks.values()) if s.run]
-    for stack in reversed(chosen):
+    for stack in reversed(dependents(stacks, names) if names else list(stacks.values())):
         host = host_of(robot, stack)
+        if not stack.run:
+            print(f'{stack.name}  not astro\'s to stop  {host}: something else starts it (run: null)')
+            continue
         _, lines = run_on(robot, stack, stop_script(stack.name, robot_data(robot), stack.run if look else None),
                           light=True)
         how = (tagged(lines, 'astro-stack') or ['unreachable'])[-1].split()[0]
-        left = ' '.join(tagged(lines, 'astro-left')).split()
-        if how != 'down' or not left:
+        found = looked(lines) if look and how != 'unreachable' else []
+        left = [(pid, args) for pid, args in found or [] if runs(stack, stacks, args)]
+        if how != 'down' or not left and found is not None:
             print(f'{stack.name}  {how}  {host}')
+        if found is None:
+            print(f'{stack.name}  NOT CHECKED  {host}: no answer whether it runs outside astro')
         if left:
-            print(f'{stack.name}  STILL RUNNING  {host}: not started by this astro, so not stopped. End it where it '
-                  f'was started, or there: kill -INT {" ".join(left)}')
-        if left or how == 'unreachable':
-            code = 1
+            pids = ' '.join(pid for pid, _ in left)
+            print(f'{stack.name}  STILL RUNNING  {host}: started outside astro, so not stopped')
+            print('\n'.join(f'    {pid}  {args[:150]}' for pid, args in left))
+            print(f'    end it where it was started, or: astro on {host} kill -INT {pids}')
+        if left or found is None or how == 'unreachable':
+            running.append(stack.name)
         if how != 'down' or left:
-            word = f'{how:<5} {stack.name}  {host}' + (f'  still running outside astro: {" ".join(left)}' if left else '')
+            word = f'{how:<5} {stack.name}  {host}' + (f'  still running outside astro: {pids}' if left else '')
             log.write(root, 'stack', word, robot.astro.get('events'), echo=False)
-    return code
+    return running
 
 
 def by_host(robot, stacks):
@@ -796,13 +883,6 @@ def plan(stacks, needs, conflicts, states):
     return stop, start, restart, options
 
 
-# A process (other than astro's own scripts, which all print astro- lines) whose command line holds the
-# stack's run line: a copy started by hand with astro's own command. Through ENVIRON, so awk's own command
-# line does not hold the line it looks for. Not on a simulator: its containers see the whole host's processes
-# (pid: host), where a parallel sim instance runs the same lines in another ROS domain.
-HAND = 'ps -eo args= 2>/dev/null | grep -vF astro- | P={} awk \'index($0, ENVIRON["P"]) {{f=1}} END {{exit !f}}\''
-
-
 def states_of(robot, stacks, options, say=True):
     """{name: (up, {option: in its running command})} for STACKS, one ssh per host; None for those on a host
     not reached (SAY: print that they are skipped)."""
@@ -810,9 +890,11 @@ def states_of(robot, stacks, options, say=True):
 
 
 def states_and_hand(robot, stacks, options, say=True):
-    """(states_of's map, {names whose own process is down but whose run line runs outside astro}): process
-    and pid-file checks only, no ROS, in one light call per host, the hosts at once."""
-    data, out, hand = robot_data(robot), {}, set()
+    """(states_of's map, {names whose own process is down but which run outside astro (runs())}): process
+    and pid-file checks only, no ROS, in one light call per host, the hosts at once. Not on a simulator: its
+    containers see the whole host's processes (pid: host), where a parallel sim instance runs the same lines in
+    another ROS domain."""
+    data, out, hand, known = robot_data(robot), {}, set(), parse(robot.astro)
     look = not getattr(robot, 'is_sim', False)
     groups = {}
     for stack in stacks:
@@ -823,13 +905,12 @@ def states_and_hand(robot, stacks, options, say=True):
         body = ''
         for stack in group:
             n = shlex.quote(stack.name)
-            body += (f'if alive {n}; then echo "astro-ps {stack.name} up"; else echo "astro-ps {stack.name} down"; '
-                     + (f'{HAND.format(shlex.quote(stack.run))} && echo "astro-hand {stack.name}"; ' if look else '')
-                     + 'fi\n')
+            body += f'if alive {n}; then echo "astro-ps {stack.name} up"; else echo "astro-ps {stack.name} down"; fi\n'
             for o in options:
                 if o in stack.options:
                     body += (f'grep -qF -- {shlex.quote(stack.options[o])} "$s/"{n}.sh 2>/dev/null '
                              f'&& echo "astro-opt {stack.name} {o}"\n')
+        body += look_script([s.run for s in group]) if look else ''
         return run_on(robot, group[0], prelude(data) + body, quiet=True, light=True)[1]
     for group, lines in zip(groups.values(), fan_out(ask, groups.values())):
         if not tagged(lines, 'astro-ps'):     # not reached: neither started nor stopped
@@ -846,14 +927,16 @@ def states_and_hand(robot, stacks, options, say=True):
             if name in found:
                 found[name][1][option] = True
         out.update(found)
-        hand |= {row.split()[0] for row in tagged(lines, 'astro-hand')} & set(found)
+        hand |= {s.name for s in group if not found[s.name][0]
+                 and any(runs(s, known, args) for _, args in looked(lines) or [])}
     return out, hand
 
 
 def ensure(robot, root, by, needs=(), conflicts=()):
     """Before command BY runs: stop its conflicts that are up, start its needs that are down and restart
     alone those up without a needed option, keeping the stacks that need them running (one line each saying
-    why, before anything moves). Returns 0, or up's exit code when a needed stack failed."""
+    why, before anything moves). Returns 0, up's exit code when a needed stack failed, or 1 when a conflict still
+    runs: started outside astro, it is named and left alone."""
     if not needs and not conflicts:
         return 0
     stacks = parse(robot.astro)
@@ -866,7 +949,9 @@ def ensure(robot, root, by, needs=(), conflicts=()):
     needed = {s.name for s in select(stacks, wanted)} if wanted else set()
     involved = [s for s in stacks.values() if s.name in names or s.name in needed]
     states, hand = states_and_hand(robot, involved, asked)
-    stop, start, restart, _ = plan(stacks, needs, conflicts, states)
+    seen = {n: (True, state[1]) if state and n in hand else state for n, state in states.items()}
+    stop = plan(stacks, (), conflicts, seen)[0]      # a conflict started by hand too
+    _, start, restart, _ = plan(stacks, needs, conflicts, states)
     per = {}                      # each stack only the options asked of it
     for w in needs:
         name, opts = split_need(w)
@@ -874,7 +959,9 @@ def ensure(robot, root, by, needs=(), conflicts=()):
             per.setdefault(n, []).extend(o for o in opts if o in stacks[n].options)
     for name, why in stop:
         print(f'stopping {name} ({why or by + " conflicts with it"})')
-        down(robot, root, [name])
+        if name in stop_stacks(robot, root, [name]):
+            print(f'{by} not started: {name} still runs (--here starts it anyway)')
+            return 1
     where = dict({n: 'external' for n in hand if n in start},
                  **outside_all(robot, [stacks[name] for name in start if name not in hand]))
     for name in list(start):    # one started outside astro is used, never started a second time
